@@ -25,10 +25,12 @@ Exit: `docs/API.md` written for images, video and audio and approved; core types
 ## v0.3.0 - Images (the beta set)
 Exit: dealer photos from any phone or camera produce the full delivery set, scored, stripped, watermarked when configured, content-addressed; every decoder entry fuzzed; first benchmark pass against libvips and sharp.
 - [ ] Decoders: JPEG (zune-jpeg), PNG (ours), WebP (image-webp), AVIF and HEIF containers (ours), AV1 (rav1d), HEVC tiles (ffmpeg, sandboxed), JPEG XL (jxl-rs).
+  - Done: JPEG, PNG, WebP, HEIF container. Next: AV1 (rav1d), HEVC tiles, JPEG XL.
 - [ ] EXIF and HEIF orientation; metadata policy with an independent leak test.
 - [ ] Colour: ICC matrix/TRC parser and transforms, nclx, CMYK JPEG, gain-map photos to SDR base.
 - [ ] Streaming linear-light resampler, crop, focal point, presets.
 - [ ] Encoders: AVIF (ravif), WebP (libwebp), JPEG (mozjpeg-rs), PNG (ours); graphic detection and lossless path.
+  - Done: WebP, JPEG, PNG. Next: AVIF, graphic detection.
 - [ ] SSIMULACRA2 (ours, matched to the reference) and quality search.
 - [ ] Image watermark (anchor, margin, opacity, scale).
 - [ ] ThumbHash, dominant colour.

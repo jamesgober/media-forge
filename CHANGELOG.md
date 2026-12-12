@@ -33,6 +33,13 @@
   `set_all`, and `validate` that reports every problem at once.
 - `Error::InvalidArgument` for values the caller passed wrongly.
 - `docs/API.md`: the locked public API for images, video and audio.
+- PNG codec of our own: every colour type and depth, Adam7, tRNS, iCCP, cICP
+  and eXIf on decode; lossless reductions, per-row filter choice and best
+  DEFLATE on encode; output checked against an independent decoder.
+- JPEG adapter: zune-jpeg decoding behind our probe and limits, with a cap on
+  progressive scans; mozjpeg-rs encoding with no metadata.
+- WebP adapter: image-webp decoding (first frame of animations); libwebp
+  encoding through its advanced API (sharp YUV, lossless mode).
 
 ### Changed
 
