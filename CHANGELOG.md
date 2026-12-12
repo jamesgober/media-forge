@@ -64,6 +64,11 @@
   around it, and a sprite sheet with its WebVTT index.
 - `video::process_watermarked`: a `Watermark` burned into every rendition,
   the preview and the poster, placed by the same rules as on images.
+- The `media` fuzz target (MP4, MOV, Matroska and WebM probes, with a
+  check that no probe reads its input more than a few times) and attack
+  tests T9 (hostile demuxing), T10 (command injection through paths and
+  titles) and T11 (frame-rate and duration refusals, the wall-time limit
+  stopping an encode and removing its partial file).
 - Attack tests for the threat model (`tests/attacks.rs`): decompression
   and frame bombs, polyglots, type confusion, metadata leaks, store
   tampering, path traversal through ids.
@@ -187,6 +192,12 @@
   zero is refused (copying it changed how a second strip read the scan),
   and fill bytes before a restart marker inside a scan no longer make a
   valid file fail.
+- The Matroska probe follows each seek-head target once and keeps at most
+  64 entries: a file listing one large Tags element thousands of times
+  made the probe read gigabytes from a megabyte.
+- `Limits::check_media` holds every track that carries a picture size to
+  the video size limits, not only tracks whose handler says video.
+- The video source's ffprobe run counts against `limits.video_time_ms`.
 
 ---
 

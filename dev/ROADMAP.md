@@ -57,7 +57,7 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 - [ ] Video watermark; text watermarks and tiling for images.
   - Done: video watermark (`video::process_watermarked`). Next: text watermarks and tiling.
 - [x] HDR to SDR; rotation; container metadata stripped.
-- [ ] Fuzz the probe parsers; attack tests T9 to T11.
+- [x] Fuzz the probe parsers; attack tests T9 to T11.
 
 ## v0.5.0 - Audio and service mode (feature complete)
 - [ ] Symphonia decode adapter; BS.1770 loudness, true peak; normalization as gain or baked.

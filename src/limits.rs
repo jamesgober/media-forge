@@ -215,11 +215,20 @@ impl Limits {
             .into());
         }
         for t in &m.tracks {
+            let (w, h) = (t.width, t.height);
+            let (vw, vh) = (self.video_width, self.video_height);
+            let fits = (w <= vw && h <= vh) || (w <= vh && h <= vw);
+            // Any track with a picture size is held to the video limits:
+            // ffmpeg may read as video a track whose handler we do not.
+            if t.kind != TrackKind::Video && (w, h) != (0, 0) && !fits {
+                return Err(Refusal::BadDimensions {
+                    width: w.into(),
+                    height: h.into(),
+                }
+                .into());
+            }
             match t.kind {
                 TrackKind::Video => {
-                    let (w, h) = (t.width, t.height);
-                    let (vw, vh) = (self.video_width, self.video_height);
-                    let fits = (w <= vw && h <= vh) || (w <= vh && h <= vw);
                     if w == 0 || h == 0 || !fits {
                         return Err(Refusal::BadDimensions {
                             width: w.into(),

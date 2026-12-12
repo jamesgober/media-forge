@@ -1,5 +1,6 @@
 //! Fuzz harnesses for every decoder entry, the ICC and EXIF parsers, the
-//! HEIF container and the pipeline's decode step, shared by the cargo-fuzz
+//! HEIF, MP4 and Matroska containers and the pipeline's decode step, shared
+//! by the cargo-fuzz
 //! targets and the in-repo sweep tests (mutations of valid files, run on
 //! every `cargo test`).
 //!
@@ -12,6 +13,104 @@ use crate::limits::Limits;
 
 /// Modes of [`fuzz_decode`], picked by the first input byte.
 pub const DECODE_MODES: u8 = 8;
+
+/// Modes of [`fuzz_media`], picked by the first input byte.
+pub const MEDIA_MODES: u8 = 4;
+
+/// A reader that counts the bytes it hands out, to catch a parser that
+/// reads the same data over and over.
+struct Counting<'a> {
+    inner: std::io::Cursor<&'a [u8]>,
+    read: u64,
+}
+
+impl std::io::Read for Counting<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Counting<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+/// One container case. The first byte picks the entry: 0 sniff and probe
+/// (MP4, MOV, Matroska, WebM through the limits), 1 the MP4 probe, 2 the
+/// Matroska probe, 3 an MP4 `moov` body alone. Accepted media must be
+/// within the limits, and a probe may read at most a few times its input:
+/// a file that points at the same data again and again must not be read
+/// again and again.
+pub fn fuzz_media(data: &[u8]) {
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    let limits = fuzz_limits();
+    let len = rest.len() as u64;
+    match mode % MEDIA_MODES {
+        0 => {
+            if let Ok(p) = crate::probe::probe_with(rest, &limits)
+                && let Some(m) = &p.media
+            {
+                check_media(m, &limits);
+            }
+        }
+        1 | 2 => {
+            let mut r = Counting {
+                inner: std::io::Cursor::new(rest),
+                read: 0,
+            };
+            let got = if mode % MEDIA_MODES == 1 {
+                crate::container::mp4::probe(&mut r, len)
+            } else {
+                crate::container::mkv::probe(&mut r, len)
+            };
+            assert!(
+                r.read <= 4 * len + 4096,
+                "read {} bytes of a {len} byte input",
+                r.read
+            );
+            if let Ok(m) = got {
+                assert!(m.tracks.len() <= 64, "{} tracks", m.tracks.len());
+            }
+        }
+        _ => {
+            if let Ok(m) = crate::container::mp4::parse_moov(rest) {
+                assert!(m.tracks.len() <= 64, "{} tracks", m.tracks.len());
+            }
+        }
+    }
+}
+
+/// Every accepted stream within the limits the probe was given.
+fn check_media(m: &crate::probe::MediaInfo, limits: &Limits) {
+    assert!(
+        m.tracks.len() as u64 <= u64::from(limits.video_streams),
+        "{} streams",
+        m.tracks.len()
+    );
+    assert!(
+        m.duration_ms <= limits.video_duration_ms.max(limits.audio_duration_ms),
+        "{} ms",
+        m.duration_ms
+    );
+    for t in &m.tracks {
+        let (w, h) = (t.width, t.height);
+        let (lw, lh) = (limits.video_width, limits.video_height);
+        assert!(
+            (w <= lw && h <= lh) || (w <= lh && h <= lw),
+            "{w}x{h} past the size limit"
+        );
+        assert!(
+            u64::from(t.frame_rate_milli) <= u64::from(limits.video_fps) * 1000,
+            "{} mfps",
+            t.frame_rate_milli
+        );
+    }
+}
 
 /// Limits small enough that a fuzz case never needs much memory.
 #[must_use]

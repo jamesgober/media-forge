@@ -151,10 +151,9 @@ fn run(
             reason: "no video track",
         }))?;
     let ffmpeg = Ffmpeg::find(config.video.ffmpeg.as_deref())?;
-    let probed = ffmpeg.probe(
-        input,
-        Duration::from_millis(limits.image_time_ms.max(30_000)),
-    )?;
+    // ffprobe runs inside the same wall-time limit as the encodes.
+    let deadline = started + Duration::from_millis(limits.video_time_ms);
+    let probed = ffmpeg.probe(input, deadline.saturating_duration_since(Instant::now()))?;
     check_probed(&probed, limits)?;
     let source_has_audio = probed.audio().is_some();
     let hdr = track.is_hdr() || probed.video().is_some_and(|v| v.is_hdr());
@@ -177,7 +176,6 @@ fn run(
         file_bytes: Some(limits.video_bytes.saturating_mul(2)),
         ..ChildLimits::default()
     };
-    let deadline = started + Duration::from_millis(limits.video_time_ms);
     let source_ms = probed.duration_ms.max(media.map_or(0, |m| m.duration_ms));
 
     let mut marks = Marks {

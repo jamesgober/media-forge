@@ -160,6 +160,39 @@ fn test_random_bytes_through_every_mode() {
     }
 }
 
+/// Valid MP4 and WebM files for each media mode, and a bare `moov` body.
+fn media_seeds() -> Vec<(u8, Vec<u8>)> {
+    use crate::testdata::video::{mp4::phone_clip, webm::webm};
+    let mut out = Vec::new();
+    for fast_start in [true, false] {
+        let clip = phone_clip(fast_start);
+        out.push((0, clip.clone()));
+        out.push((1, clip.clone()));
+        let at = clip.windows(4).position(|w| w == b"moov").unwrap();
+        let size = u32::from_be_bytes(clip[at - 4..at].try_into().unwrap()) as usize;
+        out.push((3, clip[at + 4..at - 4 + size].to_vec()));
+    }
+    for after in [false, true] {
+        out.push((0, webm(after)));
+        out.push((2, webm(after)));
+    }
+    out
+}
+
+#[test]
+fn test_media_sweep() {
+    for (i, (mode, seed)) in media_seeds().into_iter().enumerate() {
+        let mut first = vec![mode];
+        first.extend_from_slice(&seed);
+        fuzz_media(&first);
+        for m in mutations(&seed, 3000, 300 + i as u64) {
+            let mut v = vec![mode];
+            v.extend_from_slice(&m);
+            fuzz_media(&v);
+        }
+    }
+}
+
 /// Writes the seeds as starting corpora for cargo-fuzz:
 /// `MEDIA_FORGE_SEED_DIR=fuzz/corpus cargo test write_fuzz_seeds -- --ignored`.
 #[test]
@@ -169,7 +202,7 @@ fn write_fuzz_seeds() {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    for sub in ["decode", "icc", "exif"] {
+    for sub in ["decode", "icc", "exif", "media"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     for (i, (mode, seed)) in seeds().into_iter().enumerate() {
@@ -181,4 +214,9 @@ fn write_fuzz_seeds() {
         std::fs::write(dir.join("icc").join(format!("seed-{i}")), icc_profile(g)).unwrap();
     }
     std::fs::write(dir.join("exif").join("seed-0"), exif_block()).unwrap();
+    for (i, (mode, seed)) in media_seeds().into_iter().enumerate() {
+        let mut v = vec![mode];
+        v.extend_from_slice(&seed);
+        std::fs::write(dir.join("media").join(format!("seed-{i}")), v).unwrap();
+    }
 }

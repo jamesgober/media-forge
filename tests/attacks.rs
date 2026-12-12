@@ -1,7 +1,8 @@
 //! Attack tests, one per threat in the plan's threat model (section 11).
 //! T3 and T4 (memory exhaustion and memory-safety bugs inside a decoder)
 //! are covered by the fuzz sweeps and by `tests/worker.rs`; T8 (hostile
-//! ICC and EXIF) by the ICC and EXIF sweeps in `testdata::harness`.
+//! ICC and EXIF) by the ICC and EXIF sweeps in `testdata::harness`. The
+//! video threats (T9 to T11) are in the `video` module at the end.
 #![cfg(all(
     feature = "jpeg",
     feature = "png",
@@ -225,5 +226,282 @@ fn t13_ids_cannot_name_paths() {
         "/etc/passwd".to_string(),
     ] {
         assert!(DerivedName::parse(&name).is_err(), "{name}");
+    }
+}
+
+// Video: T9 (hostile demuxing), T10 (command injection), T11 (CPU
+// exhaustion). The container checks need no ffmpeg; the rest skip without
+// one unless MEDIA_FORGE_REQUIRE_FFMPEG is set.
+
+mod video {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use media_forge::testdata::video::mp4::phone_clip;
+    use media_forge::testdata::video::webm::{el, header, info, uint_el};
+    use media_forge::{Config, probe};
+
+    const SEGMENT: u32 = 0x1853_8067;
+    const SEEK_HEAD: u32 = 0x114D_9B74;
+    const SEEK: u32 = 0x4DBB;
+    const SEEK_ID: u32 = 0x53AB;
+    const SEEK_POSITION: u32 = 0x53AC;
+    const TAGS: u32 = 0x1254_C367;
+    const TRACKS: u32 = 0x1654_AE6B;
+    const TRACK_ENTRY: u32 = 0xAE;
+    const TRACK_TYPE: u32 = 0x83;
+    const CODEC_ID: u32 = 0x86;
+    const VIDEO: u32 = 0xE0;
+    const PIXEL_WIDTH: u32 = 0xB0;
+    const PIXEL_HEIGHT: u32 = 0xBA;
+
+    fn webm_with(segment: &[u8]) -> Vec<u8> {
+        let mut f = header(b"webm");
+        f.extend(el(SEGMENT, segment));
+        f
+    }
+
+    fn video_track(w: u64, h: u64) -> Vec<u8> {
+        let mut v = uint_el(PIXEL_WIDTH, w);
+        v.extend(uint_el(PIXEL_HEIGHT, h));
+        let mut t = uint_el(TRACK_TYPE, 1);
+        t.extend(el(CODEC_ID, b"V_VP9"));
+        t.extend(el(VIDEO, &v));
+        el(TRACK_ENTRY, &t)
+    }
+
+    #[test]
+    fn t9_hostile_containers_are_refused_from_the_headers() {
+        let t = Instant::now();
+        // Every truncation of a valid clip: refused or read, never a panic.
+        let clip = phone_clip(false);
+        for n in 0..clip.len() {
+            if let Err(e) = probe(&clip[..n]) {
+                assert!(e.code().starts_with("refused."), "{n}: {e}");
+            }
+        }
+        // A box claiming 2^62 bytes, and a moov past the end of the file.
+        let mut big = clip[..clip.windows(4).position(|w| w == b"ftyp").unwrap() + 20].to_vec();
+        big.extend(1u32.to_be_bytes());
+        big.extend(b"mdat");
+        big.extend((1u64 << 62).to_be_bytes());
+        assert_eq!(probe(&big).unwrap_err().code(), "refused.truncated");
+        // Ten thousand video tracks stop the parse at 64; nine are past the
+        // limit of 8.
+        for (n, code) in [(10_000, "refused.corrupt"), (9, "refused.streams")] {
+            let tracks = video_track(64, 64).repeat(n);
+            let mut seg = info(1_000.0);
+            seg.extend(el(TRACKS, &tracks));
+            assert_eq!(probe(&webm_with(&seg)).unwrap_err().code(), code, "{n}");
+        }
+        // A track past the size limits, and one with no size.
+        for (w, h) in [(100_000, 64), (0, 64)] {
+            let mut seg = info(1_000.0);
+            seg.extend(el(TRACKS, &video_track(w, h)));
+            assert_eq!(
+                probe(&webm_with(&seg)).unwrap_err().code(),
+                "refused.dimensions"
+            );
+        }
+        // Seek heads listing one 1 MiB Tags element 3200 times: read once.
+        let seek = |pos: u64| {
+            let mut s = el(SEEK_ID, &TAGS.to_be_bytes());
+            s.extend(uint_el(SEEK_POSITION, pos));
+            el(SEEK, &s)
+        };
+        let head_len = el(SEEK_HEAD, &seek(0).repeat(64)).len() as u64;
+        let mut tail = info(1_000.0);
+        tail.extend(el(TRACKS, &video_track(64, 64)));
+        let tags_at = 50 * head_len + tail.len() as u64;
+        let mut seg = el(SEEK_HEAD, &seek(tags_at).repeat(64)).repeat(50);
+        seg.extend(&tail);
+        seg.extend(el(TAGS, &vec![0u8; 1 << 20]));
+        let loops = Instant::now();
+        assert!(probe(&webm_with(&seg)).is_ok());
+        assert!(
+            loops.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            loops.elapsed()
+        );
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    }
+
+    fn ffmpeg_ok() -> bool {
+        let ok = Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            assert!(
+                std::env::var_os("MEDIA_FORGE_REQUIRE_FFMPEG").is_none(),
+                "ffmpeg required"
+            );
+        }
+        ok
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mf-attack-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn make_clip(out: &Path, source: &str, extra: &[&str]) {
+        let o = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                source,
+            ])
+            .args(extra)
+            .arg(out)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    fn small_config() -> Config {
+        let mut c = Config::default();
+        c.set("video.max_width", "320").unwrap();
+        c.set("video.max_height", "180").unwrap();
+        c.set("video.av1_rungs", "0").unwrap();
+        c.set("video.preview_s", "0").unwrap();
+        c.set("video.sprite_every_s", "0").unwrap();
+        c.set("image.formats", "jpeg").unwrap();
+        c.set("image.widths", "160").unwrap();
+        c
+    }
+
+    fn no_partial_files(dir: &Path) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries {
+                let name = e.unwrap().file_name().into_string().unwrap();
+                assert!(
+                    !name.ends_with(".part") && !name.starts_with(".mark"),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn t9_ffmpeg_never_sees_what_the_probe_refuses() {
+        if !ffmpeg_ok() {
+            return;
+        }
+        let dir = scratch("t9");
+        let full = dir.join("full.mp4");
+        // moov at the end; cut before it, the file is refused unread.
+        make_clip(
+            &full,
+            "testsrc2=size=320x180:rate=25:duration=2",
+            &["-c:v", "libx264"],
+        );
+        let bytes = std::fs::read(&full).unwrap();
+        let cut = dir.join("cut.mp4");
+        std::fs::write(&cut, &bytes[..bytes.len() * 7 / 10]).unwrap();
+        let t = Instant::now();
+        let out = dir.join("out");
+        let e = media_forge::video::process_with(&small_config(), &cut, &out).unwrap_err();
+        assert_eq!(e.code(), "refused.truncated", "{e}");
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(!out.exists(), "nothing written");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t10_paths_and_titles_never_become_arguments() {
+        if !ffmpeg_ok() {
+            return;
+        }
+        let dir = scratch("t10");
+        // A folder and a file name full of shell and ffmpeg syntax.
+        let hostile = dir.join("a b;$(touch pwned)&'%PATH%'[in]");
+        std::fs::create_dir_all(&hostile).unwrap();
+        let input = hostile.join("-i concat;x.mp4");
+        make_clip(
+            &input,
+            "testsrc2=size=320x180:rate=25:duration=1",
+            &[
+                "-c:v",
+                "libx264",
+                "-metadata",
+                "title=x';drawtext=text=pwned[out];$(touch pwned)",
+                "-metadata",
+                "comment=-y -f lavfi -i nullsrc",
+            ],
+        );
+        let out = hostile.join("out -y");
+        let r = media_forge::video::process_with(&small_config(), &input, &out).expect("process");
+        assert_eq!(r.renditions[0].path.file_name().unwrap(), "180p.h264.mp4");
+        for v in &r.renditions {
+            let b = std::fs::read(&v.path).unwrap();
+            for bad in [&b"drawtext"[..], b"pwned", b"nullsrc"] {
+                assert!(
+                    !b.windows(bad.len()).any(|w| w == bad),
+                    "{}",
+                    v.path.display()
+                );
+            }
+        }
+        assert!(!Path::new("pwned").exists() && !hostile.join("pwned").exists());
+        no_partial_files(&out);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t11_slow_and_pathological_inputs_are_stopped() {
+        if !ffmpeg_ok() {
+            return;
+        }
+        let dir = scratch("t11");
+        // A frame rate past the limit is refused before any encode.
+        let fast = dir.join("fast.mp4");
+        make_clip(
+            &fast,
+            "testsrc2=size=64x64:rate=1000:duration=0.2",
+            &["-c:v", "libx264"],
+        );
+        let t = Instant::now();
+        let e =
+            media_forge::video::process_with(&small_config(), &fast, &dir.join("o1")).unwrap_err();
+        assert_eq!(e.code(), "refused.frame_rate", "{e}");
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        // So is a clip longer than the limit.
+        let long = dir.join("long.mp4");
+        make_clip(
+            &long,
+            "testsrc2=size=64x64:rate=25:duration=3",
+            &["-c:v", "libx264"],
+        );
+        let mut c = small_config();
+        c.limits.video_duration_ms = 1_000;
+        let e = media_forge::video::process_with(&c, &long, &dir.join("o2")).unwrap_err();
+        assert_eq!(e.code(), "refused.duration", "{e}");
+        // An encode that runs past the wall-time limit is stopped, and its
+        // partial output removed.
+        let slow = dir.join("slow.mp4");
+        make_clip(
+            &slow,
+            "testsrc2=size=1280x720:rate=30:duration=20",
+            &["-c:v", "libx264", "-preset", "ultrafast"],
+        );
+        let mut c = Config::default();
+        c.limits.video_time_ms = 1_500;
+        let out = dir.join("o3");
+        let t = Instant::now();
+        let e = media_forge::video::process_with(&c, &slow, &out).unwrap_err();
+        assert_eq!(e.code(), "engine.failed", "{e}");
+        assert!(e.to_string().contains("time"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+        no_partial_files(&out);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

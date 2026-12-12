@@ -43,6 +43,8 @@ const TAGS: u32 = 0x1254_C367;
 const MAX_ELEMENT: u64 = 16 << 20;
 /// Top-level elements walked in the segment.
 const MAX_TOP: usize = 4096;
+/// Seek entries kept across every seek head.
+const MAX_SEEKS: usize = 64;
 /// Elements visited inside one header element.
 const MAX_CHILDREN: usize = 100_000;
 /// Tracks parsed; limits refuse well before this.
@@ -96,7 +98,9 @@ pub(crate) fn probe<R: Read + Seek>(r: &mut R, len: u64) -> Result<MediaInfo> {
         match id {
             INFO => info = Some(read_body(r, pos + header, size, seg_end)?),
             TRACKS => tracks = Some(read_body(r, pos + header, size, seg_end)?),
-            SEEK_HEAD => seeks.extend(seek_head(&read_body(r, pos + header, size, seg_end)?)?),
+            SEEK_HEAD if seeks.len() < MAX_SEEKS => {
+                seeks.extend(seek_head(&read_body(r, pos + header, size, seg_end)?)?);
+            }
             TAGS => location |= has_location(&read_body(r, pos + header, size, seg_end)?),
             CLUSTER => break,
             _ => {}
@@ -105,16 +109,21 @@ pub(crate) fn probe<R: Read + Seek>(r: &mut R, len: u64) -> Result<MediaInfo> {
     }
     // Header elements placed after the media: follow the seek head.
     // Tags usually come last, so a location is found through it too.
-    for (id, at) in seeks {
+    // Each element is followed at most once, through its first entry: a
+    // file listing the same Tags element thousands of times must not make
+    // us read it thousands of times.
+    let mut followed: Vec<u32> = Vec::new();
+    for (id, at) in seeks.into_iter().take(MAX_SEEKS) {
         let wanted = match id {
             INFO => info.is_none(),
             TRACKS => tracks.is_none(),
             TAGS => !location,
             _ => false,
         };
-        if !wanted {
+        if !wanted || followed.contains(&id) {
             continue;
         }
+        followed.push(id);
         let at = seg_start
             .checked_add(at)
             .filter(|a| *a < seg_end)

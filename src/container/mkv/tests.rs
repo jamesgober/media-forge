@@ -78,3 +78,60 @@ fn test_hostile_headers_are_refused() {
         let _ = probe_bytes(&m);
     }
 }
+
+/// A reader that counts the bytes it hands out.
+struct Counting<'a> {
+    inner: Cursor<&'a [u8]>,
+    read: u64,
+}
+
+impl std::io::Read for Counting<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for Counting<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+#[test]
+fn test_repeated_seek_entries_are_read_once() {
+    // 50 seek heads of 64 entries, all pointing at one 1 MiB Tags element
+    // with no location: following every entry would read 3.2 GB from a
+    // 1 MiB file.
+    let tags = el(TAGS, &vec![0u8; 1 << 20]);
+    let seek = |pos: u64| {
+        let mut s = el(SEEK_ID, &TAGS.to_be_bytes());
+        s.extend(uint_el(SEEK_POSITION, pos));
+        el(SEEK, &s)
+    };
+    let one_head_len = el(SEEK_HEAD, &seek(0).repeat(64)).len() as u64;
+    let info = info(1_000.0);
+    let tracks = tracks();
+    let tags_at = 50 * one_head_len + (info.len() + tracks.len()) as u64;
+    let head = el(SEEK_HEAD, &seek(tags_at).repeat(64));
+    let mut seg = head.repeat(50);
+    seg.extend(&info);
+    seg.extend(&tracks);
+    assert_eq!(seg.len() as u64, tags_at);
+    seg.extend(&tags);
+    let mut file = header(b"webm");
+    file.extend(el(SEGMENT, &seg));
+    let mut r = Counting {
+        inner: Cursor::new(&file),
+        read: 0,
+    };
+    let m = probe(&mut r, file.len() as u64).expect("probe");
+    assert!(!m.has_location);
+    assert!(
+        r.read < 3 * file.len() as u64,
+        "read {} bytes of a {} byte file",
+        r.read,
+        file.len()
+    );
+}
