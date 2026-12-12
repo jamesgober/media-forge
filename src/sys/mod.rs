@@ -44,6 +44,87 @@ pub(crate) fn rename_replace_durable(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Limits for an engine process (ffmpeg, ffprobe, an isolation worker).
+/// `None` leaves a limit off; containment (stopping every process the child
+/// started) applies either way.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ChildLimits {
+    /// Committed memory (Windows) or address space (Unix), per process.
+    pub(crate) memory: Option<u64>,
+    /// CPU time per process.
+    pub(crate) cpu_ms: Option<u64>,
+    /// Largest file the process may write (Unix only; Windows has no such
+    /// limit and the caller checks output sizes itself).
+    pub(crate) file_bytes: Option<u64>,
+}
+
+/// Set up a command before it is spawned. Unix: a new process group and
+/// the limits, applied between fork and exec. Windows: nothing; the limits
+/// come with `contain` right after the spawn.
+pub(crate) fn prepare_child(cmd: &mut std::process::Command, limits: &ChildLimits) {
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        unix::prepare(cmd, limits.memory, limits.cpu_ms, limits.file_bytes);
+    }
+    #[cfg(not(all(unix, target_pointer_width = "64")))]
+    {
+        let _ = (cmd, limits);
+    }
+}
+
+/// A started child and everything it starts, stopped together.
+pub(crate) struct Contained {
+    #[cfg(windows)]
+    job: windows::Job,
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    group: u32,
+}
+
+impl Contained {
+    /// Stop the child and every process it started.
+    pub(crate) fn kill(&self) {
+        #[cfg(windows)]
+        self.job.terminate();
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        unix::kill_group(self.group);
+    }
+}
+
+impl Drop for Contained {
+    /// Whatever the child left running when it exited is stopped too.
+    fn drop(&mut self) {
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        unix::kill_group(self.group);
+        // Windows: the job handle closes and kill-on-close does the same.
+    }
+}
+
+/// Contain a child spawned after `prepare_child`. Windows: a kill-on-close
+/// job object with the limits (a grandchild started in the instant before
+/// the assignment escapes it; ffmpeg starts none). Unix: the process group
+/// made at spawn. Elsewhere containment is the child alone.
+pub(crate) fn contain_child(
+    child: &std::process::Child,
+    limits: &ChildLimits,
+) -> io::Result<Contained> {
+    #[cfg(windows)]
+    {
+        Ok(Contained {
+            job: windows::contain(child, limits.memory, limits.cpu_ms)?,
+        })
+    }
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        let _ = limits;
+        Ok(Contained { group: child.id() })
+    }
+    #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+    {
+        let _ = (child, limits);
+        Ok(Contained {})
+    }
+}
+
 /// Limit this process (an isolation worker) before it reads any input:
 /// committed memory or address space, CPU time, no child processes where
 /// the platform can say so, no files written, no core dumps.

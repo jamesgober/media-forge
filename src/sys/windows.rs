@@ -18,6 +18,8 @@ unsafe extern "system" {
     fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
     fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
+    fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 /// `JOBOBJECT_BASIC_LIMIT_INFORMATION`.
@@ -54,53 +56,118 @@ const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x400;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 
+/// A job object handle, closed on drop. Every job made here is
+/// kill-on-close: dropping the handle ends every process still in it.
+pub(super) struct Job(*mut c_void);
+
+// SAFETY: a job handle is a kernel object reference with no thread
+// affinity; the calls made on it are thread-safe.
+unsafe impl Send for Job {}
+// SAFETY: as above; `&Job` only allows `terminate`, a thread-safe call.
+unsafe impl Sync for Job {}
+
+impl Job {
+    /// A kill-on-close job. `memory` caps each process's committed memory,
+    /// `cpu_ms` each process's user time, `processes` how many may run at
+    /// once (a child that would exceed it fails to start); `None` leaves a
+    /// limit off.
+    fn new(memory: Option<u64>, cpu_ms: Option<u64>, processes: Option<u32>) -> io::Result<Self> {
+        let mut flags =
+            JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let mut info = ExtendedLimit::default();
+        if let Some(m) = memory {
+            flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            info.process_memory = usize::try_from(m).unwrap_or(usize::MAX);
+        }
+        if let Some(t) = cpu_ms {
+            flags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
+            // 100 ns units.
+            info.basic.per_process_user_time =
+                i64::try_from(t.saturating_mul(10_000)).unwrap_or(i64::MAX);
+        }
+        if let Some(n) = processes {
+            flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            info.basic.active_processes = n;
+        }
+        info.basic.flags = flags;
+        // SAFETY: both arguments may be null (default security, no name);
+        // the call returns a new handle or null.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = Job(handle);
+        // SAFETY: `job.0` is the live handle from above; `info` is a fully
+        // initialised JOBOBJECT_EXTENDED_LIMIT_INFORMATION that outlives the
+        // call, and its size is passed with it.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&raw const info).cast(),
+                std::mem::size_of::<ExtendedLimit>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    fn assign(&self, process: *mut c_void) -> io::Result<()> {
+        // SAFETY: `self.0` is a live job handle; `process` is a live process
+        // handle (or the current-process pseudo handle) owned by the caller.
+        if unsafe { AssignProcessToJobObject(self.0, process) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// End every process in the job now.
+    pub(super) fn terminate(&self) {
+        // SAFETY: `self.0` is a live job handle. A failure (the job is
+        // already empty) leaves nothing to do.
+        unsafe {
+            TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a live handle owned by this value and closed
+        // exactly once. Kill-on-close ends anything still running.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
 /// Put this process in a new job object that caps its committed memory and
 /// CPU time, allows no child processes, and ends it on an unhandled
 /// exception instead of showing a dialog. The job handle is kept open for
 /// the life of the process.
 pub(super) fn limit_this_process(memory: u64, cpu_ms: u64) -> io::Result<()> {
-    let info = ExtendedLimit {
-        basic: BasicLimit {
-            // 100 ns units.
-            per_process_user_time: i64::try_from(cpu_ms.saturating_mul(10_000)).unwrap_or(i64::MAX),
-            flags: JOB_OBJECT_LIMIT_PROCESS_TIME
-                | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-                | JOB_OBJECT_LIMIT_PROCESS_MEMORY
-                | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
-                | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            active_processes: 1,
-            ..BasicLimit::default()
-        },
-        process_memory: usize::try_from(memory).unwrap_or(usize::MAX),
-        ..ExtendedLimit::default()
-    };
-    // SAFETY: both arguments may be null (default security, no name); the
-    // call returns a new handle or null.
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `job` is the live handle from above; `info` is a fully
-    // initialised JOBOBJECT_EXTENDED_LIMIT_INFORMATION that outlives the
-    // call, and its size is passed with it.
-    let ok = unsafe {
-        SetInformationJobObject(
-            job,
-            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-            (&raw const info).cast(),
-            std::mem::size_of::<ExtendedLimit>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let job = Job::new(Some(memory), Some(cpu_ms), Some(1))?;
     // SAFETY: GetCurrentProcess returns a pseudo handle that needs no
-    // closing; `job` is live. The job handle is deliberately never closed.
-    let ok = unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    // closing.
+    job.assign(unsafe { GetCurrentProcess() })?;
+    // Deliberately never closed: closing would end this process.
+    std::mem::forget(job);
     Ok(())
+}
+
+/// Put a started child in a new kill-on-close job with the given limits.
+/// Its own children join the job, so stopping the job stops all of them.
+pub(super) fn contain(
+    child: &std::process::Child,
+    memory: Option<u64>,
+    cpu_ms: Option<u64>,
+) -> io::Result<Job> {
+    use std::os::windows::io::AsRawHandle;
+    let job = Job::new(memory, cpu_ms, None)?;
+    job.assign(child.as_raw_handle().cast())?;
+    Ok(job)
 }
 
 fn wide(p: &Path) -> io::Result<Vec<u16>> {

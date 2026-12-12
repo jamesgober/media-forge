@@ -45,6 +45,15 @@
   present; `probe_file` reads only the headers of a file on disk. Video
   limits are checked from these values, with new refusals
   `refused.streams` and `refused.frame_rate`.
+- The ffmpeg driver: `Ffmpeg::capabilities` (encoders and filters, asked
+  once, `Capabilities::require` fails closed naming what is missing),
+  `Ffmpeg::probe` (ffprobe beside the ffmpeg, parsed and bounded), and
+  encode jobs with progress from `-progress pipe:1`. Inputs are `file:`
+  paths with only the `file` protocol allowed.
+- Engine processes are contained: a kill-on-close job object on Windows, a
+  process group on Linux and macOS, with optional memory, CPU-time and
+  file-size limits. A stopped run stops everything the program started,
+  and a wrapper's leftover child no longer holds a run open.
 - Attack tests for the threat model (`tests/attacks.rs`): decompression
   and frame bombs, polyglots, type confusion, metadata leaks, store
   tampering, path traversal through ids.

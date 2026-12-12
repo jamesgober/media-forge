@@ -334,6 +334,16 @@ let out = forge.video("upload.mov").preset("listing").watermark("logo").run("out
 
 ffmpeg runs as its own process with a wall-time limit and bounded output; arguments are built from typed values only.
 
+The driver **(in)**, `media_forge::ffmpeg`:
+
+| Item | Notes |
+|---|---|
+| `Ffmpeg::find(Option<&Path>)` | the configured program or `ffmpeg` on the `PATH`; `engine.missing` when it does not answer `-version` |
+| `Ffmpeg::capabilities() -> Result<&Capabilities>` | encoder and filter names, asked once per `Ffmpeg` and kept; `Capabilities::require(&encoders, &filters)` fails closed with `engine.missing`, naming everything that is missing |
+| `Ffmpeg::probe(&Path, timeout) -> Result<Probed>` | ffprobe from beside the ffmpeg; `Probed { duration_ms, bit_rate, streams }`, `ProbedStream` with codec, size, pixel format, frame rate, bit rate, sample rate, channels, colour names, rotation, side data, `is_hdr()`; every value bounded |
+
+Every engine process (ffmpeg, ffprobe, the isolation worker) is contained: on Windows a kill-on-close job object, on Linux and macOS a process group. A stopped run stops the program and anything it started, and whatever it leaves running when it exits is stopped too. Inputs are passed as `file:` paths with only the `file` protocol allowed, so a path is never read as a URL. Encodes report progress from `-progress pipe:1`.
+
 ---
 
 ## 9. Audio

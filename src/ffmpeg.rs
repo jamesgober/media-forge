@@ -9,18 +9,21 @@
 //! passes), an exact cap on output size (the process is stopped as soon as
 //! it writes more), and a bounded stderr capture for error messages.
 //!
-//! Stopping kills the process started, not its children: an ffmpeg behind
-//! a wrapper program keeps running until it finishes on its own, although
-//! the run returns at once. The isolation launcher (job objects, process
-//! groups) closes that gap.
+//! Every process is contained: on Windows a kill-on-close job object, on
+//! Linux and macOS a process group. Stopping a run stops the program and
+//! anything it started (an ffmpeg behind a package manager's wrapper
+//! included), and whatever is left when it exits is stopped too. Runs can
+//! also carry memory, CPU-time and file-size limits.
 
-use std::io::{Read, Write};
+use std::collections::BTreeSet;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::sys::{self, ChildLimits, Contained};
 
 /// Most stderr kept for an error message.
 const STDERR_CAP: usize = 16 * 1024;
@@ -30,6 +33,290 @@ const STDERR_CAP: usize = 16 * 1024;
 pub struct Ffmpeg {
     program: PathBuf,
     version: String,
+    capabilities: Arc<OnceLock<Capabilities>>,
+}
+
+/// What an ffmpeg build offers: its encoder and filter names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Capabilities {
+    /// Encoder names (`libx264`, `libsvtav1`, `aac`, `libopus`).
+    pub encoders: BTreeSet<String>,
+    /// Filter names (`scale`, `zscale`, `tonemap`, `overlay`, `libvmaf`).
+    pub filters: BTreeSet<String>,
+}
+
+impl Capabilities {
+    /// True when the build has this encoder.
+    #[must_use]
+    pub fn has_encoder(&self, name: &str) -> bool {
+        self.encoders.contains(name)
+    }
+
+    /// True when the build has this filter.
+    #[must_use]
+    pub fn has_filter(&self, name: &str) -> bool {
+        self.filters.contains(name)
+    }
+
+    /// Fail closed, naming everything that is missing, when the build lacks
+    /// any of these encoders or filters.
+    pub fn require(&self, encoders: &[&str], filters: &[&str]) -> Result<()> {
+        let mut missing: Vec<String> = encoders
+            .iter()
+            .filter(|e| !self.has_encoder(e))
+            .map(|e| format!("encoder {e}"))
+            .collect();
+        missing.extend(
+            filters
+                .iter()
+                .filter(|f| !self.has_filter(f))
+                .map(|f| format!("filter {f}")),
+        );
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(Error::EngineMissing {
+            engine: "ffmpeg",
+            install: format!(
+                "this ffmpeg build lacks {}; install a build that includes them \
+                 (for example a \"full\" build) or set video.ffmpeg to one",
+                missing.join(", ")
+            ),
+        })
+    }
+
+    /// Names from `-encoders` or `-filters` output: the second word of each
+    /// line after the `------` separator.
+    fn names(text: &str) -> BTreeSet<String> {
+        text.lines()
+            .skip_while(|l| !l.trim_start().starts_with("------"))
+            .skip(1)
+            .filter_map(|l| l.split_whitespace().nth(1))
+            .filter(|n| n.len() <= 64 && n.bytes().all(|b| b.is_ascii_graphic()))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// One stream as ffprobe reports it.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ProbedStream {
+    /// Stream index in the file.
+    pub index: u32,
+    /// `video`, `audio`, `subtitle`, `data`.
+    pub kind: String,
+    /// Codec name (`h264`, `hevc`, `av1`, `aac`).
+    pub codec: String,
+    /// Width (video).
+    pub width: u32,
+    /// Height (video).
+    pub height: u32,
+    /// Pixel format (`yuv420p`, `yuv420p10le`).
+    pub pix_fmt: String,
+    /// Average frame rate in thousandths (video).
+    pub frame_rate_milli: u32,
+    /// Bit rate in bit/s, 0 when unknown.
+    pub bit_rate: u64,
+    /// Sample rate (audio).
+    pub sample_rate: u32,
+    /// Channels (audio).
+    pub channels: u32,
+    /// Colour primaries (`bt709`, `bt2020`).
+    pub color_primaries: String,
+    /// Transfer (`bt709`, `smpte2084`, `arib-std-b67`).
+    pub color_transfer: String,
+    /// Matrix (`bt709`, `bt2020nc`).
+    pub color_space: String,
+    /// Range (`tv`, `pc`).
+    pub color_range: String,
+    /// Display rotation in degrees, counter-clockwise as ffmpeg reports it.
+    pub rotation: i32,
+    /// Side data types attached (`Display Matrix`, `DOVI configuration
+    /// record`).
+    pub side_data: Vec<String>,
+}
+
+impl ProbedStream {
+    /// True for PQ or HLG transfer, or a Dolby Vision configuration.
+    #[must_use]
+    pub fn is_hdr(&self) -> bool {
+        matches!(self.color_transfer.as_str(), "smpte2084" | "arib-std-b67")
+            || self.side_data.iter().any(|s| s.starts_with("DOVI"))
+    }
+}
+
+/// What ffprobe reports for a file.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Probed {
+    /// Duration in milliseconds.
+    pub duration_ms: u64,
+    /// Overall bit rate in bit/s, 0 when unknown.
+    pub bit_rate: u64,
+    /// The streams, in file order.
+    pub streams: Vec<ProbedStream>,
+}
+
+impl Probed {
+    /// The first video stream.
+    #[must_use]
+    pub fn video(&self) -> Option<&ProbedStream> {
+        self.streams.iter().find(|s| s.kind == "video")
+    }
+
+    /// The first audio stream.
+    #[must_use]
+    pub fn audio(&self) -> Option<&ProbedStream> {
+        self.streams.iter().find(|s| s.kind == "audio")
+    }
+
+    /// Parse ffprobe's default writer output. Unknown keys are ignored and
+    /// every value is bounded.
+    fn parse(text: &str) -> Self {
+        let mut out = Probed::default();
+        let mut stream: Option<ProbedStream> = None;
+        let mut in_format = false;
+        for line in text.lines().map(str::trim) {
+            match line {
+                "[STREAM]" => stream = Some(ProbedStream::default()),
+                "[/STREAM]" => {
+                    if let Some(s) = stream.take()
+                        && out.streams.len() < 64
+                    {
+                        out.streams.push(s);
+                    }
+                }
+                "[FORMAT]" => in_format = true,
+                "[/FORMAT]" => in_format = false,
+                _ => {
+                    let Some((k, v)) = line.split_once('=') else {
+                        continue;
+                    };
+                    let v = bounded(v);
+                    if let Some(s) = stream.as_mut() {
+                        s.set(k, &v);
+                    } else if in_format {
+                        match k {
+                            "duration" => out.duration_ms = seconds_to_ms(&v),
+                            "bit_rate" => out.bit_rate = v.parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+impl ProbedStream {
+    fn set(&mut self, k: &str, v: &str) {
+        let num = |v: &str| v.parse::<u64>().unwrap_or(0);
+        let small = |v: &str| u32::try_from(num(v)).unwrap_or(u32::MAX);
+        match k {
+            "index" => self.index = small(v),
+            "codec_type" => self.kind = v.to_string(),
+            "codec_name" => self.codec = v.to_string(),
+            "width" => self.width = small(v),
+            "height" => self.height = small(v),
+            "pix_fmt" => self.pix_fmt = v.to_string(),
+            "avg_frame_rate" => self.frame_rate_milli = ratio_milli(v),
+            "bit_rate" => self.bit_rate = num(v),
+            "sample_rate" => self.sample_rate = small(v),
+            "channels" => self.channels = small(v),
+            "color_primaries" => self.color_primaries = v.to_string(),
+            "color_transfer" => self.color_transfer = v.to_string(),
+            "color_space" => self.color_space = v.to_string(),
+            "color_range" => self.color_range = v.to_string(),
+            "rotation" => self.rotation = v.parse::<i32>().unwrap_or(0).clamp(-360, 360),
+            "side_data_type" if self.side_data.len() < 16 => self.side_data.push(v.to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// At most 128 printable ASCII characters.
+fn bounded(v: &str) -> String {
+    v.chars()
+        .take(128)
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// `30000/1001` as thousandths (29970).
+fn ratio_milli(v: &str) -> u32 {
+    let Some((n, d)) = v.split_once('/') else {
+        return 0;
+    };
+    let (Ok(n), Ok(d)) = (n.parse::<u64>(), d.parse::<u64>()) else {
+        return 0;
+    };
+    n.saturating_mul(1000)
+        .checked_div(d)
+        .map_or(0, |m| u32::try_from(m).unwrap_or(u32::MAX))
+}
+
+/// `12.345678` seconds as milliseconds.
+fn seconds_to_ms(v: &str) -> u64 {
+    let (whole, frac) = v.split_once('.').unwrap_or((v, ""));
+    let Ok(s) = whole.parse::<u64>() else {
+        return 0;
+    };
+    let mut ms = frac.bytes().take(3).collect::<Vec<u8>>();
+    ms.resize(3, b'0');
+    let ms: u64 = std::str::from_utf8(&ms)
+        .ok()
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(0);
+    s.saturating_mul(1000).saturating_add(ms)
+}
+
+/// Progress from `-progress pipe:1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Progress {
+    /// Output time reached, in milliseconds.
+    pub(crate) out_time_ms: u64,
+    /// Frames written.
+    pub(crate) frame: u64,
+    /// True on the last report.
+    pub(crate) end: bool,
+}
+
+impl Progress {
+    /// Fold one `key=value` line in; true when a report is complete.
+    fn line(&mut self, line: &str) -> bool {
+        let Some((k, v)) = line.trim().split_once('=') else {
+            return false;
+        };
+        match k {
+            "out_time_us" => {
+                self.out_time_ms = v.parse::<u64>().map_or(self.out_time_ms, |us| us / 1000);
+            }
+            "frame" => self.frame = v.parse().unwrap_or(self.frame),
+            "progress" => {
+                self.end = v == "end";
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+/// A file input for ffmpeg or ffprobe: `file:` in front, so a path is never
+/// read as a protocol or a URL, whatever it starts with.
+pub(crate) fn file_arg(path: &Path) -> std::ffi::OsString {
+    let mut s = std::ffi::OsString::from("file:");
+    s.push(path.as_os_str());
+    s
 }
 
 impl Ffmpeg {
@@ -59,7 +346,98 @@ impl Ffmpeg {
             .ok_or_else(missing)?
             .trim()
             .to_string();
-        Ok(Self { program, version })
+        Ok(Self {
+            program,
+            version,
+            capabilities: Arc::default(),
+        })
+    }
+
+    /// The encoders and filters this build has, asked once and kept.
+    pub fn capabilities(&self) -> Result<&Capabilities> {
+        if let Some(c) = self.capabilities.get() {
+            return Ok(c);
+        }
+        let ask = |what: &str| -> Result<String> {
+            let mut cmd = Command::new(&self.program);
+            cmd.args(["-hide_banner", what]);
+            let out = run_process("ffmpeg", cmd, &[], 4 << 20, Duration::from_secs(20))?;
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        };
+        let c = Capabilities {
+            encoders: Capabilities::names(&ask("-encoders")?),
+            filters: Capabilities::names(&ask("-filters")?),
+        };
+        Ok(self.capabilities.get_or_init(|| c))
+    }
+
+    /// The ffprobe beside this ffmpeg (same folder, same extension), or
+    /// `ffprobe` on the `PATH` when ffmpeg was found there.
+    #[must_use]
+    pub fn ffprobe_program(&self) -> PathBuf {
+        let name = self
+            .program
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ffmpeg");
+        let probe_name = name.replacen("ffmpeg", "ffprobe", 1);
+        match self.program.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(probe_name),
+            _ => PathBuf::from(probe_name),
+        }
+    }
+
+    /// Run ffprobe on a file, contained, with only the `file` protocol
+    /// allowed, and parse what it says.
+    pub fn probe(&self, input: &Path, timeout: Duration) -> Result<Probed> {
+        let mut cmd = Command::new(self.ffprobe_program());
+        cmd.args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-show_entries",
+            "format=duration,bit_rate:stream=index,codec_type,codec_name,width,height,\
+             pix_fmt,color_primaries,color_transfer,color_space,color_range,avg_frame_rate,\
+             bit_rate,channels,sample_rate:stream_side_data=rotation,side_data_type",
+            "-of",
+            "default=noprint_wrappers=0",
+        ]);
+        cmd.arg(file_arg(input));
+        let out = run_process("ffprobe", cmd, &[], 256 * 1024, timeout).map_err(|e| match e {
+            Error::Engine { message, .. } if message.starts_with("could not start") => {
+                Error::EngineMissing {
+                    engine: "ffprobe",
+                    install: "install ffprobe (it comes with ffmpeg) beside the configured ffmpeg"
+                        .into(),
+                }
+            }
+            e => e,
+        })?;
+        Ok(Probed::parse(&String::from_utf8_lossy(&out)))
+    }
+
+    /// Run a job that writes files, reporting progress: `-progress pipe:1`
+    /// is added, stdin is closed, and the process is contained under
+    /// `limits` with a wall-time limit.
+    #[allow(dead_code)] // used by the video pipeline
+    pub(crate) fn run_job(
+        &self,
+        args: &[std::ffi::OsString],
+        timeout: Duration,
+        limits: &ChildLimits,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<()> {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(["-hide_banner", "-nostats", "-loglevel", "error", "-nostdin"]);
+        cmd.args(["-progress", "pipe:1"]);
+        cmd.args(args);
+        let mut p = Progress::default();
+        run_streaming("ffmpeg", cmd, timeout, limits, &mut |line| {
+            if p.line(line) {
+                on_progress(p);
+            }
+        })
     }
 
     /// The first line of `ffmpeg -version`.
@@ -91,31 +469,177 @@ impl Ffmpeg {
 /// instead of waiting for it.
 const GRACE: Duration = Duration::from_secs(2);
 
-/// Spawn, feed, collect and reap one process.
-///
-/// The pipe threads own their ends and are never joined: if something
-/// outside our control keeps a pipe open, they finish when it closes, and
-/// the run has already returned.
+/// Spawn, feed, collect and reap one process, contained, with no limits
+/// beyond the wall time and output cap.
 pub(crate) fn run_process(
     engine: &'static str,
-    mut cmd: Command,
+    cmd: Command,
     input: &[u8],
     max_out: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    run_limited(
+        engine,
+        cmd,
+        input,
+        max_out,
+        timeout,
+        &ChildLimits::default(),
+    )
+}
+
+/// Spawn a contained process: no console window on Windows, a process
+/// group on Unix, and the limits.
+fn spawn_contained(
+    engine: &'static str,
+    cmd: &mut Command,
+    limits: &ChildLimits,
+) -> Result<(std::process::Child, Contained)> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         // CREATE_NO_WINDOW: no console window for a service process.
         cmd.creation_flags(0x0800_0000);
     }
-    let thread_err = |e: std::io::Error| Error::engine(engine, format!("pipe thread: {e}"));
+    sys::prepare_child(cmd, limits);
     let mut child = cmd
         .spawn()
         .map_err(|e| Error::engine(engine, format!("could not start: {e}")))?;
+    match sys::contain_child(&child, limits) {
+        Ok(c) => Ok((child, c)),
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(Error::engine(engine, format!("could not contain: {e}")))
+        }
+    }
+}
+
+/// Longest stdout line passed on; the rest of a longer line is dropped.
+const LINE_CAP: usize = 4096;
+
+/// Spawn a contained process with stdin closed and pass each stdout line to
+/// `on_line` as it arrives. Stderr is kept (bounded) for the error message.
+pub(crate) fn run_streaming(
+    engine: &'static str,
+    mut cmd: Command,
+    timeout: Duration,
+    limits: &ChildLimits,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<()> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut child, contained) = spawn_contained(engine, &mut cmd, limits)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (line_tx, line_rx) = mpsc::sync_channel::<String>(256);
+    let lines = std::thread::Builder::new()
+        .name(format!("media-forge-{engine}-out"))
+        .spawn(move || {
+            let Some(out) = stdout else { return };
+            let mut r = std::io::BufReader::new(out);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match (&mut r).take(LINE_CAP as u64).read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                if buf.last() != Some(&b'\n') {
+                    // Over the cap: skip to the end of this line.
+                    let mut rest = Vec::new();
+                    if r.read_until(b'\n', &mut rest).is_err() {
+                        return;
+                    }
+                }
+                let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                if line_tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    let errs = std::thread::Builder::new()
+        .name(format!("media-forge-{engine}-err"))
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr {
+                let _ = (&mut r).take(STDERR_CAP as u64).read_to_end(&mut buf);
+                let _ = err_tx.send(buf);
+                let _ = std::io::copy(&mut r, &mut std::io::sink());
+            } else {
+                let _ = err_tx.send(buf);
+            }
+        });
+    if let Err(e) = lines.and(errs) {
+        contained.kill();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::engine(engine, format!("pipe thread: {e}")));
+    }
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match line_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(line) => on_line(&line),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // Stdout closed; the process may still be finishing.
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                contained.kill();
+                let _ = child.kill();
+                return Err(Error::engine(engine, format!("wait: {e}")));
+            }
+        }
+        if Instant::now() >= deadline {
+            contained.kill();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::engine(engine, "timed out and was stopped"));
+        }
+    };
+    drop(contained);
+    // The last lines written before exit.
+    let until = Instant::now() + GRACE;
+    while let Ok(line) = line_rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        on_line(&line);
+    }
+    let err = err_rx.recv_timeout(GRACE).unwrap_or_default();
+    if !status.success() {
+        let text = String::from_utf8_lossy(&err);
+        let last = text.lines().last().unwrap_or("").trim().to_string();
+        return Err(Error::engine(
+            engine,
+            format!("exited with {status}: {last}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Spawn, feed, collect and reap one process under `limits`.
+///
+/// The pipe threads own their ends and are never joined: if something
+/// outside our control keeps a pipe open, they finish when it closes, and
+/// the run has already returned.
+pub(crate) fn run_limited(
+    engine: &'static str,
+    mut cmd: Command,
+    input: &[u8],
+    max_out: usize,
+    timeout: Duration,
+    limits: &ChildLimits,
+) -> Result<Vec<u8>> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let thread_err = |e: std::io::Error| Error::engine(engine, format!("pipe thread: {e}"));
+    let (mut child, contained) = spawn_contained(engine, &mut cmd, limits)?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -160,6 +684,7 @@ pub(crate) fn run_process(
             }
         });
     if let Err(e) = fed.and(read).and(errs) {
+        contained.kill();
         let _ = child.kill();
         let _ = child.wait();
         return Err(thread_err(e));
@@ -175,6 +700,7 @@ pub(crate) fn run_process(
             output = Some(r);
             if over {
                 // More output than the caller allows: stop it now.
+                contained.kill();
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(Error::engine(engine, "produced more output than expected"));
@@ -184,17 +710,21 @@ pub(crate) fn run_process(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
+                contained.kill();
                 let _ = child.kill();
                 return Err(Error::engine(engine, format!("wait: {e}")));
             }
         }
         if Instant::now() >= deadline {
+            contained.kill();
             let _ = child.kill();
             let _ = child.wait();
             return Err(Error::engine(engine, "timed out and was stopped"));
         }
         std::thread::sleep(Duration::from_millis(2));
     };
+    // Anything the program left running holds no pipe past this point.
+    drop(contained);
     let output = match output {
         Some(r) => r,
         None => out_rx.recv_timeout(GRACE).map_err(|_| {
@@ -223,6 +753,162 @@ pub(crate) fn run_process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_capability_lists_parse() {
+        let enc = " V..... = Video\n ------\n V....D libx264   H.264\n A....D aac   AAC\n";
+        let names = Capabilities::names(enc);
+        assert!(names.contains("libx264") && names.contains("aac"));
+        assert!(!names.contains("="));
+        let c = Capabilities {
+            encoders: names,
+            filters: Capabilities::names("  ------\n TS overlay  VV->V  Overlay.\n"),
+        };
+        assert!(c.require(&["libx264"], &["overlay"]).is_ok());
+        let e = c.require(&["libsvtav1", "aac"], &["libvmaf"]).unwrap_err();
+        assert_eq!(e.code(), "engine.missing");
+        let text = e.to_string();
+        assert!(
+            text.contains("encoder libsvtav1") && text.contains("filter libvmaf"),
+            "{text}"
+        );
+        assert!(!text.contains("encoder aac"), "{text}");
+    }
+
+    #[test]
+    fn test_ffprobe_output_parses() {
+        let text = "[STREAM]\nindex=0\ncodec_name=h264\ncodec_type=video\nwidth=640\n\
+            height=360\npix_fmt=yuv420p10le\ncolor_transfer=arib-std-b67\n\
+            avg_frame_rate=30000/1001\nbit_rate=799232\n[SIDE_DATA]\n\
+            side_data_type=Display Matrix\nrotation=90\n[/SIDE_DATA]\n[/STREAM]\n\
+            [STREAM]\nindex=1\ncodec_type=audio\ncodec_name=aac\nsample_rate=48000\n\
+            channels=2\n[/STREAM]\n[FORMAT]\nduration=12.3456\nbit_rate=808672\n[/FORMAT]\n";
+        let p = Probed::parse(text);
+        assert_eq!((p.duration_ms, p.bit_rate), (12_345, 808_672));
+        let v = p.video().unwrap();
+        assert_eq!((v.codec.as_str(), v.width, v.height), ("h264", 640, 360));
+        assert_eq!((v.frame_rate_milli, v.rotation), (29_970, 90));
+        assert_eq!(v.side_data, ["Display Matrix"]);
+        assert!(v.is_hdr());
+        let a = p.audio().unwrap();
+        assert_eq!((a.sample_rate, a.channels), (48_000, 2));
+        // Hostile output: bounded, never a panic.
+        let junk = format!(
+            "[STREAM]\ncodec_name={}\nwidth=-1\navg_frame_rate=1/0\n",
+            "x".repeat(10_000)
+        );
+        let p = Probed::parse(&junk);
+        assert!(p.streams.is_empty());
+        assert_eq!(ratio_milli("1/0"), 0);
+        assert_eq!(seconds_to_ms("N/A"), 0);
+        assert_eq!(seconds_to_ms("7"), 7_000);
+        assert_eq!(bounded(&"y".repeat(500)).len(), 128);
+    }
+
+    #[test]
+    fn test_progress_lines_fold() {
+        let mut p = Progress::default();
+        assert!(!p.line("frame=12"));
+        assert!(!p.line("out_time_us=400000"));
+        assert!(p.line("progress=continue"));
+        assert_eq!((p.frame, p.out_time_ms, p.end), (12, 400, false));
+        assert!(p.line("progress=end"));
+        assert!(p.end);
+        assert!(!p.line("garbage"));
+        assert_eq!(
+            file_arg(Path::new("http://x")),
+            std::ffi::OsString::from("file:http://x")
+        );
+    }
+
+    #[test]
+    fn test_jobs_probe_and_capabilities_with_real_ffmpeg() {
+        let f = match Ffmpeg::find(None) {
+            Ok(f) => f,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("MEDIA_FORGE_REQUIRE_FFMPEG").is_none(),
+                    "ffmpeg required: {e}"
+                );
+                return;
+            }
+        };
+        let caps = f.capabilities().unwrap();
+        assert!(caps.has_encoder("aac") && caps.has_filter("scale"));
+        assert!(std::ptr::eq(caps, f.capabilities().unwrap()), "asked once");
+        let dir = std::env::temp_dir().join(format!("mf-ffmpeg-job-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.mp4");
+        let args: Vec<std::ffi::OsString> = [
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=25:duration=2",
+            "-c:v",
+            "mpeg4",
+            "-f",
+            "mp4",
+        ]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .chain([file_arg(&out)])
+        .collect();
+        let mut reports = Vec::new();
+        f.run_job(
+            &args,
+            Duration::from_secs(60),
+            &ChildLimits::default(),
+            &mut |p| reports.push(p),
+        )
+        .unwrap();
+        let last = reports.last().copied().unwrap();
+        assert!(last.end && last.frame == 50, "{last:?}");
+        let p = f.probe(&out, Duration::from_secs(20)).unwrap();
+        assert_eq!(p.video().unwrap().width, 160);
+        assert!(
+            (1_900..=2_100).contains(&p.duration_ms),
+            "{}",
+            p.duration_ms
+        );
+        // A failing job says why.
+        let bad: Vec<std::ffi::OsString> = vec!["-i".into(), file_arg(&dir.join("missing.mp4"))];
+        let e = f
+            .run_job(
+                &bad,
+                Duration::from_secs(20),
+                &ChildLimits::default(),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(e.code(), "engine.failed");
+        // A slow job is stopped at its time limit.
+        let slow: Vec<std::ffi::OsString> = [
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=16x16:d=60",
+            "-f",
+            "null",
+            "-",
+        ]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        let start = Instant::now();
+        let e = f
+            .run_job(
+                &slow,
+                Duration::from_millis(800),
+                &ChildLimits::default(),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(e.to_string().contains("timed out"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn test_missing_program_is_engine_missing() {
@@ -292,11 +978,9 @@ mod tests {
         let start = Instant::now();
         let cmd = shell("start /b ping -n 30 127.0.0.1", "sleep 30 & exit 0");
         let r = run_process("ffmpeg", cmd, &[], 1 << 20, Duration::from_secs(20));
-        // Either the output arrived or the held pipe was reported; never a
-        // wait for the child.
-        if let Err(e) = r {
-            assert!(e.to_string().contains("stayed open"), "{e}");
-        }
+        // The left-behind child is stopped with its parent, so the pipes
+        // close and the run succeeds without waiting for it.
+        r.expect("contained run");
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "{:?}",
