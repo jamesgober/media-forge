@@ -399,9 +399,105 @@ impl<T: Sample> Frame<T> {
     }
 }
 
+impl<T: Sample> Frame<T> {
+    /// The frame turned upright for `orientation` (the EXIF transform).
+    ///
+    /// ```
+    /// use media_forge::frame::{Frame, Layout};
+    /// use media_forge::Orientation;
+    /// // 2x1, stored needing a clockwise turn: becomes 1x2.
+    /// let f = Frame::from_vec(2, 1, Layout::Gray, vec![1u8, 2])?;
+    /// let up = f.oriented(Orientation::Rotate90)?;
+    /// assert_eq!((up.width(), up.height()), (1, 2));
+    /// assert_eq!(up.as_slice(), &[1, 2]);
+    /// # Ok::<(), media_forge::Error>(())
+    /// ```
+    pub fn oriented(self, orientation: crate::metadata::Orientation) -> Result<Self> {
+        use crate::metadata::Orientation as O;
+        if orientation == O::Normal {
+            return Ok(self);
+        }
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (dw, dh) = if orientation.swaps_dimensions() {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        };
+        let ch = self.layout.channels();
+        let mut out = Frame::<T>::new(dw, dh, self.layout)?;
+        out.bit_depth = self.bit_depth;
+        out.color = self.color.clone();
+        let src = &self.data;
+        for (y, row) in out.rows_mut().enumerate() {
+            for x in 0..dw as usize {
+                // Source pixel for destination (x, y).
+                let (sx, sy) = match orientation {
+                    O::FlipHorizontal => (w - 1 - x, y),
+                    O::Rotate180 => (w - 1 - x, h - 1 - y),
+                    O::FlipVertical => (x, h - 1 - y),
+                    O::Transpose => (y, x),
+                    O::Rotate90 => (y, h - 1 - x),
+                    O::Transverse => (w - 1 - y, h - 1 - x),
+                    O::Rotate270 => (w - 1 - y, x),
+                    _ => (x, y),
+                };
+                let s = (sy * w + sx) * ch;
+                row[x * ch..(x + 1) * ch].copy_from_slice(&src[s..s + ch]);
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn labelled(w: u32, h: u32) -> Frame<u8> {
+        Frame::from_vec(w, h, Layout::Gray, (0..(w * h) as u8).collect()).unwrap()
+    }
+
+    #[test]
+    fn test_oriented_known_cases() {
+        use crate::metadata::Orientation as O;
+        // 3x2 stored image:
+        // 0 1 2
+        // 3 4 5
+        let f = labelled(3, 2);
+        let cases: [(O, (u32, u32), [u8; 6]); 7] = [
+            (O::FlipHorizontal, (3, 2), [2, 1, 0, 5, 4, 3]),
+            (O::Rotate180, (3, 2), [5, 4, 3, 2, 1, 0]),
+            (O::FlipVertical, (3, 2), [3, 4, 5, 0, 1, 2]),
+            (O::Transpose, (2, 3), [0, 3, 1, 4, 2, 5]),
+            (O::Rotate90, (2, 3), [3, 0, 4, 1, 5, 2]),
+            (O::Transverse, (2, 3), [5, 2, 4, 1, 3, 0]),
+            (O::Rotate270, (2, 3), [2, 5, 1, 4, 0, 3]),
+        ];
+        for (o, size, want) in cases {
+            let up = f.clone().oriented(o).unwrap();
+            assert_eq!((up.width(), up.height()), size, "{o:?}");
+            assert_eq!(up.as_slice(), &want, "{o:?}");
+            assert_eq!(o.display_size(3, 2), size);
+        }
+    }
+
+    #[test]
+    fn test_oriented_inverse_restores_and_keeps_channels() {
+        use crate::metadata::Orientation as O;
+        let f = Frame::from_vec(4, 3, Layout::Rgba, (0..48u8).collect()).unwrap();
+        for (o, inv) in [
+            (O::FlipHorizontal, O::FlipHorizontal),
+            (O::Rotate180, O::Rotate180),
+            (O::FlipVertical, O::FlipVertical),
+            (O::Transpose, O::Transpose),
+            (O::Rotate90, O::Rotate270),
+            (O::Transverse, O::Transverse),
+            (O::Rotate270, O::Rotate90),
+        ] {
+            let back = f.clone().oriented(o).unwrap().oriented(inv).unwrap();
+            assert_eq!(back, f, "{o:?}");
+        }
+    }
 
     #[test]
     fn test_layout_channels_and_alpha() {
