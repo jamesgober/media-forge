@@ -45,35 +45,41 @@ pub fn png_header(width: u32, height: u32) -> Vec<u8> {
 /// frame header (no scan data).
 #[must_use]
 pub fn jpeg_header(width: u16, height: u16, orientation: u16) -> Vec<u8> {
-    let tiff = [
-        b'I',
-        b'I',
-        42,
-        0,
-        8,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0x12,
-        0x01,
-        3,
-        0,
-        1,
-        0,
-        0,
-        0,
-        orientation as u8,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    jpeg_with_exif(width, height, &tiff)
+    jpeg_with_exif(width, height, &exif_orientation(orientation))
+}
+
+/// A little-endian TIFF block with one IFD entry: the orientation.
+#[must_use]
+pub fn exif_orientation(orientation: u16) -> Vec<u8> {
+    let mut t = vec![b'I', b'I', 42, 0];
+    t.extend_from_slice(&8u32.to_le_bytes());
+    t.extend_from_slice(&1u16.to_le_bytes());
+    t.extend_from_slice(&0x0112u16.to_le_bytes());
+    t.extend_from_slice(&3u16.to_le_bytes());
+    t.extend_from_slice(&1u32.to_le_bytes());
+    t.extend_from_slice(&u32::from(orientation).to_le_bytes());
+    t.extend_from_slice(&0u32.to_le_bytes());
+    t
+}
+
+/// An 8-bit RGB PNG of `width` x `height` from packed samples (filter 0).
+#[cfg(feature = "png")]
+#[must_use]
+pub fn png_rgb(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let row = width as usize * 3;
+    let mut raw = Vec::with_capacity(rgb.len() + height as usize);
+    for r in rgb.chunks_exact(row) {
+        raw.push(0);
+        raw.extend_from_slice(r);
+    }
+    let mut ihdr = width.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut v = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+    v.extend(png_chunk(b"IHDR", &ihdr));
+    v.extend(png_chunk(b"IDAT", &compress_lib::zlib::compress(&raw)));
+    v.extend(png_chunk(b"IEND", &[]));
+    v
 }
 
 /// JPEG SOI, an EXIF segment holding `tiff`, and a baseline frame header.

@@ -30,6 +30,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod bytes;
+pub mod codec;
 pub mod config;
 pub mod container;
 mod error;
