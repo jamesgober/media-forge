@@ -18,6 +18,11 @@
   a point (the filter state here is f64). 8 and 16-bit frames, grey, and
   alpha scored on a dark and a light background. Single-threaded it is
   about 1.8 times faster than the reference.
+- `watermark`: image watermarks placed by anchor and margin, sized as a
+  share of each target's width within limits, blended at an opacity in
+  linear light with premultiplied alpha after resize, resampled from the
+  logo itself at every size, skipped on narrow targets; `Watermark::id`
+  for the recipe.
 - `color`: our ICC v2/v4 parser (colorants, `curv` and `para` tone curves,
   descriptions; every offset checked) and conversion to 16-bit sRGB from
   matrix/TRC profiles and CICP codes (BT.709, BT.601, BT.2020, Display P3,

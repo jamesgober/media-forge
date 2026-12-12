@@ -33,6 +33,12 @@ pub(crate) fn srgb8_table() -> &'static [f32; 256] {
     })
 }
 
+/// Linear light for every 16-bit sRGB code, built once per process.
+pub(crate) fn srgb16_table() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| srgb_table(u32::from(u16::MAX)))
+}
+
 /// Linear light for every code of an sRGB-encoded integer of `max + 1`
 /// levels (for 10, 12 and 16-bit samples).
 pub(crate) fn srgb_table(max: u32) -> Vec<f32> {
