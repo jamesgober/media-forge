@@ -1,0 +1,74 @@
+# =============================================================================
+#  R E P S   ·   media-forge
+# =============================================================================
+[package]
+name    = "media-forge"
+version = "0.1.0"
+
+# Minimum Supported Rust Version (MSRV)
+rust-version = "1.85"
+edition = "2024"
+
+# License
+license = "Apache-2.0 OR MIT"
+
+# Readme
+readme = "README.md"
+
+# Description
+description = "Image, video and audio processing for web and app delivery: modern formats with fallbacks, responsive sizes, near-lossless quality measured by perceptual metrics, private metadata stripped, watermarks, content-addressed outputs, hostile-input limits and decoder isolation. In process or as a service."
+
+# Keywords (5 max)
+keywords = ["image", "video", "avif", "media", "resize"]
+
+# Categories
+categories = ["multimedia::images", "multimedia::video", "multimedia::audio", "multimedia::encoding"]
+
+# Links
+homepage      = "https://github.com/jamesgober/media-forge"
+repository    = "https://github.com/jamesgober/media-forge"
+documentation = "https://docs.rs/media-forge"
+
+# Authors
+authors = ["James Gober <me@jamesgober.com>"]
+
+# Keep development material out of the published package.
+exclude = [".github/", ".dev/", ".claude/", "dev/", "fuzz/", "bench-compare/", "tests/data/"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lib]
+name = "media_forge"
+path = "src/lib.rs"
+
+
+# FEATURE FLAGS
+# #################################
+# The core (no default features) has no dependencies at all. Each codec
+# engine sits behind its own feature; dev/PLAN.md section 7 records every
+# engine, its license and why it was chosen.
+[features]
+default = []
+
+
+# DEPENDENCIES
+# #################################
+[dependencies]
+# Each dependency is added with the first code that needs it.
+
+
+# DEV DEPENDENCIES
+# #################################
+[dev-dependencies]
+
+
+# RELEASE PROFILE
+# #################################
+[profile.release]
+opt-level     = 3
+lto           = "fat"
+codegen-units = 1
+panic         = "abort"
+strip         = "symbols"
