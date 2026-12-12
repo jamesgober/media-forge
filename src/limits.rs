@@ -1,0 +1,282 @@
+//! Hostile-input limits.
+//!
+//! Every limit is checked from headers, before the decoder allocates or the
+//! work starts. Defaults follow `dev/PLAN.md` section 11.2; every value can
+//! be changed through [`crate::Config`].
+
+use crate::error::{Refusal, Result};
+
+/// Limits for one job. All values are inclusive maximums.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Limits {
+    /// Largest image input, in bytes. Default 64 MiB.
+    pub image_bytes: u64,
+    /// Largest image, in pixels (width times height). Default 100 MP.
+    pub image_pixels: u64,
+    /// Longest image side, in pixels. Default 16,384.
+    pub image_edge: u32,
+    /// Most frames an animated image may declare. Default 10,000 (only the
+    /// first is decoded).
+    pub image_frames: u64,
+    /// Largest embedded ICC profile, in bytes. Default 4 MiB.
+    pub icc_bytes: u64,
+    /// Largest EXIF block, in bytes. Default 1 MiB.
+    pub exif_bytes: u64,
+    /// Most items in a HEIF/AVIF file. Default 4,096.
+    pub heif_items: u32,
+    /// Most tiles in a HEIF/AVIF grid. Default 1,024.
+    pub heif_tiles: u32,
+    /// Largest video input, in bytes. Default 2 GiB.
+    pub video_bytes: u64,
+    /// Longest video, in milliseconds. Default 300 s.
+    pub video_duration_ms: u64,
+    /// Largest video width. Default 7,680.
+    pub video_width: u32,
+    /// Largest video height. Default 4,320.
+    pub video_height: u32,
+    /// Highest video frame rate. Default 120.
+    pub video_fps: u32,
+    /// Most streams in a media container. Default 8.
+    pub video_streams: u32,
+    /// Longest audio, in milliseconds. Default 1 hour.
+    pub audio_duration_ms: u64,
+    /// Most audio channels. Default 8.
+    pub audio_channels: u32,
+    /// Highest audio sample rate. Default 192,000 Hz.
+    pub audio_sample_rate: u32,
+    /// Memory budget for one job, in bytes. Default 1 GiB.
+    pub job_memory: u64,
+    /// Wall-time limit for one image job, in milliseconds. Default 120 s.
+    pub image_time_ms: u64,
+    /// Wall-time limit for one video job, in milliseconds. Default 30 min.
+    pub video_time_ms: u64,
+    /// Wall-time limit for one audio job, in milliseconds. Default 10 min.
+    pub audio_time_ms: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            image_bytes: 64 << 20,
+            image_pixels: 100_000_000,
+            image_edge: 16_384,
+            image_frames: 10_000,
+            icc_bytes: 4 << 20,
+            exif_bytes: 1 << 20,
+            heif_items: 4_096,
+            heif_tiles: 1_024,
+            video_bytes: 2 << 30,
+            video_duration_ms: 300_000,
+            video_width: 7_680,
+            video_height: 4_320,
+            video_fps: 120,
+            video_streams: 8,
+            audio_duration_ms: 3_600_000,
+            audio_channels: 8,
+            audio_sample_rate: 192_000,
+            job_memory: 1 << 30,
+            image_time_ms: 120_000,
+            video_time_ms: 1_800_000,
+            audio_time_ms: 600_000,
+        }
+    }
+}
+
+impl Limits {
+    /// Limits with every default.
+    ///
+    /// ```
+    /// let limits = media_forge::Limits::new();
+    /// assert_eq!(limits.image_pixels, 100_000_000);
+    /// ```
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Refuse an image input that is empty or over the byte limit.
+    pub fn check_image_bytes(&self, len: usize) -> Result<()> {
+        check_bytes(len, self.image_bytes)
+    }
+
+    /// Refuse image dimensions that are zero, over the edge limit, or over
+    /// the pixel limit.
+    ///
+    /// ```
+    /// let limits = media_forge::Limits::new();
+    /// assert!(limits.check_image_dimensions(4032, 3024).is_ok());
+    /// assert!(limits.check_image_dimensions(50_000, 50_000).is_err());
+    /// ```
+    pub fn check_image_dimensions(&self, width: u32, height: u32) -> Result<()> {
+        if width == 0 || height == 0 || width > self.image_edge || height > self.image_edge {
+            return Err(Refusal::BadDimensions {
+                width: width.into(),
+                height: height.into(),
+            }
+            .into());
+        }
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > self.image_pixels {
+            return Err(Refusal::TooManyPixels {
+                limit: self.image_pixels,
+                actual: pixels,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Refuse an animated image that declares too many frames.
+    pub fn check_image_frames(&self, frames: u64) -> Result<()> {
+        if frames > self.image_frames {
+            return Err(Refusal::TooManyFrames {
+                limit: self.image_frames,
+                actual: frames,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Refuse a metadata block over its limit.
+    pub fn check_metadata(&self, block: &'static str, len: usize) -> Result<()> {
+        let limit = match block {
+            "icc" => self.icc_bytes,
+            _ => self.exif_bytes,
+        };
+        let actual = len as u64;
+        if actual > limit {
+            return Err(Refusal::MetadataTooLarge {
+                block,
+                limit,
+                actual,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Refuse a job whose memory estimate is over the job budget.
+    pub fn check_memory(&self, needed: u64) -> Result<()> {
+        if needed > self.job_memory {
+            return Err(Refusal::TooMuchMemory {
+                needed,
+                budget: self.job_memory,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Refuse a video input that is empty or over the byte limit.
+    pub fn check_video_bytes(&self, len: u64) -> Result<()> {
+        if len == 0 {
+            return Err(Refusal::Empty.into());
+        }
+        if len > self.video_bytes {
+            return Err(Refusal::TooManyBytes {
+                limit: self.video_bytes,
+                actual: len,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+fn check_bytes(len: usize, limit: u64) -> Result<()> {
+    if len == 0 {
+        return Err(Refusal::Empty.into());
+    }
+    let actual = len as u64;
+    if actual > limit {
+        return Err(Refusal::TooManyBytes { limit, actual }.into());
+    }
+    Ok(())
+}
+
+/// Estimated peak memory, in bytes, for decoding and processing an image of
+/// the given size: the 8-bit decode buffer, the 16-bit linear master (capped
+/// at `master_edge` on the long side) and one output row set per rendition.
+#[must_use]
+pub fn estimate_image_memory(width: u32, height: u32, channels: u32, master_edge: u32) -> u64 {
+    let w = u64::from(width);
+    let h = u64::from(height);
+    let c = u64::from(channels.max(1));
+    let decode = w.saturating_mul(h).saturating_mul(c);
+    let long = w.max(h).max(1);
+    let edge = u64::from(master_edge).min(long);
+    let mw = w.saturating_mul(edge) / long;
+    let mh = h.saturating_mul(edge) / long;
+    let master = mw.saturating_mul(mh).saturating_mul(4).saturating_mul(2);
+    // Encoder working sets for the largest rendition are roughly another
+    // master's worth; this is an estimate, labelled as such in the docs.
+    decode.saturating_add(master).saturating_add(master)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+
+    #[test]
+    fn test_dimensions_boundaries() {
+        let l = Limits::new();
+        assert!(l.check_image_dimensions(1, 1).is_ok());
+        assert!(l.check_image_dimensions(16_384, 6_103).is_ok());
+        assert!(l.check_image_dimensions(0, 10).is_err());
+        assert!(l.check_image_dimensions(10, 0).is_err());
+        assert!(l.check_image_dimensions(16_385, 1).is_err());
+        // 10,000 x 10,000 = 100 MP exactly: allowed; one more row is not.
+        assert!(l.check_image_dimensions(10_000, 10_000).is_ok());
+        let e = l.check_image_dimensions(10_000, 10_001).unwrap_err();
+        assert_eq!(e.code(), "refused.pixels");
+    }
+
+    #[test]
+    fn test_bytes_empty_and_over_limit_refused() {
+        let l = Limits {
+            image_bytes: 10,
+            ..Limits::new()
+        };
+        assert_eq!(
+            l.check_image_bytes(0).unwrap_err(),
+            Error::Refused(Refusal::Empty)
+        );
+        assert!(l.check_image_bytes(10).is_ok());
+        assert_eq!(l.check_image_bytes(11).unwrap_err().code(), "refused.bytes");
+    }
+
+    #[test]
+    fn test_frames_and_metadata_limits() {
+        let l = Limits::new();
+        assert!(l.check_image_frames(10_000).is_ok());
+        assert!(l.check_image_frames(10_001).is_err());
+        assert!(l.check_metadata("icc", 4 << 20).is_ok());
+        assert!(l.check_metadata("icc", (4 << 20) + 1).is_err());
+        assert!(l.check_metadata("exif", (1 << 20) + 1).is_err());
+    }
+
+    #[test]
+    fn test_memory_estimate_bounded_and_monotonic() {
+        let small = estimate_image_memory(1000, 1000, 3, 4096);
+        let big = estimate_image_memory(8000, 6000, 3, 4096);
+        assert!(big > small);
+        assert!(estimate_image_memory(u32::MAX, u32::MAX, 4, 4096) > 0);
+        let l = Limits::new();
+        assert!(
+            l.check_memory(estimate_image_memory(8064, 6048, 3, 4096))
+                .is_ok()
+        );
+        assert!(l.check_memory(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn test_video_bytes() {
+        let l = Limits::new();
+        assert!(l.check_video_bytes(0).is_err());
+        assert!(l.check_video_bytes(1).is_ok());
+        assert!(l.check_video_bytes((2 << 30) + 1).is_err());
+    }
+}

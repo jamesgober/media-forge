@@ -11,7 +11,7 @@
     <a href="https://crates.io/crates/media-forge"><img alt="Downloads" src="https://img.shields.io/crates/d/media-forge?color=%230099ff"></a>
     <a href="https://docs.rs/media-forge"><img alt="docs.rs" src="https://img.shields.io/docsrs/media-forge"></a>
     <a href="https://github.com/jamesgober/media-forge/actions"><img alt="CI" src="https://github.com/jamesgober/media-forge/actions/workflows/ci.yml/badge.svg"></a>
-    <a href="https://github.com/rust-lang/rfcs/blob/master/text/2495-min-rust-version.md"><img alt="MSRV" src="https://img.shields.io/badge/MSRV-1.85%2B-blue"></a>
+    <a href="https://github.com/rust-lang/rfcs/blob/master/text/2495-min-rust-version.md"><img alt="MSRV" src="https://img.shields.io/badge/MSRV-1.89%2B-blue"></a>
     <a href="#license"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg"></a>
 </div>
 
@@ -27,10 +27,10 @@
     <br>
     <hr>
     <p>
-        <strong>MSRV is 1.85+</strong> (Rust 2024 edition). No async runtime. The core has no dependencies; each codec engine is an optional feature.
+        <strong>MSRV is 1.89+</strong> (Rust 2024 edition). No async runtime. The core has no dependencies; each codec engine is an optional feature.
     </p>
     <blockquote>
-        <strong>Status: scaffold (<code>0.1.0</code>).</strong> No functional code yet. The design is written down in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a> and the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>; the public API is locked in <code>0.2.0</code>.
+        <strong>Status: under construction toward <code>0.3.0</code> (images).</strong> Format sniffing, header probing, limits and the crash-safe store are in; decoding and encoding come next. The design is written down in <a href="./dev/PLAN.md"><code>dev/PLAN.md</code></a> and the schedule in <a href="./dev/ROADMAP.md"><code>dev/ROADMAP.md</code></a>; the public API is locked in <code>0.2.0</code>.
     </blockquote>
 </div>
 

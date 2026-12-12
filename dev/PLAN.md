@@ -436,7 +436,7 @@ The coordinator's decision (2026-12-12): wrap proven engines for AV1/AVIF encode
 | ffmpeg | distro package or our documented LGPL build script (`--disable-gpl --disable-nonfree --enable-libsvtav1 --enable-libdav1d --enable-libopus --enable-libvmaf --enable-libzimg --enable-libopenh264`); AlmaLinux: RPM Fusion's build (GPL, includes x264) or ours | BtbN LGPL builds or gyan.dev full builds (GPL) | Homebrew (GPL) or our LGPL build script |
 | cjxl (P3) | distro `libjxl-tools` | official release binaries | Homebrew |
 
-CI installs NASM and an LGPL ffmpeg on all three OSes. `Forge::capabilities()` reports at run time what the installed ffmpeg can do, and every pipeline that needs a missing capability refuses with the name of what to install.
+CI installs NASM and an LGPL ffmpeg on all three OSes. NASM is required by `--all-features` (the `avif-asm` feature builds rav1e's x86_64 assembly); the local gate uses `--features images,jxl` on machines without it. `Forge::capabilities()` reports at run time what the installed ffmpeg can do, and every pipeline that needs a missing capability refuses with the name of what to install.
 
 ---
 
@@ -587,10 +587,10 @@ Decode in process with symphonia (bounded packets and duration), measure loudnes
 
 ### 8.12 Store and crash-safe writes
 
-- `Store` trait: `put_original`, `put_derived`, `get`, `exists`, `verify`, `delete_derived`, `list`, with a local file system implementation shipped.
-- Write: temporary file in the same directory, write, `fsync`, rename to the final name only if absent (content-addressed: an existing name is verified, not replaced), `fsync` the directory (Linux, macOS); on Windows `FlushFileBuffers` and `MoveFileExW` with write-through (in `sys/`).
-- Manifest: an immutable file per manifest version named by its own hash, plus a small pointer file per original replaced atomically; the previous manifest stays until a sweep.
-- Read: every read of an original verifies size and BLAKE3 by default (config: verify on scrub only, for speed).
+- `Store` trait: `put_original`, `get_original`, `has_original`, `put_derived`, `get_derived`, `has_derived`, `delete_derived`, `put_manifest`, `get_manifest`, with `LocalStore` (file system) shipped. Layout: `originals/<k0k1>/<k2k3>/<key>`, `derived/<k0k1>/<key>/<file>`, `manifests/<k0k1>/<key>.manifest`.
+- Write: temporary file in the same directory, write, `fsync`, then the final name only if absent (content-addressed: an existing original is verified, an existing derived name with other bytes is a `Conflict`, nothing is replaced). Windows: `MoveFileExW` with write-through and no replace (in `sys/`). Linux and macOS: hard link, then `fsync` the directory. File systems without hard links: check, then rename (D-021). Stale temporary files are swept when the store opens.
+- Manifest: one file per original, replaced atomically (temporary file, rename, directory sync); the record carries its own version (D-022).
+- Read: every read of an original verifies its SHA-256 against the key.
 - Scrub: re-hash originals and derived files on a schedule the host drives; mismatches are reported through the observer and never "repaired" over the original.
 - Tests: the store runs against `outage`'s simulated disk at every crash point, including a second crash during recovery; acknowledged files must be complete and verified, no partial file under a final name.
 
@@ -888,7 +888,7 @@ A version is done when every item in its roadmap row is implemented, tested (uni
 | O-4 | Keep WebP in the default plan (AVIF has about 96.6% support) | 0.3 | keep: adds coverage for older Safari and some app views; config can drop it |
 | O-5 | Watermark defaults in the library itself | 0.3 | off by default; a product config turns it on per preset (see O-10) |
 | O-6 | `std::arch` SIMD in resize and metric if plain loops leave a measurable gap | 0.6 | measure first |
-| O-7 | MSRV if an engine needs more than 1.85 | 0.1 | core at 1.85; record any engine that forces a raise |
+| O-7 | MSRV if an engine needs more than 1.85 | 0.1 | **answered:** 1.89, forced by `mozjpeg-rs` and `jxl` (D-020) |
 | O-8 | Repository visibility (the media plan says public like other WASP libraries; current instruction is private) | first release | private until James says otherwise |
 | O-9 | HEVC tile decode through ffmpeg vs libde265 in the worker | 0.3 | ffmpeg first (already required for video); libde265 adapter as P2 |
 | O-10 | **James to confirm:** watermark design for the boat beta (logo or text, anchor, opacity, scale, tiling, which presets and video) | 0.3 | the library offers every option (8.7) with watermarks off by default; the product config picks |
@@ -935,6 +935,9 @@ A version is done when every item in its roadmap row is implemented, tested (uni
 | D-017 | 2026-12-12 | Device sizes (wide, view, tablet, mobile) are named presets over the responsive ladder, with optional per-preset crops | covers James's device variants without duplicating files the ladder already provides; art-directed crops stay possible |
 | D-018 | 2026-12-12 | The manifest carries URL paths from a config template | James wants a URL back when media is submitted; the path is known from the recipe before any CDN step |
 | D-019 | 2026-12-12 | In WASP, the host owns storage: media-forge is called synchronously from wasp's job queue and returns outputs (bytes for images, files for video and audio) plus a manifest; `LocalStore` serves standalone use | gateway-io builds the originals store; one owner per store; the library stays blocking and runtime-free |
+| D-020 | 2026-12-12 | MSRV 1.89 | `mozjpeg-rs` 0.9 and `jxl` 0.8 require it; both are the chosen engines (section 7) and have no older equivalent with the same license and quality |
+| D-021 | 2026-12-12 | Where hard links are missing (FAT, some network mounts, `outage`'s simulated disk), a no-replace write checks for the name and then renames | two racing writers of one content-addressed name write the same bytes, so only the `Conflict` check is lost in that race; durability is unchanged and covered by the crash tests |
+| D-022 | 2026-12-12 | `LocalStore` keeps one manifest file per original, replaced atomically, instead of versioned files plus a pointer | in WASP the host owns manifests (D-019); the standalone store needs only the latest record, and the record carries its own version |
 
 ---
 

@@ -11,6 +11,27 @@
 
 ## [Unreleased]
 
+### Added
+
+- Format sniffing by content (`sniff`, `check_declared`), refusing SVG and
+  markup; `probe` for JPEG, PNG, WebP, GIF, HEIC/AVIF, JPEG XL, BMP and TIFF
+  headers without decoding pixels.
+- `Limits` for bytes, pixels, edges, frames, metadata blocks and memory, with
+  an image memory estimate; typed `Error`, `Refusal` and `StoreFailure` with
+  stable codes.
+- Bounded EXIF reader (orientation, capture time, GPS presence, artist,
+  copyright) and an ISOBMFF/HEIF container parser (items, grids, alpha, gain
+  maps, transforms).
+- Keys and names: `OriginalKey` (SHA-256), `ContentId` (BLAKE3), `RecipeId`,
+  `Canonical`, `DerivedName`.
+- `Store` and `LocalStore`: crash-safe writes, originals verified on every
+  read, derived names never reused for other bytes, atomic manifest replace,
+  scrub; crash tests with `outage`.
+
+### Changed
+
+- MSRV raised to 1.89, required by the `mozjpeg-rs` and `jxl` engines.
+
 ---
 
 ## [0.1.0] - 2026-12-12

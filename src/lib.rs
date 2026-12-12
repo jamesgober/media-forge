@@ -8,15 +8,52 @@
 //!
 //! ## Status
 //!
-//! Scaffold. The design is written down in `dev/PLAN.md` and the milestone
-//! schedule in `dev/ROADMAP.md` (both in the
-//! [repository](https://github.com/jamesgober/media-forge)); the public API
-//! is locked in `0.2.0`.
+//! Under construction toward `0.3.0` (images). The design is written down in
+//! `dev/PLAN.md` (in the [repository](https://github.com/jamesgober/media-forge)).
 
 #![doc(html_root_url = "https://docs.rs/media-forge")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::todo,
+    clippy::unimplemented
+)]
+#![deny(
+    clippy::dbg_macro,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::unreachable
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+mod bytes;
+pub mod container;
+mod error;
+#[cfg(feature = "hash")]
+mod ids;
+mod limits;
+pub mod metadata;
+mod probe;
+mod sniff;
+#[cfg(feature = "hash")]
+pub mod store;
+#[allow(dead_code)]
+mod sys;
+#[doc(hidden)]
+pub mod testdata;
+
+pub use error::{Error, Refusal, Result, StoreFailure};
+#[cfg(feature = "hash")]
+pub use ids::{Canonical, ContentId, DerivedName, OriginalKey, PIPELINE_VERSION, RecipeId};
+pub use limits::{Limits, estimate_image_memory};
+pub use metadata::Orientation;
+pub use probe::{Probe, probe, probe_with};
+pub use sniff::{Format, MediaKind, check_declared, sniff};
+#[cfg(feature = "hash")]
+pub use store::{LocalStore, ScrubReport, Store};
 
 /// Crate version string, populated by Cargo at build time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

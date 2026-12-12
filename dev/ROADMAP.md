@@ -19,7 +19,7 @@ Exit: `docs/API.md` written for images, video and audio and approved; core types
 - [ ] Sniff and header probe for every image format; frames and arena.
 - [ ] Store trait and local content-addressed store; crash-safe writes tested with `outage` at every crash point.
 - [ ] Content id and recipe id (crypt-io BLAKE3, SHA-256 for originals).
-- [ ] Open decisions O-1, O-2, O-4, O-5, O-7 and James's O-10 to O-13 answered.
+- [ ] Open decisions O-1, O-2, O-4, O-5 and James's O-10 to O-13 answered (O-7 answered: MSRV 1.89, D-020).
 
 ## v0.3.0 - Images (the beta set)
 Exit: dealer photos from any phone or camera produce the full delivery set, scored, stripped, watermarked when configured, content-addressed; every decoder entry fuzzed; first benchmark pass against libvips and sharp.

@@ -6,7 +6,7 @@ name    = "media-forge"
 version = "0.1.0"
 
 # Minimum Supported Rust Version (MSRV)
-rust-version = "1.85"
+rust-version = "1.89"
 edition = "2024"
 
 # License
@@ -50,13 +50,59 @@ path = "src/lib.rs"
 # engine sits behind its own feature; dev/PLAN.md section 7 records every
 # engine, its license and why it was chosen.
 [features]
-default = []
+default = ["images"]
+
+# Everything the image pipeline needs for the common formats.
+images = ["jpeg", "png", "webp", "avif", "heic", "hash"]
+
+# Content ids, recipe ids and integrity checks (BLAKE3, SHA-256) through crypt-io.
+hash = ["dep:crypt-io"]
+
+# PNG decode and encode (our own codec, DEFLATE from compress-lib).
+png = ["dep:compress-lib"]
+
+# JPEG: zune-jpeg decodes, mozjpeg-rs encodes. Both pure Rust.
+jpeg = ["dep:zune-jpeg", "dep:mozjpeg-rs"]
+
+# WebP: image-webp decodes (pure Rust), libwebp encodes (C, built from source).
+webp = ["dep:image-webp", "dep:libwebp-sys"]
+
+# AVIF: ravif (rav1e) encodes, rav1d decodes; the container is ours.
+avif = ["dep:ravif", "dep:rav1d"]
+
+# Assembly for the AV1 engines. Needs NASM on x86_64; much faster.
+avif-asm = ["avif", "ravif/asm", "rav1d/asm"]
+
+# HEIC/HEIF input. The container is ours; HEVC tiles are decoded by an
+# ffmpeg program found at run time, in a separate process.
+heic = []
+
+# JPEG XL input through jxl-rs (pure Rust).
+jxl = ["dep:jxl"]
 
 
 # DEPENDENCIES
 # #################################
 [dependencies]
-# Each dependency is added with the first code that needs it.
+crypt-io     = { version = "1.11", optional = true, default-features = false, features = ["std", "hash-blake3", "hash-sha2"] }
+compress-lib = { version = "1.1",  optional = true }
+zune-jpeg    = { version = "0.5.15", optional = true }
+mozjpeg-rs   = { version = "0.9.2", optional = true }
+image-webp   = { version = "0.2.5", optional = true }
+libwebp-sys  = { version = "0.14.5", optional = true }
+ravif        = { version = "0.13", optional = true, default-features = false }
+rav1d        = { version = "1.1", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+jxl          = { version = "0.8", optional = true }
+
+# Crash testing: built only with RUSTFLAGS="--cfg outage".
+[target.'cfg(outage)'.dependencies]
+outage = "0.9"
+
+
+# LINTS
+# #################################
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)'] }
 
 
 # DEV DEPENDENCIES
