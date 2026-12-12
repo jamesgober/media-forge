@@ -40,6 +40,10 @@
   progressive scans; mozjpeg-rs encoding with no metadata.
 - WebP adapter: image-webp decoding (first frame of animations); libwebp
   encoding through its advanced API (sharp YUV, lossless mode).
+- `metadata::strip`: lossless metadata removal for JPEG, PNG and WebP. The
+  compressed pixels are copied untouched; the orientation survives as a fresh
+  one-entry EXIF block and the colour description is kept. EXIF (GPS
+  included), XMP, IPTC, comments, text chunks and data after the image go.
 
 ### Changed
 

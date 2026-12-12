@@ -6,15 +6,7 @@
 /// CRC-32 (IEEE), as PNG chunks use.
 #[must_use]
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    crate::bytes::crc32(data)
 }
 
 /// A PNG chunk with its length and CRC.
@@ -93,6 +85,17 @@ pub fn jpeg_with_exif(width: u16, height: u16, tiff: &[u8]) -> Vec<u8> {
     v.extend_from_slice(&height.to_be_bytes());
     v.extend_from_slice(&width.to_be_bytes());
     v.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    v
+}
+
+/// A structurally complete JPEG: [`jpeg_header`] followed by a scan header,
+/// a few bytes of scan data and the end marker. Not decodable.
+#[must_use]
+pub fn jpeg_file(width: u16, height: u16, orientation: u16) -> Vec<u8> {
+    let mut v = jpeg_header(width, height, orientation);
+    v.extend_from_slice(&[0xFF, 0xDA, 0, 12, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0]);
+    v.extend_from_slice(&[0x12, 0x34, 0xFF, 0x00, 0x56]);
+    v.extend_from_slice(&[0xFF, 0xD9]);
     v
 }
 

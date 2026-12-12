@@ -7,8 +7,10 @@
 //! [`MetadataPolicy`] keeps.
 
 pub(crate) mod exif;
+mod strip;
 
 pub use exif::{Exif, GpsPosition, parse_exif};
+pub use strip::strip;
 
 /// EXIF orientation (TIFF tag 274), values 1 to 8.
 ///
