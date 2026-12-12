@@ -390,4 +390,46 @@ mod tests {
             );
         }
     }
+
+    /// A WebP whose only image chunk is an empty or short `VP8X`, beside
+    /// `ALPH`, `ICCP` and an unknown chunk, must be refused, never accepted
+    /// in a form a second pass refuses. Found by fuzzing a sibling strip.
+    #[test]
+    fn test_webp_without_a_kept_image_chunk_is_refused() {
+        let chunk = |kind: &[u8; 4], body: &[u8]| {
+            let mut c = kind.to_vec();
+            c.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            c.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                c.push(0);
+            }
+            c
+        };
+        let file = |vp8x: &[u8], with_bitstream: bool| {
+            let mut body = b"WEBP".to_vec();
+            body.extend(chunk(b"ALPH", b""));
+            body.extend(chunk(b"VP8X", vp8x));
+            body.extend(chunk(b"ICCP", b""));
+            body.extend(chunk(b"ZZZZ", b"x"));
+            if with_bitstream {
+                body.extend(chunk(b"VP8L", &[0x2F, 0, 0, 0, 0]));
+            }
+            let mut f = b"RIFF".to_vec();
+            f.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            f.extend(body);
+            f
+        };
+        let limits = Limits::default();
+        assert!(strip(&file(b"", false), &limits).is_err());
+        for n in 0..=10 {
+            for bits in [false, true] {
+                let input = file(&[0u8; 10][..n], bits);
+                // Refused, or accepted and the same when stripped again.
+                check(&input, false);
+                if n < 10 {
+                    assert!(strip(&input, &limits).is_err(), "VP8X of {n} bytes");
+                }
+            }
+        }
+    }
 }

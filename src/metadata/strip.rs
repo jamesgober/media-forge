@@ -295,7 +295,9 @@ fn strip_webp(data: &[u8]) -> Result<Vec<u8>> {
             let at = body.len();
             body.extend_from_slice(&data[i..chunk_end]);
             if &kind == b"VP8X" {
-                if len == 0 {
+                // Short of its 10-byte header it is not an image: refuse it
+                // here rather than keep a chunk a later pass would refuse.
+                if len < 10 {
                     return Err(Error::corrupt("webp VP8X"));
                 }
                 // No metadata flags for chunks that are gone.
