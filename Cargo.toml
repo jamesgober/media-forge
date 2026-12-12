@@ -70,8 +70,10 @@ webp = ["dep:image-webp", "dep:libwebp-sys"]
 # AVIF: ravif (rav1e) encodes, rav1d decodes; the container is ours.
 avif = ["dep:ravif", "dep:rav1d"]
 
-# Assembly for the AV1 engines. Needs NASM on x86_64; much faster.
-avif-asm = ["avif", "ravif/asm", "rav1d/asm"]
+# Assembly for the AV1 encoder (rav1e). Needs NASM on x86_64; much faster.
+# rav1d's assembly is left off: its published 1.1 crate cannot build the
+# arm assembly (a header is missing from the package).
+avif-asm = ["avif", "ravif/asm"]
 
 # HEIC/HEIF input. The container is ours; HEVC tiles are decoded by an
 # ffmpeg program found at run time, in a separate process.

@@ -12,7 +12,12 @@ feature-depth = 1
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
-ignore = []
+ignore = [
+    # paste: unmaintained, not a vulnerability. A compile-time proc-macro used
+    # by both AV1 engines (rav1e, rav1d); no paste code reaches the binary.
+    # Revisit when either engine drops it (dev/PLAN.md D-026).
+    { id = "RUSTSEC-2024-0436", reason = "build-time macro of the AV1 engines; unmaintained only" },
+]
 
 [licenses]
 allow = [
@@ -30,7 +35,11 @@ allow = [
     "0BSD",
 ]
 confidence-threshold = 0.93
-exceptions = []
+exceptions = [
+    # Only in rav1e's fuzzing builds (cfg(fuzzing)); never part of ours.
+    # NCSA is the permissive LLVM license libFuzzer ships under.
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
 
 [bans]
 multiple-versions = "warn"

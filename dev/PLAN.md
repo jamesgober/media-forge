@@ -430,7 +430,7 @@ The coordinator's decision (2026-12-12): wrap proven engines for AV1/AVIF encode
 |---|---|---|---|
 | zune-jpeg, mozjpeg-rs, image-webp, jxl-rs, symphonia, crypt-io, compress-lib | cargo only | cargo only | cargo only |
 | ravif / rav1e | cargo; NASM recommended (x86_64 assembly, large speed-up; the spike ran without it) | cargo; NASM from winget recommended | cargo; aarch64 assembly through the system assembler |
-| rav1d | cargo; NASM for x86_64 assembly (optional) | same | cargo |
+| rav1d | cargo; assembly off (D-025) | same | cargo |
 | libwebp-sys | C sources vendored, built by `cc` with gcc or clang | MSVC (built in the spike) | Xcode command line tools |
 | lcms2 (P2) | vendored C via `cc` | MSVC | Xcode CLT |
 | ffmpeg | distro package or our documented LGPL build script (`--disable-gpl --disable-nonfree --enable-libsvtav1 --enable-libdav1d --enable-libopus --enable-libvmaf --enable-libzimg --enable-libopenh264`); AlmaLinux: RPM Fusion's build (GPL, includes x264) or ours | BtbN LGPL builds or gyan.dev full builds (GPL) | Homebrew (GPL) or our LGPL build script |
@@ -942,6 +942,8 @@ A version is done when every item in its roadmap row is implemented, tested (uni
 | D-022 | 2026-12-12 | `LocalStore` keeps one manifest file per original, replaced atomically, instead of versioned files plus a pointer | in WASP the host owns manifests (D-019); the standalone store needs only the latest record, and the record carries its own version |
 | D-023 | 2026-12-12 | A quality target missed at the highest encoder setting flags the rendition (`target_met = false`) instead of failing the job | section 8.6 keeps the best result; a failed job would lose a usable file |
 | D-024 | 2026-12-12 | The manifest is JSON with a `manifest` format version, written and read by our own code; unknown versions are refused | WASP and other hosts read it with any JSON library; the core keeps zero dependencies |
+| D-025 | 2026-12-12 | `avif-asm` enables rav1e's assembly only; rav1d runs without assembly | rav1d 1.1's published crate cannot build its arm assembly (`asm-offsets.h` is missing from the package), which broke `--all-features` on macOS; decode speed is measured in 0.6, where scoring AVIF from rav1e's reconstruction may remove most decodes |
+| D-026 | 2026-12-12 | `cargo deny` ignores RUSTSEC-2024-0436 (`paste` unmaintained) and allows NCSA for `libfuzzer-sys` only | `paste` is a build-time macro of both AV1 engines, with no code in the binary; `libfuzzer-sys` appears only in rav1e's `cfg(fuzzing)` builds |
 
 ---
 
