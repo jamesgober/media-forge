@@ -29,6 +29,26 @@ mod yuv;
 use crate::error::{Error, Result};
 use crate::frame::Frame;
 use crate::metadata::Orientation;
+use crate::sniff::Format;
+
+/// The engine that writes `format`, as `name major.minor` (the version
+/// requirement in `Cargo.toml`), or `None` when it is not compiled in or
+/// the format is not an output. It is part of every recipe id, so moving to
+/// a new engine version gives every derived file a new name.
+#[must_use]
+pub fn encoder(format: Format) -> Option<&'static str> {
+    match format {
+        #[cfg(feature = "avif")]
+        Format::Avif => Some("ravif 0.13"),
+        #[cfg(feature = "webp")]
+        Format::WebP => Some("libwebp-sys 0.14"),
+        #[cfg(feature = "jpeg")]
+        Format::Jpeg => Some("mozjpeg-rs 0.9"),
+        #[cfg(feature = "png")]
+        Format::Png => Some("media-forge-png 1 compress-lib 1.1"),
+        _ => None,
+    }
+}
 
 /// Stack reserved for engine work. rav1d needs about 1 MiB in release builds
 /// and 2 MiB in debug builds; this is reserved address space, committed only
@@ -114,6 +134,35 @@ pub struct Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine strings follow the version requirements in Cargo.toml, so
+    /// an engine upgrade cannot leave recipe ids unchanged.
+    #[test]
+    fn test_encoder_versions_match_cargo_toml() {
+        let toml = include_str!("../../Cargo.toml");
+        let requirement = |dep: &str| -> String {
+            let line = toml
+                .lines()
+                .find(|l| l.split('=').next().is_some_and(|k| k.trim() == dep))
+                .unwrap_or_else(|| panic!("{dep} not in Cargo.toml"));
+            let v = line.split("version").nth(1).unwrap();
+            let v = v.split('"').nth(1).unwrap();
+            v.split('.').take(2).collect::<Vec<_>>().join(".")
+        };
+        for (format, dep) in [
+            (Format::Avif, "ravif"),
+            (Format::WebP, "libwebp-sys"),
+            (Format::Jpeg, "mozjpeg-rs"),
+            (Format::Png, "compress-lib"),
+        ] {
+            if let Some(e) = encoder(format) {
+                let want = format!("{dep} {}", requirement(dep));
+                assert!(e.contains(&want), "{e} does not name {want}");
+            }
+        }
+        assert_eq!(encoder(Format::Gif), None);
+        assert_eq!(encoder(Format::Heic), None);
+    }
 
     #[test]
     fn test_on_own_stack_turns_a_panic_into_an_error() {

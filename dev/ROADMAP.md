@@ -36,6 +36,7 @@ Exit: dealer photos from any phone or camera produce the full delivery set, scor
 - [ ] Image watermark (anchor, margin, opacity, scale).
 - [ ] ThumbHash, dominant colour.
 - [ ] Format plan, deferred renditions, manifest, reprocess.
+  - Done: format plan, manifest (JSON, strict reader), path template. Next: deferred builds and reprocess with the pipeline.
 - [ ] Isolation worker (separate executable or re-entered host binary) with OS limits.
 - [ ] Tier 1 and Tier 2 image API; `Forge` with bounded queue and memory admission.
 - [ ] Fuzz targets for every image decoder entry, ICC, EXIF, containers; attack tests T1 to T8, T12, T13.

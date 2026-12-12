@@ -72,6 +72,55 @@ pub struct ImageConfig {
     pub output_color: OutputColor,
     /// AVIF bit depth: 8 (default) or 10.
     pub avif_bit_depth: u8,
+    /// URL path of each derived file, filled from `{original_key}`,
+    /// `{preset}`, `{width}`, `{recipe_tag}` and `{ext}`. Default
+    /// `/i/{original_key}/{preset}-{width}-{recipe_tag}.{ext}`.
+    pub path_template: String,
+}
+
+/// The default `image.path_template`.
+pub const DEFAULT_PATH_TEMPLATE: &str = "/i/{original_key}/{preset}-{width}-{recipe_tag}.{ext}";
+
+/// Placeholders `image.path_template` may use.
+const PATH_FIELDS: [&str; 5] = ["original_key", "preset", "width", "recipe_tag", "ext"];
+
+/// Problems with a path template: unknown or unclosed placeholders, or a
+/// template without `{original_key}` and `{recipe_tag}` (without them two
+/// different files could share a URL).
+pub(crate) fn path_template_problems(t: &str) -> Vec<String> {
+    let mut p = Vec::new();
+    let mut rest = t;
+    let mut seen = Vec::new();
+    let mut stray = false;
+    while let Some(open) = rest.find('{') {
+        stray |= rest[..open].contains('}');
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            p.push("image.path_template has an unclosed '{'".to_string());
+            return p;
+        };
+        let field = &after[..close];
+        if PATH_FIELDS.contains(&field) {
+            seen.push(field);
+        } else {
+            p.push(format!(
+                "image.path_template: unknown placeholder {{{field}}}"
+            ));
+        }
+        rest = &after[close + 1..];
+    }
+    if stray || rest.contains('}') {
+        p.push("image.path_template has a '}' without '{'".to_string());
+    }
+    for need in ["original_key", "recipe_tag"] {
+        if !seen.contains(&need) {
+            p.push(format!("image.path_template must contain {{{need}}}"));
+        }
+    }
+    if t.chars().any(char::is_control) {
+        p.push("image.path_template contains control characters".to_string());
+    }
+    p
 }
 
 /// The colour space of delivered images.
@@ -192,6 +241,7 @@ impl Default for ImageConfig {
             ],
             output_color: OutputColor::Srgb,
             avif_bit_depth: 8,
+            path_template: DEFAULT_PATH_TEMPLATE.to_string(),
         }
     }
 }
@@ -446,6 +496,13 @@ impl Config {
                 self.image.avif_bit_depth = u8::try_from(parse_u32(key, v)?)
                     .map_err(|_| bad(key, v, "expected 8 or 10"))?;
             }
+            "image.path_template" => {
+                let t = v.trim();
+                if let Some(first) = path_template_problems(t).into_iter().next() {
+                    return Err(bad(key, v, &first));
+                }
+                self.image.path_template = t.to_string();
+            }
             "quality.target_large" => self.quality.target_large = parse_f32(key, v)?,
             "quality.target_small" => self.quality.target_small = parse_f32(key, v)?,
             "quality.small_max_width" => self.quality.small_max_width = parse_u32(key, v)?,
@@ -662,6 +719,7 @@ impl Config {
                 ));
             }
         }
+        p.extend(path_template_problems(&i.path_template));
         if !matches!(i.avif_bit_depth, 8 | 10) {
             p.push(format!(
                 "image.avif_bit_depth is {}; use 8 or 10",
@@ -845,6 +903,31 @@ mod tests {
     #[test]
     fn test_default_config_is_valid() {
         assert_eq!(problems(&Config::default()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_path_template_is_checked() {
+        let mut c = Config::default();
+        c.set(
+            "image.path_template",
+            "https://cdn.example/{original_key}/{recipe_tag}.{ext}",
+        )
+        .unwrap();
+        assert!(c.validate().is_ok());
+        for bad in [
+            "/i/{original_key}/{preset}.{ext}",
+            "/i/{recipe_tag}.{ext}",
+            "/i/{original_key}/{recipe_tag}/{size}",
+            "/i/{original_key}/{recipe_tag",
+            "/i/{original_key}}/{recipe_tag}",
+        ] {
+            assert!(c.set("image.path_template", bad).is_err(), "{bad}");
+        }
+        c.image.path_template = "/x".to_string();
+        let Err(Error::Config(problems)) = c.validate() else {
+            panic!("expected config problems")
+        };
+        assert_eq!(problems.len(), 2);
     }
 
     #[test]

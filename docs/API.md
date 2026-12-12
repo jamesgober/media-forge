@@ -168,7 +168,11 @@ let manifest = out.manifest();                   // what was built and what is d
 
 ### Manifest
 
-One record per original, JSON, written by `Manifest::to_json()` and read by `Manifest::from_json()` (strict: unknown versions are refused). Hosts that own storage keep it however they like; `LocalStore` keeps one file per original.
+One record per original, JSON, written by `Manifest::to_json()` and read by `Manifest::from_json()` (strict: unknown versions, unknown fields and malformed values are refused). Hosts that own storage keep it however they like; `LocalStore` keeps one file per original. **(in)**: `manifest::{Manifest, Original, Placeholder, Entry, Built, MANIFEST_VERSION}`, `Entry::planned` for a rendition of a plan.
+
+### Plan **(in)**
+
+`plan::plan(&Config, &Source, &Request) -> Result<Plan>` lists every rendition before any pixel is decoded: size (no upscale, capped by `max_width`/`max_height`, the largest fitting size added once when a rung is cut), crop (aspect or exact size around the focal point), format (alpha turns JPEG into PNG; graphics use lossless WebP and PNG), quality target (preset, else the size class), deferred flag, watermark and engine. Each `Planned` gives `recipe()`, `name()` and `path(template)`. `Source::from_probe` turns the probe's size upright. A request without a preset uses the config's `default` preset when there is one, else the plain ladder, under the preset name `default`.
 
 ```json
 {

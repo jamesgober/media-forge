@@ -40,7 +40,11 @@ pub mod frame;
 #[cfg(feature = "hash")]
 mod ids;
 mod limits;
+#[cfg(feature = "hash")]
+pub mod manifest;
 pub mod metadata;
+#[cfg(feature = "hash")]
+pub mod plan;
 mod probe;
 pub mod resize;
 mod sniff;

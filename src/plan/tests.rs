@@ -1,0 +1,309 @@
+use super::*;
+use crate::metadata::Orientation;
+
+fn photo(width: u32, height: u32) -> Source {
+    Source {
+        width,
+        height,
+        alpha: false,
+        graphic: false,
+    }
+}
+
+fn widths(p: &Plan, format: Format) -> Vec<(u32, u32)> {
+    p.outputs
+        .iter()
+        .filter(|o| o.format == format)
+        .map(|o| (o.width, o.height))
+        .collect()
+}
+
+fn key() -> OriginalKey {
+    OriginalKey::of(b"original bytes")
+}
+
+#[test]
+fn test_default_ladder() {
+    let c = Config::default();
+    let p = plan(&c, &photo(4032, 3024), &Request::default()).unwrap();
+    assert_eq!(
+        widths(&p, Format::Avif),
+        [
+            (320, 240),
+            (480, 360),
+            (768, 576),
+            (1080, 810),
+            (1440, 1080),
+            (1920, 1440),
+            (2560, 1920)
+        ]
+    );
+    assert_eq!(p.outputs.len(), 21);
+    // <picture> order within a width.
+    let first: Vec<Format> = p.outputs[..3].iter().map(|o| o.format).collect();
+    assert_eq!(first, [Format::Avif, Format::WebP, Format::Jpeg]);
+    let deferred: Vec<(Format, u32)> = p.deferred().map(|o| (o.format, o.width)).collect();
+    assert_eq!(
+        deferred,
+        [
+            (Format::Avif, 1440),
+            (Format::Avif, 1920),
+            (Format::Avif, 2560)
+        ]
+    );
+    for o in &p.outputs {
+        let want = if o.width <= 768 { 80.0 } else { 85.0 };
+        assert_eq!(o.target, Some(want));
+        assert_eq!(o.preset, DEFAULT_PRESET);
+        assert!(!o.lossless);
+    }
+    // Every rendition has its own name.
+    let mut names: Vec<String> = p
+        .outputs
+        .iter()
+        .map(|o| o.name(&key()).unwrap().as_path())
+        .collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 21);
+}
+
+#[test]
+fn test_no_upscale_and_caps() {
+    let c = Config::default();
+    // Smaller than most rungs: the source width is added once.
+    let p = plan(&c, &photo(600, 400), &Request::default()).unwrap();
+    assert_eq!(
+        widths(&p, Format::Jpeg),
+        [(320, 213), (480, 320), (600, 400)]
+    );
+    // Portrait: the 2560 height cap limits the width to 1920.
+    let p = plan(&c, &photo(3024, 4032), &Request::default()).unwrap();
+    let w = widths(&p, Format::Jpeg);
+    assert_eq!(w.last(), Some(&(1920, 2560)));
+    assert!(w.iter().all(|&(_, h)| h <= 2560));
+    // Tiny.
+    let p = plan(&c, &photo(1, 1), &Request::default()).unwrap();
+    assert_eq!(widths(&p, Format::Jpeg), [(1, 1)]);
+}
+
+#[test]
+fn test_aspect_crop_follows_the_focal_point() {
+    let c = Config::default();
+    let card = |focal| Request {
+        preset: Some("card".to_string()),
+        focal_point: Some(focal),
+        ..Request::default()
+    };
+    for (focal, x) in [
+        ((0.0, 0.5), 0),
+        ((0.5, 0.5), 240),
+        ((1.0, 0.5), 480),
+        ((0.6, 0.0), 432),
+    ] {
+        let p = plan(&c, &photo(1920, 1080), &card(focal)).unwrap();
+        let o = &p.outputs[0];
+        assert_eq!(
+            o.crop,
+            Crop {
+                x,
+                y: 0,
+                width: 1440,
+                height: 1080
+            },
+            "{focal:?}"
+        );
+        assert_eq!(
+            widths(&p, Format::Jpeg),
+            [(320, 240), (480, 360), (768, 576)]
+        );
+    }
+    // A tall source loses rows instead.
+    let p = plan(&c, &photo(1000, 2000), &card((0.5, 0.0))).unwrap();
+    assert_eq!(
+        p.outputs[0].crop,
+        Crop {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 750
+        }
+    );
+}
+
+#[test]
+fn test_exact_size_preset() {
+    let c = Config::default();
+    let og = Request {
+        preset: Some("og".to_string()),
+        ..Request::default()
+    };
+    // An exact size is delivered even from a smaller source.
+    let p = plan(&c, &photo(800, 600), &og).unwrap();
+    assert_eq!(p.outputs.len(), 1);
+    let o = &p.outputs[0];
+    assert_eq!((o.width, o.height, o.format), (1200, 630, Format::Jpeg));
+    assert_eq!(
+        o.crop,
+        Crop {
+            x: 0,
+            y: 90,
+            width: 800,
+            height: 420
+        }
+    );
+    assert_eq!(o.target, Some(85.0));
+}
+
+#[test]
+fn test_alpha_and_graphics() {
+    let c = Config::default();
+    let mut s = photo(1000, 1000);
+    s.alpha = true;
+    let p = plan(&c, &s, &Request::default()).unwrap();
+    let f: Vec<(Format, bool)> = p.outputs[..3]
+        .iter()
+        .map(|o| (o.format, o.lossless))
+        .collect();
+    assert_eq!(
+        f,
+        [
+            (Format::Avif, false),
+            (Format::WebP, false),
+            (Format::Png, true)
+        ]
+    );
+    assert_eq!(p.outputs[2].target, None);
+    s.graphic = true;
+    let p = plan(&c, &s, &Request::default()).unwrap();
+    let f: Vec<(Format, bool)> = p.outputs[..2]
+        .iter()
+        .map(|o| (o.format, o.lossless))
+        .collect();
+    assert_eq!(f, [(Format::WebP, true), (Format::Png, true)]);
+    assert!(p.outputs.iter().all(|o| o.target.is_none()));
+    // Only AVIF asked for, for a graphic: PNG is the fallback.
+    let only_avif = Request {
+        formats: Some(vec![Format::Avif]),
+        ..Request::default()
+    };
+    let p = plan(&c, &s, &only_avif).unwrap();
+    assert!(p.outputs.iter().all(|o| o.format == Format::Png));
+    let gif = Request {
+        formats: Some(vec![Format::Gif]),
+        ..Request::default()
+    };
+    assert!(plan(&c, &s, &gif).is_err());
+}
+
+#[test]
+fn test_overrides_and_eager() {
+    let c = Config::default();
+    let r = Request {
+        widths: Some(vec![500, 100]),
+        formats: Some(vec![Format::WebP]),
+        quality: Some(91.0),
+        eager: true,
+        ..Request::default()
+    };
+    let p = plan(&c, &photo(4000, 2000), &r).unwrap();
+    assert_eq!(widths(&p, Format::WebP), [(100, 50), (500, 250)]);
+    assert!(
+        p.outputs
+            .iter()
+            .all(|o| o.target == Some(91.0) && !o.deferred)
+    );
+}
+
+#[test]
+fn test_refusals() {
+    let c = Config::default();
+    let s = photo(100, 100);
+    let r = |f: fn(&mut Request)| {
+        let mut r = Request::default();
+        f(&mut r);
+        plan(&c, &s, &r)
+    };
+    assert!(r(|r| r.preset = Some("nope".into())).is_err());
+    assert!(r(|r| r.focal_point = Some((1.5, 0.5))).is_err());
+    assert!(r(|r| r.aspect = Some((0, 1))).is_err());
+    assert!(r(|r| r.watermark = Some(Some("logo".into()))).is_err());
+    assert!(plan(&c, &photo(0, 10), &Request::default()).is_err());
+}
+
+#[test]
+fn test_recipe_is_stable_and_complete() {
+    let mut c = Config::default();
+    let r = Request {
+        widths: Some(vec![768]),
+        formats: Some(vec![Format::Avif]),
+        ..Request::default()
+    };
+    let s = photo(1600, 1200);
+    let p = plan(&c, &s, &r).unwrap();
+    let o = &p.outputs[0];
+    // A change to this text changes every derived name; it must come with
+    // a PIPELINE_VERSION bump.
+    assert_eq!(
+        o.recipe_text(),
+        "kind=image\nsize=768x576\ncrop=0,0,1600x1200\nresize=lanczos3-linear\n\
+         format=avif\nlossless=0\ntarget=80\nprobes=6\ntolerance=1.5\navif_bit_depth=8\n\
+         color=srgb\nmetadata=copyright:0,artist:0\nwatermark=none\nencoder=ravif 0.13\n"
+    );
+    let tag = o.recipe(&key()).tag();
+    assert_eq!(
+        plan(&c, &s, &r).unwrap().outputs[0].recipe(&key()).tag(),
+        tag
+    );
+    // Anything that changes the bytes changes the recipe.
+    c.quality.tolerance = 1.0;
+    assert_ne!(
+        plan(&c, &s, &r).unwrap().outputs[0].recipe(&key()).tag(),
+        tag
+    );
+    let c = Config::default();
+    let mut marked = r.clone();
+    marked.watermark = Some(Some("logo".into()));
+    marked.watermark_ids.insert("logo".into(), "id-1".into());
+    let a = plan(&c, &s, &marked).unwrap().outputs[0]
+        .recipe(&key())
+        .tag();
+    marked.watermark_ids.insert("logo".into(), "id-2".into());
+    let b = plan(&c, &s, &marked).unwrap().outputs[0]
+        .recipe(&key())
+        .tag();
+    assert_ne!(a, b);
+    assert_ne!(a, tag);
+    // And the original is part of it.
+    assert_ne!(o.recipe(&OriginalKey::of(b"other")).tag(), tag);
+}
+
+#[test]
+fn test_names_and_paths() {
+    let c = Config::default();
+    let p = plan(&c, &photo(900, 600), &Request::default()).unwrap();
+    let o = &p.outputs[0];
+    let k = key();
+    let tag = o.recipe(&k).tag();
+    assert_eq!(
+        o.name(&k).unwrap().as_path(),
+        format!("{}/default-320-{tag}.avif", k.as_str())
+    );
+    assert_eq!(
+        o.path(&k, &c.image.path_template),
+        format!("/i/{}/default-320-{tag}.avif", k.as_str())
+    );
+    let jpeg = p.outputs.iter().find(|o| o.format == Format::Jpeg).unwrap();
+    assert!(jpeg.path(&k, &c.image.path_template).ends_with(".jpg"));
+}
+
+#[test]
+fn test_source_from_probe_turns_upright() {
+    let bytes = crate::testdata::jpeg_header(40, 30, 6);
+    let mut probe = crate::probe(&bytes).unwrap();
+    assert_eq!(probe.orientation, Orientation::Rotate90);
+    let s = Source::from_probe(&probe);
+    assert_eq!((s.width, s.height), (30, 40));
+    probe.orientation = Orientation::Normal;
+    assert_eq!(Source::from_probe(&probe).width, 40);
+}

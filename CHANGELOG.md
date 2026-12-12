@@ -65,6 +65,17 @@
   default, plus Mitchell, Catmull-Rom and box. `resize()` handles 8 and
   16-bit frames (any bit depth), sRGB or linear; `fit_within()` sizes a
   bounded rendition. Tested against direct two-dimensional evaluation.
+- `plan`: the format plan. From the config, a preset and the source it
+  lists every rendition with its size, crop around the focal point, format,
+  quality target, deferred flag and recipe, before any decoding. Recipes
+  cover everything that decides the bytes, engine versions included.
+- `manifest`: the per-original JSON record (built and deferred files, names,
+  URL paths, recipes, content ids, scores, placeholder), with a strict
+  reader that refuses unknown versions and fields. The JSON reader and
+  writer are our own.
+- `image.path_template` config key for URL paths of derived files; it must
+  contain `{original_key}` and `{recipe_tag}`.
+- `codec::encoder(format)` names the engine and version behind each output.
 - Every third-party engine (zune-jpeg, mozjpeg, image-webp, libwebp, rav1d,
   rav1e, jxl-rs) runs on its own thread with a 16 MiB stack, so no codec
   depends on the caller's stack size, and an engine panic becomes an
