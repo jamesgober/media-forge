@@ -5,13 +5,19 @@
 //! user strings; there is no shell. Input arrives on stdin and output leaves
 //! on stdout; callers put `-protocol_whitelist pipe` in front of each input
 //! so the program cannot open files or the network on a hostile stream's
-//! behalf. Every run has a wall
-//! time limit (the process is killed when it passes), an exact cap on output
-//! size, and a bounded stderr capture for error messages.
+//! behalf. Every run has a wall time limit (the process is stopped when it
+//! passes), an exact cap on output size (the process is stopped as soon as
+//! it writes more), and a bounded stderr capture for error messages.
+//!
+//! Stopping kills the process started, not its children: an ffmpeg behind
+//! a wrapper program keeps running until it finishes on its own, although
+//! the run returns at once. The isolation launcher (job objects, process
+//! groups) closes that gap.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -78,7 +84,17 @@ impl Ffmpeg {
     }
 }
 
+/// How long the pipes may stay open after the process has exited or been
+/// stopped. A wrapper program (a package manager's shim) can leave the real
+/// ffmpeg running as its child, holding the pipes; past this the run fails
+/// instead of waiting for it.
+const GRACE: Duration = Duration::from_secs(2);
+
 /// Spawn, feed, collect and reap one process.
+///
+/// The pipe threads own their ends and are never joined: if something
+/// outside our control keeps a pipe open, they finish when it closes, and
+/// the run has already returned.
 fn run(mut cmd: Command, input: &[u8], max_out: usize, timeout: Duration) -> Result<Vec<u8>> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -89,81 +105,84 @@ fn run(mut cmd: Command, input: &[u8], max_out: usize, timeout: Duration) -> Res
         // CREATE_NO_WINDOW: no console window for a service process.
         cmd.creation_flags(0x0800_0000);
     }
+    let thread_err = |e: std::io::Error| Error::engine("ffmpeg", format!("pipe thread: {e}"));
     let mut child = cmd
         .spawn()
         .map_err(|e| Error::engine("ffmpeg", format!("could not start: {e}")))?;
-    let result = std::thread::scope(|s| {
-        let mut stdin = child.stdin.take();
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-        let feeder = s.spawn(move || {
-            if let Some(w) = stdin.as_mut() {
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let input: Arc<[u8]> = Arc::from(input);
+    let fed = std::thread::Builder::new()
+        .name("media-forge-ffmpeg-in".into())
+        .spawn(move || {
+            if let Some(mut w) = stdin {
                 // A process that stops reading early (an error) closes the
                 // pipe; that shows up in its exit status, not here.
-                let _ = w.write_all(input);
+                let _ = w.write_all(&input);
             }
-            drop(stdin);
         });
-        let reader = s.spawn(move || -> std::io::Result<(Vec<u8>, bool)> {
+    let (out_tx, out_rx) = mpsc::channel::<std::io::Result<(Vec<u8>, bool)>>();
+    let read = std::thread::Builder::new()
+        .name("media-forge-ffmpeg-out".into())
+        .spawn(move || {
             let mut out = Vec::new();
-            let Some(r) = stdout.as_mut() else {
-                return Ok((out, false));
+            let result = match stdout {
+                Some(r) => r.take(max_out as u64 + 1).read_to_end(&mut out).map(|_| {
+                    let over = out.len() > max_out;
+                    out.truncate(max_out);
+                    (out, over)
+                }),
+                None => Ok((out, false)),
             };
-            let limit = max_out as u64 + 1;
-            r.take(limit).read_to_end(&mut out)?;
-            let over = out.len() > max_out;
-            if over {
-                out.truncate(max_out);
-            }
-            Ok((out, over))
+            let _ = out_tx.send(result);
         });
-        let errors = s.spawn(move || {
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    let errs = std::thread::Builder::new()
+        .name("media-forge-ffmpeg-err".into())
+        .spawn(move || {
             let mut buf = Vec::new();
-            if let Some(r) = stderr.as_mut() {
-                let _ = r.take(STDERR_CAP as u64).read_to_end(&mut buf);
+            if let Some(mut r) = stderr {
+                let _ = (&mut r).take(STDERR_CAP as u64).read_to_end(&mut buf);
+                let _ = err_tx.send(buf);
                 // Keep draining so the process never blocks on a full pipe.
-                let _ = std::io::copy(r, &mut std::io::sink());
+                let _ = std::io::copy(&mut r, &mut std::io::sink());
+            } else {
+                let _ = err_tx.send(buf);
             }
-            buf
         });
-        let status = wait(&mut child, timeout);
-        let _ = feeder.join();
-        let out = reader.join();
-        let err = errors.join().unwrap_or_default();
-        (status, out, err)
-    });
-    let (status, out, err) = result;
-    let message = || {
-        let text = String::from_utf8_lossy(&err);
-        text.lines().last().unwrap_or("").trim().to_string()
-    };
-    let status = status?;
-    let (out, over) = out
-        .map_err(|_| Error::engine("ffmpeg", "output reader failed"))?
-        .map_err(|e| Error::engine("ffmpeg", format!("reading output: {e}")))?;
-    if over {
-        return Err(Error::engine(
-            "ffmpeg",
-            "produced more output than expected",
-        ));
+    if let Err(e) = fed.and(read).and(errs) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(thread_err(e));
     }
-    if !status.success() {
-        return Err(Error::engine(
-            "ffmpeg",
-            format!("exited with {status}: {}", message()),
-        ));
-    }
-    Ok(out)
-}
 
-/// Wait for the child, killing it when `timeout` passes.
-fn wait(child: &mut Child, timeout: Duration) -> Result<std::process::ExitStatus> {
     let deadline = Instant::now() + timeout;
-    loop {
+    let mut output = None;
+    let status = loop {
+        if output.is_none()
+            && let Ok(r) = out_rx.try_recv()
+        {
+            let over = matches!(r, Ok((_, true)));
+            output = Some(r);
+            if over {
+                // More output than the caller allows: stop it now.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::engine(
+                    "ffmpeg",
+                    "produced more output than expected",
+                ));
+            }
+        }
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
+            Ok(Some(status)) => break status,
             Ok(None) => {}
-            Err(e) => return Err(Error::engine("ffmpeg", format!("wait: {e}"))),
+            Err(e) => {
+                let _ = child.kill();
+                return Err(Error::engine("ffmpeg", format!("wait: {e}")));
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -171,7 +190,34 @@ fn wait(child: &mut Child, timeout: Duration) -> Result<std::process::ExitStatus
             return Err(Error::engine("ffmpeg", "timed out and was stopped"));
         }
         std::thread::sleep(Duration::from_millis(2));
+    };
+    let output = match output {
+        Some(r) => r,
+        None => out_rx.recv_timeout(GRACE).map_err(|_| {
+            Error::engine(
+                "ffmpeg",
+                "its output stayed open after it exited (a child process holds it)",
+            )
+        })?,
+    };
+    let err = err_rx.recv_timeout(GRACE).unwrap_or_default();
+    let (out, over) =
+        output.map_err(|e| Error::engine("ffmpeg", format!("reading output: {e}")))?;
+    if over {
+        return Err(Error::engine(
+            "ffmpeg",
+            "produced more output than expected",
+        ));
     }
+    if !status.success() {
+        let text = String::from_utf8_lossy(&err);
+        let last = text.lines().last().unwrap_or("").trim().to_string();
+        return Err(Error::engine(
+            "ffmpeg",
+            format!("exited with {status}: {last}"),
+        ));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -212,6 +258,66 @@ mod tests {
             .unwrap();
         assert_eq!(full.len(), 16 * 16 * 3);
         assert!(f.run(&args, &[], 1, Duration::from_secs(20)).is_err());
+    }
+
+    /// A shell standing in for a wrapper that leaves a child holding the
+    /// pipes (as a package manager's ffmpeg shim does).
+    fn shell(script_windows: &str, script_unix: &str) -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/d", "/c", script_windows]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", script_unix]);
+            c
+        }
+    }
+
+    #[test]
+    fn test_time_limit_holds_when_a_child_keeps_the_pipes() {
+        let start = Instant::now();
+        let cmd = shell("ping -n 30 127.0.0.1", "sleep 30; true");
+        let e = run(cmd, &[], 1 << 20, Duration::from_millis(300)).unwrap_err();
+        assert!(e.to_string().contains("timed out"), "{e}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_exit_with_a_child_holding_the_pipes_returns() {
+        let start = Instant::now();
+        let cmd = shell("start /b ping -n 30 127.0.0.1", "sleep 30 & exit 0");
+        let r = run(cmd, &[], 1 << 20, Duration::from_secs(20));
+        // Either the output arrived or the held pipe was reported; never a
+        // wait for the child.
+        if let Err(e) = r {
+            assert!(e.to_string().contains("stayed open"), "{e}");
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_output_over_the_cap_stops_the_process() {
+        let start = Instant::now();
+        let cmd = shell(
+            "for /l %i in (1,1,200000) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        );
+        let e = run(cmd, &[], 4096, Duration::from_secs(60)).unwrap_err();
+        assert!(e.to_string().contains("more output"), "{e}");
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

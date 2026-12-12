@@ -56,9 +56,12 @@
   configured ffmpeg.
 - `ffmpeg::Ffmpeg`: the driver for ffmpeg as a separate program. Arguments
   are built from typed values only, with no shell; input on stdin, output on
-  stdout capped at the expected size, a wall time limit that stops the
-  process, and bounded stderr for error messages. CI installs ffmpeg on all
-  three systems and the HEIC tests fail there rather than skip.
+  stdout capped at the expected size (the process is stopped as soon as it
+  writes more), a wall time limit that stops the process, and bounded stderr
+  for error messages. A child process left holding the pipes (an ffmpeg
+  behind a wrapper such as a package manager's shim) can no longer hold a
+  run past its limit. CI installs ffmpeg on all three systems and the HEIC
+  tests fail there rather than skip.
 - `resize`: a streaming separable resampler of our own. It works in linear
   light with premultiplied alpha, holds only the rows its vertical filter
   needs (never a full-size float image), and computes taps once. Lanczos3 by
