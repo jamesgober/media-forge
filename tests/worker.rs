@@ -142,3 +142,39 @@ fn test_sandbox_stops_files_processes_and_executable_memory() {
         assert!(report.contains("exec_memory=denied"), "{report}");
     }
 }
+
+/// What a decode in its own process costs over one in this process: run on
+/// demand (`cargo test --release --test worker -- --ignored --nocapture`)
+/// for docs/PERFORMANCE.md.
+#[test]
+#[ignore = "timing, run on demand"]
+fn test_worker_start_up_cost() {
+    use std::time::{Duration, Instant};
+    let limits = Limits::default();
+    let j = jpeg::encode(&frame(Layout::Rgb), &jpeg::EncodeOptions::default()).expect("jpeg");
+    let best = |f: &mut dyn FnMut()| {
+        (0..20)
+            .map(|_| {
+                let t = Instant::now();
+                f();
+                t.elapsed()
+            })
+            .min()
+            .unwrap_or(Duration::ZERO)
+    };
+    let probe = best(&mut || {
+        probe_worker(std::path::Path::new(WORKER), &limits).expect("probe");
+    });
+    let worker = best(&mut || {
+        decode_with_worker(WORKER, Format::Jpeg, &j, &limits).expect("worker");
+    });
+    let local = best(&mut || {
+        jpeg::decode(&j, &limits).expect("decode");
+    });
+    println!(
+        "worker start-up: probe {:.2} ms, 40x30 JPEG decode {:.2} ms in a worker, {:.3} ms in process",
+        probe.as_secs_f64() * 1e3,
+        worker.as_secs_f64() * 1e3,
+        local.as_secs_f64() * 1e3
+    );
+}

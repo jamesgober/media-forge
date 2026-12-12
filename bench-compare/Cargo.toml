@@ -1,0 +1,22 @@
+[package]
+name = "media-forge-bench-compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Measures media-forge against other pipelines and tools (not part of the crate)."
+license = "MIT OR Apache-2.0"
+
+# Its own workspace: never built with the crate or its CI.
+[workspace]
+
+[dependencies]
+media-forge = { path = "..", default-features = false, features = ["jpeg", "hash"] }
+# The spike pipeline the plan measures against (section 12.1).
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+fast_image_resize = "6.2"
+# The reference SSIMULACRA2.
+ssimulacra2 = { version = "0.5", default-features = false }
+
+[profile.release]
+opt-level = 3
+debug = false

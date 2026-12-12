@@ -218,3 +218,15 @@ fn test_hostile_profiles_never_panic() {
         }
     }
 }
+
+#[test]
+fn test_8_bit_srgb_scales_by_257() {
+    // The multiply path gives what the per-code scaling would.
+    let data: Vec<u8> = (0..=255u8).flat_map(|k| [k, 255 - k, k / 2]).collect();
+    let f = Frame::from_vec(256, 1, Layout::Rgb, data.clone()).unwrap();
+    let out = to_srgb16(&f, &Limits::default()).unwrap();
+    for (&a, &b) in data.iter().zip(out.as_slice()) {
+        let want = (f64::from(a) / 255.0 * 65535.0).round() as u16;
+        assert_eq!(b, want);
+    }
+}

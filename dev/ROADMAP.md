@@ -38,7 +38,7 @@ Exit: dealer photos from any phone or camera produce the full delivery set, scor
 - [x] ThumbHash, dominant colour.
 - [x] Format plan, deferred renditions, manifest, reprocess.
 - [x] Isolation worker (separate executable or re-entered host binary) with OS limits.
-  - One process per decode (D-035); reuse is a 0.6 optimisation.
+  - One process per decode (D-035), kept after measuring (D-046).
 - [x] Tier 1 and Tier 2 image API; `Forge` with bounded queue and memory admission.
 - [x] Fuzz targets for every image decoder entry, ICC, EXIF, containers; attack tests T1 to T8, T12, T13.
   - Targets `decode`, `icc`, `exif`, `strip`, with mutation sweeps in `cargo test`. First campaigns: ICC and EXIF clean; every decode crash was the rav1d abort that D-035 isolates.
@@ -71,7 +71,10 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 
 ## v0.6.0 - Optimisation
 - [ ] Full comparison against libvips, sharp, ImageMagick and ffmpeg presets at equal perceptual quality; `docs/PERFORMANCE.md`.
+  - Harness `bench-compare/`; spike pipeline and SSIMULACRA2 measured; resize 1.6x faster with the same bytes (D-044).
+  - libvips, sharp, ImageMagick, real uploads, video footage and the reference box still to come.
 - [ ] Shrink-on-load and SIMD decisions (O-6) made from measurements.
+  - Shrink-on-load: not at 0.6 (D-045). Worker reuse: no (D-046). SIMD: measured, open.
 
 ## v0.7.0 - Hardening
 - [ ] Extended fuzz campaigns; 24 h soak; macOS sandbox depth; review of every threat test.

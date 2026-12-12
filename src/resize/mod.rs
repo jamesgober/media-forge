@@ -213,13 +213,25 @@ impl Resampler {
     fn vertical(&mut self, y: usize) {
         let width = self.dst.0 as usize * self.channels;
         let start = self.v.start(y) as usize;
-        self.out.fill(0.0);
-        for (k, &w) in self.v.weights(y).iter().enumerate() {
-            let slot = (start + k) % self.slots;
-            let src = &self.ring[slot * width..(slot + 1) * width];
-            for (o, &s) in self.out.iter_mut().zip(src) {
-                *o += w * s;
+        let weights = self.v.weights(y);
+        let rows: Vec<&[f32]> = (0..weights.len())
+            .map(|k| {
+                let slot = (start + k) % self.slots;
+                &self.ring[slot * width..(slot + 1) * width]
+            })
+            .collect();
+        // A block of the row is summed over every tap in registers, in tap
+        // order from zero, as a whole-row pass per tap would.
+        const BLOCK: usize = 32;
+        for (b, out) in self.out.chunks_mut(BLOCK).enumerate() {
+            let at = b * BLOCK;
+            let mut acc = [0.0f32; BLOCK];
+            for (&w, row) in weights.iter().zip(&rows) {
+                for (a, &s) in acc.iter_mut().zip(&row[at..at + out.len()]) {
+                    *a += w * s;
+                }
             }
+            out.copy_from_slice(&acc[..out.len()]);
         }
     }
 }
@@ -235,7 +247,31 @@ fn alloc(n: Option<usize>) -> Result<Vec<f32>> {
 
 fn horizontal<const C: usize>(taps: &Taps, src: &[f32], dst: &mut [f32]) {
     let pixels = src.as_chunks::<C>().0;
-    for (x, out) in dst.as_chunks_mut::<C>().0.iter_mut().enumerate() {
+    let out = dst.as_chunks_mut::<C>().0;
+    let stride = taps.stride();
+    let mut x = 0;
+    // Four outputs at once, each summing its own taps in order, so their
+    // chains of multiply-adds overlap. Past `count` the weights are zero
+    // and add exactly 0.0, so the sums equal the one-at-a-time loop's.
+    while x + 4 <= out.len() && taps.start(x + 3) as usize + stride <= pixels.len() {
+        let p = [0, 1, 2, 3].map(|i| {
+            let s = taps.start(x + i) as usize;
+            &pixels[s..s + stride]
+        });
+        let w = [0, 1, 2, 3].map(|i| taps.padded(x + i));
+        let mut acc = [[0.0f32; C]; 4];
+        for k in 0..stride {
+            for i in 0..4 {
+                let wk = w[i][k];
+                for (a, &v) in acc[i].iter_mut().zip(&p[i][k]) {
+                    *a += wk * v;
+                }
+            }
+        }
+        out[x..x + 4].copy_from_slice(&acc);
+        x += 4;
+    }
+    for (x, o) in out.iter_mut().enumerate().skip(x) {
         let start = taps.start(x) as usize;
         let mut acc = [0.0f32; C];
         for (&w, px) in taps.weights(x).iter().zip(&pixels[start..]) {
@@ -243,7 +279,7 @@ fn horizontal<const C: usize>(taps: &Taps, src: &[f32], dst: &mut [f32]) {
                 acc[c] += w * px[c];
             }
         }
-        *out = acc;
+        *o = acc;
     }
 }
 
@@ -255,22 +291,38 @@ impl Resizable for u16 {}
 pub(crate) mod sealed {
     pub trait Sealed {
         fn to_f32(self) -> f32;
+        fn to_index(self) -> usize;
         fn from_unit(v: f32, max: f32) -> Self;
+    }
+    /// `x.round()` for `x` in 0 to 65535, without the library call that
+    /// `round` is on baseline x86-64: the fraction `x - trunc(x)` is exact
+    /// there, and halves round up, as `round` does for positive numbers.
+    #[inline]
+    pub(crate) fn round_unit(v: f32, max: f32) -> u32 {
+        let x = v.clamp(0.0, 1.0) * max;
+        let i = x as u32;
+        if x - i as f32 >= 0.5 { i + 1 } else { i }
     }
     impl Sealed for u8 {
         fn to_f32(self) -> f32 {
             f32::from(self)
         }
+        fn to_index(self) -> usize {
+            usize::from(self)
+        }
         fn from_unit(v: f32, max: f32) -> Self {
-            (v.clamp(0.0, 1.0) * max).round() as u8
+            round_unit(v, max) as u8
         }
     }
     impl Sealed for u16 {
         fn to_f32(self) -> f32 {
             f32::from(self)
         }
+        fn to_index(self) -> usize {
+            usize::from(self)
+        }
         fn from_unit(v: f32, max: f32) -> Self {
-            (v.clamp(0.0, 1.0) * max).round() as u16
+            round_unit(v, max) as u16
         }
     }
 }
@@ -303,39 +355,55 @@ pub fn resize<T: Resizable>(
     let max = max_code as f32;
     let srgb = transfer == Transfer::Srgb;
     let deep_table;
-    let decode: &[f32] = match (srgb, T::BYTES) {
-        (false, _) => &[],
-        (true, 1) => transfer::srgb8_table(),
-        (true, _) => {
+    let decode: &[f32] = match (srgb, T::BYTES, max_code) {
+        (false, _, _) => &[],
+        (true, 1, _) => transfer::srgb8_table(),
+        (true, _, 65_535) => transfer::srgb16_table(),
+        (true, _, _) => {
             deep_table = transfer::srgb_table(max_code);
             &deep_table
         }
     };
 
-    let mut r = Resampler::new((src.width(), src.height()), (width, height), ch, filter)?;
+    // RGB is filtered as four lanes (the fourth zero) so each tap is one
+    // 4-wide multiply-add; the arithmetic per channel, and so the output,
+    // is the same.
+    let lanes = if ch == 3 { 4 } else { ch };
+    let mut r = Resampler::new((src.width(), src.height()), (width, height), lanes, filter)?;
     let mut out = Frame::<T>::new(width, height, layout)?
         .with_bit_depth(src.bit_depth())?
         .with_color(src.color().clone());
-    let mut line = alloc(Some(src.width() as usize * ch))?;
+    let mut line = alloc(Some(src.width() as usize * lanes))?;
     let row_len = width as usize * ch;
     for row in src.rows() {
-        for (px, dst) in row.chunks_exact(ch).zip(line.chunks_exact_mut(ch)) {
-            let a = if alpha {
-                px[colour].to_f32() / max
-            } else {
-                1.0
-            };
-            for c in 0..colour {
-                let v = px[c].to_f32();
-                let lin = if srgb {
-                    decode.get(v as usize).copied().unwrap_or(1.0)
-                } else {
-                    v / max
-                };
-                dst[c] = lin * a;
+        let pixels = row.chunks_exact(ch).zip(line.chunks_exact_mut(lanes));
+        if !alpha && srgb {
+            // The common case, without the alpha arithmetic (which would
+            // multiply by exactly 1).
+            for (px, dst) in pixels {
+                for c in 0..ch {
+                    dst[c] = decode.get(px[c].to_index()).copied().unwrap_or(1.0);
+                }
             }
-            if alpha {
-                dst[colour] = a;
+        } else {
+            for (px, dst) in pixels {
+                let a = if alpha {
+                    px[colour].to_f32() / max
+                } else {
+                    1.0
+                };
+                for c in 0..colour {
+                    let v = px[c].to_f32();
+                    let lin = if srgb {
+                        decode.get(px[c].to_index()).copied().unwrap_or(1.0)
+                    } else {
+                        v / max
+                    };
+                    dst[c] = lin * a;
+                }
+                if alpha {
+                    dst[colour] = a;
+                }
             }
         }
         r.push_row(&line, |y, o| {
@@ -344,7 +412,17 @@ pub fn resize<T: Resizable>(
                 .as_mut_slice()
                 .get_mut(start..start + row_len)
                 .ok_or_else(|| Error::invalid("resize", "output row"))?;
-            for (px, d) in o.chunks_exact(ch).zip(dst.chunks_exact_mut(ch)) {
+            let pixels = o.chunks_exact(lanes).zip(dst.chunks_exact_mut(ch));
+            if !alpha && srgb {
+                // Dividing by an alpha of exactly 1 changes nothing.
+                for (px, d) in pixels {
+                    for c in 0..ch {
+                        d[c] = T::from_unit(transfer::encode_srgb(px[c]), max);
+                    }
+                }
+                return Ok(());
+            }
+            for (px, d) in pixels {
                 let a = if alpha {
                     px[colour].clamp(0.0, 1.0)
                 } else {

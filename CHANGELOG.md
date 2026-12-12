@@ -262,6 +262,9 @@
 - `Limits::check_media` holds every track that carries a picture size to
   the video size limits, not only tracks whose handler says video.
 - The video source's ffprobe run counts against `limits.video_time_ms`.
+- Resize and the conversion to 16-bit sRGB are faster with the same
+  output bytes: about 1.6x on the image stages before encoding
+  (`docs/PERFORMANCE.md`).
 
 ---
 

@@ -1,0 +1,592 @@
+//! Measures media-forge against the spike pipeline, the reference
+//! SSIMULACRA2 and, when installed, libvips, ImageMagick and sharp. See
+//! README.md. Output is Markdown on stdout.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use media_forge::codec::Pixels;
+use media_forge::{Config, Frame, Layout};
+
+/// The spike's ladder (section 2 of its results).
+const WIDTHS: [u32; 7] = [320, 480, 768, 1080, 1440, 1920, 2560];
+const RUNS: usize = 3;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--resize") {
+        resize_only();
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--cascade") {
+        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        cascade(&corpus(&dir, 12));
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--metric") {
+        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        metric_by_size(&corpus(&dir, 6));
+        return;
+    }
+    let dir = PathBuf::from(args.get(1).map_or("D:/Archive", String::as_str));
+    let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(12);
+    let files = corpus(&dir, n);
+    if files.is_empty() {
+        eprintln!("no JPEG files in {}", dir.display());
+        std::process::exit(2);
+    }
+    let mut config = Config::default();
+    config
+        .set("image.widths", &WIDTHS.map(|w| w.to_string()).join(", "))
+        .expect("widths");
+
+    println!("# bench-compare\n");
+    println!(
+        "{} files, single thread, best of {RUNS} runs per file. Widths {:?}.\n",
+        files.len(),
+        WIDTHS
+    );
+    let mut ours = Vec::new();
+    let mut spike = Vec::new();
+    let mut pixels = 0u64;
+    let mut metric = Vec::new();
+    let mut shrink_scores = Vec::new();
+    for f in &files {
+        let bytes = std::fs::read(f).expect("read");
+        let s = best(|| media_forge::image::bench_stages(&bytes, &config).expect("stages"));
+        let p = best(|| spike_stages(&bytes));
+        let (w, h) = p.size;
+        pixels += u64::from(w) * u64::from(h);
+        ours.push(s);
+        spike.push(p);
+        metric.push(metric_pair(&bytes));
+        shrink_scores.push(shrink_score(&bytes));
+    }
+
+    let mean = |d: &[Duration]| d.iter().sum::<Duration>().as_secs_f64() * 1000.0 / d.len() as f64;
+    let col = |f: &dyn Fn(&media_forge::image::Stages) -> Duration| {
+        mean(&ours.iter().map(f).collect::<Vec<_>>())
+    };
+    let o_decode = col(&|s| s.decode);
+    let o_srgb = col(&|s| s.srgb16);
+    let o_orient = col(&|s| s.orient);
+    let o_master = col(&|s| s.master);
+    let o_ladder = col(&|s| s.ladder);
+    let o_quant = col(&|s| s.quantise);
+    let o_total = o_decode + o_srgb + o_orient + o_master + o_ladder + o_quant;
+    let s_decode = mean(&spike.iter().map(|s| s.decode).collect::<Vec<_>>());
+    let s_ladder = mean(&spike.iter().map(|s| s.ladder).collect::<Vec<_>>());
+    let s_total = s_decode + s_ladder;
+    println!(
+        "Mean source: {:.1} MP.\n",
+        pixels as f64 / files.len() as f64 / 1e6
+    );
+    println!("## Non-encode image stages, mean ms per file\n");
+    println!("| stage | media-forge | spike (`image` + `fast_image_resize`) |");
+    println!("|---|---|---|");
+    println!("| decode | {o_decode:.1} | {s_decode:.1} |");
+    println!("| to 16-bit sRGB | {o_srgb:.1} | - (8-bit throughout) |");
+    println!("| orient | {o_orient:.1} | - |");
+    println!("| master resize (long edge 4096) | {o_master:.1} | - (no master) |");
+    println!("| ladder resize, 7 widths | {o_ladder:.1} | {s_ladder:.1} (from full size) |");
+    println!("| quantise to 8-bit, 7 widths | {o_quant:.1} | - |");
+    println!("| **total** | **{o_total:.1}** | **{s_total:.1}** |");
+    println!(
+        "\nmedia-forge takes {:.2}x the spike's time ({}).\n",
+        o_total / s_total,
+        if o_total <= s_total * 0.8 {
+            "meets the target of at least 20% faster"
+        } else {
+            "misses the target of at least 20% faster"
+        }
+    );
+
+    let ours_m = mean(&metric.iter().map(|m| m.ours).collect::<Vec<_>>());
+    let ref_m = mean(&metric.iter().map(|m| m.reference).collect::<Vec<_>>());
+    let worst = metric
+        .iter()
+        .map(|m| (m.ours_score - m.ref_score).abs())
+        .fold(0.0f64, f64::max);
+    println!("## SSIMULACRA2, 1080 px pair (JPEG q60 round trip), mean ms\n");
+    println!("| ours | `ssimulacra2` 0.5 | ratio | worst score difference |");
+    println!("|---|---|---|---|");
+    println!(
+        "| {ours_m:.1} | {ref_m:.1} | {:.2}x | {worst:.3} |\n",
+        ours_m / ref_m
+    );
+
+    let lo = shrink_scores.iter().copied().fold(f64::INFINITY, f64::min);
+    let avg = shrink_scores.iter().sum::<f64>() / shrink_scores.len() as f64;
+    println!("## Resize against plain Lanczos3, 1080 px from the full source\n");
+    println!(
+        "SSIMULACRA2 of `resize` against the resampler fed with the sRGB formula (no tables): mean {avg:.2}, lowest {lo:.2} (90 and above is visually lossless).\n"
+    );
+    println!("## Other tools, same ladder from each file, mean ms per file\n");
+    println!("| tool | ms | note |");
+    println!("|---|---|---|");
+    for tool in [Tool::Vips, Tool::Magick, Tool::Sharp] {
+        match tool.available() {
+            None => println!("| {} | - | not installed; not measured |", tool.name()),
+            Some(version) => {
+                let times: Vec<Duration> = files.iter().map(|f| best(|| tool.ladder(f))).collect();
+                println!(
+                    "| {} | {:.1} | {version}; one process per file, includes start-up |",
+                    tool.name(),
+                    mean(&times)
+                );
+            }
+        }
+    }
+}
+
+/// `n` JPEGs from `dir`, spread evenly by name.
+fn corpus(dir: &Path, n: usize) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default();
+    all.retain(|p| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+    });
+    all.sort();
+    if all.len() <= n {
+        return all;
+    }
+    let step = all.len() as f64 / n as f64;
+    (0..n)
+        .map(|i| all[(i as f64 * step) as usize].clone())
+        .collect()
+}
+
+/// The run with the smallest total of `n` tries.
+fn best<T: Total>(mut f: impl FnMut() -> T) -> T {
+    let mut keep = f();
+    for _ in 1..RUNS {
+        let t = f();
+        if t.total() < keep.total() {
+            keep = t;
+        }
+    }
+    keep
+}
+
+trait Total {
+    fn total(&self) -> Duration;
+}
+
+impl Total for media_forge::image::Stages {
+    fn total(&self) -> Duration {
+        self.decode + self.srgb16 + self.orient + self.master + self.ladder + self.quantise
+    }
+}
+
+impl Total for Duration {
+    fn total(&self) -> Duration {
+        *self
+    }
+}
+
+struct Spike {
+    decode: Duration,
+    ladder: Duration,
+    size: (u32, u32),
+}
+
+impl Total for Spike {
+    fn total(&self) -> Duration {
+        self.decode + self.ladder
+    }
+}
+
+/// The spike: decode to 8-bit RGB with `image` (zune-jpeg), then Lanczos3
+/// from the full-size source to every width that does not upscale.
+fn spike_stages(bytes: &[u8]) -> Spike {
+    use fast_image_resize as fir;
+    let t = Instant::now();
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
+        .expect("decode")
+        .into_rgb8();
+    let decode = t.elapsed();
+    let (w, h) = img.dimensions();
+    let src = fir::images::ImageRef::new(w, h, img.as_raw(), fir::PixelType::U8x3).expect("src");
+    let mut rs = fir::Resizer::new();
+    let opts = fir::ResizeOptions::new()
+        .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3));
+    let t = Instant::now();
+    for &tw in &WIDTHS {
+        if tw > w {
+            continue;
+        }
+        let th = ((f64::from(h) * f64::from(tw) / f64::from(w)).round() as u32).max(1);
+        let mut dst = fir::images::Image::new(tw, th, fir::PixelType::U8x3);
+        rs.resize(&src, &mut dst, &opts).expect("resize");
+        std::hint::black_box(&dst);
+    }
+    Spike {
+        decode,
+        ladder: t.elapsed(),
+        size: (w, h),
+    }
+}
+
+struct Metric {
+    ours: Duration,
+    reference: Duration,
+    ours_score: f64,
+    ref_score: f64,
+}
+
+/// Score differences between the two SSIMULACRA2 implementations as the
+/// picture grows, on the same pairs.
+fn metric_by_size(files: &[PathBuf]) {
+    println!("| width | mean ours | mean crate | worst difference |");
+    println!("|---|---|---|---|");
+    for width in [135u32, 270, 540, 1080, 2160] {
+        let (mut a, mut b, mut worst) = (0.0, 0.0, 0.0f64);
+        for path in files {
+            let bytes = std::fs::read(path).expect("read");
+            let m = metric_pair_at(&bytes, width, false);
+            a += m.ours_score;
+            b += m.ref_score;
+            worst = worst.max((m.ours_score - m.ref_score).abs());
+        }
+        let n = files.len() as f64;
+        println!("| {width} | {:.3} | {:.3} | {worst:.3} |", a / n, b / n);
+    }
+}
+
+/// A 1080 px picture against its JPEG q60 round trip, scored by both.
+fn metric_pair(bytes: &[u8]) -> Metric {
+    metric_pair_at(bytes, 1080, true)
+}
+
+/// A `width` px picture against its JPEG q60 round trip, scored by both,
+/// timed when `timed` (best of 3) or once.
+fn metric_pair_at(bytes: &[u8], width: u32, timed: bool) -> Metric {
+    let best = |f: &mut dyn FnMut() -> Duration| if timed { best(f) } else { f() };
+    let limits = media_forge::Limits::default();
+    let Pixels::U8(full) = media_forge::codec::jpeg::decode(bytes, &limits)
+        .expect("decode")
+        .pixels
+    else {
+        panic!("8-bit JPEG expected")
+    };
+    let full = rgb(full);
+    let (w, h) = (full.width(), full.height());
+    let th = ((f64::from(h) * f64::from(width) / f64::from(w)).round() as u32).max(1);
+    let a = media_forge::resize::resize(
+        &full,
+        media_forge::resize::Transfer::Srgb,
+        width,
+        th,
+        media_forge::resize::Filter::Lanczos3,
+    )
+    .expect("resize");
+    let jpeg = media_forge::codec::jpeg::encode(
+        &a,
+        &media_forge::codec::jpeg::EncodeOptions {
+            quality: 60,
+            ..Default::default()
+        },
+    )
+    .expect("encode");
+    let Pixels::U8(b) = media_forge::codec::jpeg::decode(&jpeg, &limits)
+        .expect("decode")
+        .pixels
+    else {
+        panic!("8-bit JPEG expected")
+    };
+    let b = rgb(b);
+    let mut ours_score = 0.0;
+    let ours = best(&mut || {
+        let t = Instant::now();
+        ours_score = media_forge::quality::ssimulacra2(&a, &b).expect("score");
+        t.elapsed()
+    });
+    let to_rgb = |f: &Frame<u8>| {
+        let data = f
+            .as_slice()
+            .chunks_exact(3)
+            .map(|p| [p[0], p[1], p[2]].map(|v| f32::from(v) / 255.0))
+            .collect();
+        ssimulacra2::Rgb::new(
+            data,
+            f.width() as usize,
+            f.height() as usize,
+            ssimulacra2::TransferCharacteristic::SRGB,
+            ssimulacra2::ColorPrimaries::BT709,
+        )
+        .expect("rgb")
+    };
+    let mut ref_score = 0.0;
+    let reference = best(&mut || {
+        let (x, y) = (to_rgb(&a), to_rgb(&b));
+        // Conversion to its input type is not counted.
+        let t = Instant::now();
+        ref_score = ssimulacra2::compute_frame_ssimulacra2(x, y).expect("score");
+        t.elapsed()
+    });
+    Metric {
+        ours,
+        reference,
+        ours_score,
+        ref_score,
+    }
+}
+
+/// Grey becomes RGB, so both metrics see the same three channels.
+fn rgb(f: Frame<u8>) -> Frame<u8> {
+    if f.layout() == Layout::Rgb {
+        return f;
+    }
+    let d = f.as_slice().iter().flat_map(|&v| [v, v, v]).collect();
+    Frame::from_vec(f.width(), f.height(), Layout::Rgb, d).expect("rgb")
+}
+
+#[derive(Clone, Copy)]
+enum Tool {
+    Vips,
+    Magick,
+    Sharp,
+}
+
+impl Tool {
+    fn name(self) -> &'static str {
+        match self {
+            Tool::Vips => "libvips (`vips thumbnail`)",
+            Tool::Magick => "ImageMagick (`magick`)",
+            Tool::Sharp => "sharp (Node)",
+        }
+    }
+
+    /// Its version line, or `None` when it is not installed.
+    fn available(self) -> Option<String> {
+        let out = match self {
+            Tool::Vips => quiet(Command::new("vips").arg("--version")).output(),
+            Tool::Magick => quiet(Command::new("magick").arg("-version")).output(),
+            Tool::Sharp => quiet(Command::new("node").args([
+                "-e",
+                "console.log('sharp ' + require('sharp/package.json').version)",
+            ]))
+            .output(),
+        }
+        .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Some(text.lines().next().unwrap_or("").trim().to_string())
+    }
+
+    /// Make the whole ladder from `file` to a scratch folder, timed.
+    fn ladder(self, file: &Path) -> Duration {
+        let out = std::env::temp_dir().join("media-forge-bench-compare");
+        std::fs::create_dir_all(&out).expect("scratch");
+        let t = Instant::now();
+        match self {
+            Tool::Vips => {
+                for w in WIDTHS {
+                    let dst = out.join(format!("vips-{w}.v"));
+                    run(Command::new("vips")
+                        .arg("thumbnail")
+                        .arg(file)
+                        .arg(&dst)
+                        .arg(w.to_string()));
+                }
+            }
+            Tool::Magick => {
+                let mut c = Command::new("magick");
+                c.arg(file);
+                for w in WIDTHS {
+                    c.args(["(", "+clone", "-filter", "Lanczos", "-resize"])
+                        .arg(format!("{w}x"))
+                        .arg("-write")
+                        .arg(out.join(format!("magick-{w}.ppm")))
+                        .args(["+delete", ")"]);
+                }
+                c.args(["null:"]);
+                run(&mut c);
+            }
+            Tool::Sharp => {
+                let script = format!(
+                    "const s=require('sharp');s.concurrency(1);const f=process.argv[1];Promise.all([{}].map(w=>s(f).resize(w).raw().toBuffer())).then(()=>{{}})",
+                    WIDTHS.map(|w| w.to_string()).join(",")
+                );
+                run(Command::new("node").arg("-e").arg(script).arg(file));
+            }
+        }
+        t.elapsed()
+    }
+}
+
+fn quiet(c: &mut Command) -> &mut Command {
+    c.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+}
+
+fn run(c: &mut Command) {
+    let ok = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "tool failed");
+}
+
+/// The 1080 px resize, scored against the resampler fed directly with the
+/// sRGB formula instead of the tables: any shortcut in `resize` (such as a
+/// box shrink before the filter) shows here.
+fn shrink_score(bytes: &[u8]) -> f64 {
+    use media_forge::resize::{Filter, Resampler, Transfer};
+    let limits = media_forge::Limits::default();
+    let Pixels::U8(full) = media_forge::codec::jpeg::decode(bytes, &limits)
+        .expect("decode")
+        .pixels
+    else {
+        panic!("8-bit JPEG expected")
+    };
+    let full = rgb(full);
+    let (w, h) = (full.width(), full.height());
+    let th = ((f64::from(h) * 1080.0 / f64::from(w)).round() as u32).max(1);
+    let fast = media_forge::resize::resize(&full, Transfer::Srgb, 1080, th, Filter::Lanczos3)
+        .expect("resize");
+    let to_lin = |v: u8| {
+        let c = f32::from(v) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let to_srgb = |v: f32| {
+        let c = v.clamp(0.0, 1.0);
+        let e = if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (e * 255.0).round() as u8
+    };
+    let lut: Vec<f32> = (0..=255u8).map(to_lin).collect();
+    let mut r = Resampler::new((w, h), (1080, th), 3, Filter::Lanczos3).expect("resampler");
+    let mut out = Vec::with_capacity(1080 * th as usize * 3);
+    for row in full.as_slice().chunks_exact(w as usize * 3) {
+        let lin: Vec<f32> = row.iter().map(|&v| lut[v as usize]).collect();
+        r.push_row(&lin, |_, o| {
+            out.extend(o.iter().map(|&v| to_srgb(v)));
+            Ok(())
+        })
+        .expect("row");
+    }
+    let reference = Frame::from_vec(1080, th, Layout::Rgb, out).expect("frame");
+    media_forge::quality::ssimulacra2(&reference, &fast).expect("score")
+}
+
+/// Resize alone, best of 10: a 6000 x 4000 RGB16 picture to the 4096
+/// master, and the master to 1080 and 320. For tuning the filter loops.
+fn resize_only() {
+    use media_forge::resize::{Filter, Transfer, resize};
+    let make = |w: u32, h: u32| {
+        let d: Vec<u16> = (0..w * h * 3)
+            .map(|i| ((u64::from(i) * 2_654_435_761) % 65_536) as u16)
+            .collect();
+        Frame::from_vec(w, h, Layout::Rgb, d).expect("frame")
+    };
+    let src = make(6000, 4000);
+    let master = make(4096, 2731);
+    for (name, f, w, h) in [
+        ("6000x4000 -> 4096", &src, 4096u32, 2731u32),
+        ("4096 -> 1080", &master, 1080, 720),
+        ("4096 -> 320", &master, 320, 213),
+    ] {
+        let mut best = Duration::MAX;
+        for _ in 0..10 {
+            let t = Instant::now();
+            let out = resize(f, Transfer::Srgb, w, h, Filter::Lanczos3).expect("resize");
+            best = best.min(t.elapsed());
+            std::hint::black_box(out);
+        }
+        println!("{name}: {:.1} ms", best.as_secs_f64() * 1000.0);
+    }
+}
+
+/// Each ladder width made from the smallest rendition at least twice its
+/// size (the master otherwise), against every width from the master: time
+/// and SSIMULACRA2 of the cascaded rendition against the direct one.
+fn cascade(files: &[PathBuf]) {
+    use media_forge::resize::{Filter, Transfer, resize};
+    let limits = media_forge::Limits::default();
+    let mut direct_ms = 0.0;
+    let mut cascade_ms = 0.0;
+    let mut scores: Vec<Vec<f64>> = vec![Vec::new(); WIDTHS.len()];
+    let to8 = |f: &Frame<u16>| {
+        let d = f
+            .as_slice()
+            .iter()
+            .map(|&v| ((u32::from(v) + 128) / 257) as u8)
+            .collect();
+        Frame::from_vec(f.width(), f.height(), Layout::Rgb, d).expect("frame")
+    };
+    for path in files {
+        let bytes = std::fs::read(path).expect("read");
+        let Pixels::U8(full) = media_forge::codec::jpeg::decode(&bytes, &limits)
+            .expect("decode")
+            .pixels
+        else {
+            panic!("8-bit JPEG expected")
+        };
+        let full = media_forge::color::to_srgb16(&rgb(full), &limits).expect("srgb16");
+        let (w, h) = (full.width(), full.height());
+        let k = 4096.0 / f64::from(w.max(h));
+        let (mw, mh) = (
+            (f64::from(w) * k).round() as u32,
+            (f64::from(h) * k).round() as u32,
+        );
+        let master = resize(&full, Transfer::Srgb, mw, mh, Filter::Lanczos3).expect("master");
+        let height =
+            |tw: u32| ((f64::from(mh) * f64::from(tw) / f64::from(mw)).round() as u32).max(1);
+        let t = Instant::now();
+        let direct: Vec<Frame<u16>> = WIDTHS
+            .iter()
+            .map(|&tw| {
+                resize(&master, Transfer::Srgb, tw, height(tw), Filter::Lanczos3).expect("resize")
+            })
+            .collect();
+        direct_ms += t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        // Largest first, so every smaller width can use what is made.
+        let mut made: Vec<Option<Frame<u16>>> = vec![None; WIDTHS.len()];
+        for i in (0..WIDTHS.len()).rev() {
+            let tw = WIDTHS[i];
+            let parent = (i + 1..WIDTHS.len())
+                .find(|&j| WIDTHS[j] >= 2 * tw)
+                .and_then(|j| made[j].as_ref())
+                .unwrap_or(&master);
+            made[i] = Some(
+                resize(parent, Transfer::Srgb, tw, height(tw), Filter::Lanczos3).expect("resize"),
+            );
+        }
+        cascade_ms += t.elapsed().as_secs_f64() * 1e3;
+        for (i, (d, c)) in direct.iter().zip(&made).enumerate() {
+            let c = c.as_ref().expect("made");
+            scores[i].push(media_forge::quality::ssimulacra2(&to8(d), &to8(c)).expect("score"));
+        }
+    }
+    let n = files.len() as f64;
+    println!("| width | mean SSIMULACRA2, cascaded against direct | lowest |");
+    println!("|---|---|---|");
+    for (tw, s) in WIDTHS.iter().zip(&scores) {
+        let lo = s.iter().copied().fold(f64::INFINITY, f64::min);
+        println!("| {tw} | {:.2} | {lo:.2} |", s.iter().sum::<f64>() / n);
+    }
+    println!(
+        "
+Ladder from the master, mean per file: direct {:.1} ms, cascaded {:.1} ms.",
+        direct_ms / n,
+        cascade_ms / n
+    );
+}

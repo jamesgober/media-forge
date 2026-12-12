@@ -98,6 +98,16 @@ impl Taps {
         &self.weights[i * self.stride..i * self.stride + self.count[i] as usize]
     }
 
+    /// Output `i`'s weights padded with zeros to [`Taps::stride`].
+    pub(super) fn padded(&self, i: usize) -> &[f32] {
+        &self.weights[i * self.stride..(i + 1) * self.stride]
+    }
+
+    /// Weights stored per output.
+    pub(super) fn stride(&self) -> usize {
+        self.stride
+    }
+
     /// The most source rows any output reads: with windows that only move
     /// forward, that many rows held at once is enough.
     pub(super) fn widest(&self) -> usize {

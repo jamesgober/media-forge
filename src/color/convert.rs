@@ -158,16 +158,19 @@ pub fn to_srgb16<T: Resizable>(frame: &Frame<T>, limits: &Limits) -> Result<Fram
     let n = layout.channels();
     let to16 = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
     let scale = 1.0 / f64::from(max);
-    let code = |v: T| (v.to_f32() as usize).min(max as usize);
+    let code = |v: T| v.to_index().min(max as usize);
     let mut out = Vec::with_capacity(frame.as_slice().len());
     match plan(frame.color(), layout, limits)? {
         Plan::Srgb => {
-            out.extend(
-                frame
-                    .as_slice()
-                    .iter()
-                    .map(|&v| to16(f64::from(v.to_f32()) * scale)),
-            );
+            // Same values as scaling each sample, from a table per code.
+            let table: Vec<u16> = (0..=max).map(|k| to16(f64::from(k) * scale)).collect();
+            if max == 255 {
+                // 8-bit codes scale by exactly 257 (65535 / 255), which
+                // is what the table holds; a multiply runs many at once.
+                out.extend(frame.as_slice().iter().map(|&v| code(v) as u16 * 257));
+            } else {
+                out.extend(frame.as_slice().iter().map(|&v| table[code(v)]));
+            }
         }
         Plan::Gray(curve) => {
             let table: Vec<u16> = (0..=max)

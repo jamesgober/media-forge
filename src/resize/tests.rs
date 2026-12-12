@@ -57,6 +57,8 @@ fn test_constant_stays_constant() {
         (50, 1, 1, 1),
         (8, 8, 3, 3),
         (5, 9, 40, 2),
+        (203, 97, 9, 7),
+        (1000, 3, 7, 1),
     ];
     for (sw, sh, dw, dh) in sizes {
         let f = Frame::from_vec(
@@ -234,4 +236,71 @@ fn test_fit_within() {
     assert_eq!(fit_within(100, 50, 2048, 2048), (100, 50));
     assert_eq!(fit_within(10_000, 1, 100, 100), (100, 1));
     assert_eq!(fit_within(1, 10_000, 100, 100), (1, 100));
+}
+
+#[test]
+fn test_blocked_loops_sum_exactly_as_one_at_a_time() {
+    // The four-wide horizontal loop and the blocked vertical loop give the
+    // same bits as summing each output's taps in order.
+    for (sw, dw, filter) in [
+        (97u32, 31u32, Filter::Lanczos3),
+        (64, 64, Filter::Lanczos3),
+        (50, 120, Filter::Mitchell),
+        (1000, 7, Filter::CatmullRom),
+        (9, 4, Filter::Box),
+    ] {
+        for ch in 1..=4usize {
+            let taps = taps::Taps::new(sw, dw, filter).unwrap();
+            let src: Vec<f32> = (0..sw as usize * ch)
+                .map(|i| ((i * 7919) % 1000) as f32 / 999.0)
+                .collect();
+            let mut fast = vec![0.0f32; dw as usize * ch];
+            match ch {
+                1 => horizontal::<1>(&taps, &src, &mut fast),
+                2 => horizontal::<2>(&taps, &src, &mut fast),
+                3 => horizontal::<3>(&taps, &src, &mut fast),
+                _ => horizontal::<4>(&taps, &src, &mut fast),
+            }
+            for x in 0..dw as usize {
+                let start = taps.start(x) as usize;
+                for c in 0..ch {
+                    let mut acc = 0.0f32;
+                    for (k, &w) in taps.weights(x).iter().enumerate() {
+                        acc += w * src[(start + k) * ch + c];
+                    }
+                    assert_eq!(
+                        fast[x * ch + c].to_bits(),
+                        acc.to_bits(),
+                        "{sw}->{dw} {ch} {filter:?} x={x}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_round_unit_matches_round() {
+    // Every 16-bit and 8-bit code, the halves between them, and values
+    // just below each half.
+    for max in [255.0f32, 1023.0, 65535.0] {
+        for k in 0..=(max as u32) {
+            for x in [
+                k as f32,
+                k as f32 + 0.5,
+                k as f32 + 0.499_999_97,
+                k as f32 + 0.25,
+            ] {
+                let v = x / max;
+                let want = (v.clamp(0.0, 1.0) * max).round() as u32;
+                assert_eq!(sealed::round_unit(v, max), want, "{x} / {max}");
+            }
+        }
+    }
+    for v in [-1.0f32, 2.0, f32::NAN] {
+        assert_eq!(
+            sealed::round_unit(v, 255.0),
+            (v.clamp(0.0, 1.0) * 255.0).round() as u32
+        );
+    }
 }

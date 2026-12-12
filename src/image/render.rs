@@ -418,6 +418,56 @@ fn decode_u8(format: Format, bytes: &[u8], config: &Config) -> Result<Frame<u8>>
     }
 }
 
+/// Wall time of each non-encode stage for one original, as `master` and
+/// `render` run them: decode, 16-bit sRGB, orientation, the master resize,
+/// then for every configured width a resize from the master and the
+/// quantise to 8 bits. Benchmarks only.
+pub(crate) fn stages(original: &Original, config: &Config) -> Result<super::Stages> {
+    use std::time::Instant;
+    let t = Instant::now();
+    let image = decode(original, config)?;
+    let decode = t.elapsed();
+    let t = Instant::now();
+    let srgb = match &image.pixels {
+        Pixels::U8(f) => color::to_srgb16(f, &config.limits)?,
+        Pixels::U16(f) => color::to_srgb16(f, &config.limits)?,
+    };
+    let srgb16 = t.elapsed();
+    drop(image.pixels);
+    let t = Instant::now();
+    let mut frame = srgb.oriented(image.orientation)?;
+    let orient = t.elapsed();
+    let t = Instant::now();
+    let edge = config.image.master_max_edge.max(1);
+    let (mw, mh) = resize::fit_within(frame.width(), frame.height(), edge, edge);
+    if (mw, mh) != (frame.width(), frame.height()) {
+        frame = resize::resize(&frame, Transfer::Srgb, mw, mh, Filter::Lanczos3)?;
+    }
+    let master = t.elapsed();
+    let (mut ladder, mut quantised) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    for &w in &config.image.widths {
+        let w = w.min(frame.width());
+        let h = ((u64::from(frame.height()) * u64::from(w) + u64::from(frame.width()) / 2)
+            / u64::from(frame.width()))
+        .max(1) as u32;
+        let t = Instant::now();
+        let r = resize::resize(&frame, Transfer::Srgb, w, h, Filter::Lanczos3)?;
+        ladder += t.elapsed();
+        let t = Instant::now();
+        let q = quantise(&r, true)?;
+        quantised += t.elapsed();
+        drop(q);
+    }
+    Ok(super::Stages {
+        decode,
+        srgb16,
+        orient,
+        master,
+        ladder,
+        quantise: quantised,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

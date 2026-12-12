@@ -479,3 +479,29 @@ mod time_tests {
         }
     }
 }
+
+/// Wall time of the non-encode stages of one image job (benchmarks; see
+/// `bench-compare/`). Not part of the stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stages {
+    /// Decode (in a worker when isolation says so).
+    pub decode: std::time::Duration,
+    /// Conversion to 16-bit sRGB.
+    pub srgb16: std::time::Duration,
+    /// Turning upright.
+    pub orient: std::time::Duration,
+    /// The resize to the master edge.
+    pub master: std::time::Duration,
+    /// Every ladder width resized from the master.
+    pub ladder: std::time::Duration,
+    /// Every ladder width quantised to 8 bits.
+    pub quantise: std::time::Duration,
+}
+
+/// Time the non-encode stages for `bytes` under `config` (benchmarks).
+#[doc(hidden)]
+pub fn bench_stages(bytes: &[u8], config: &Config) -> Result<Stages> {
+    let original = Original::new(bytes, &config.limits)?;
+    render::stages(&original, config)
+}
