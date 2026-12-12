@@ -113,6 +113,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)'] }
 [dev-dependencies]
 # Independent oracle: our PNG output must decode with another implementation.
 png = "0.18"
+# Oracle for our ThumbHash: the bytes must be identical.
+thumbhash = "0.1"
 
 
 # RELEASE PROFILE

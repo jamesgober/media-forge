@@ -43,6 +43,7 @@ mod limits;
 #[cfg(feature = "hash")]
 pub mod manifest;
 pub mod metadata;
+pub mod placeholder;
 #[cfg(feature = "hash")]
 pub mod plan;
 mod probe;

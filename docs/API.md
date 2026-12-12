@@ -357,7 +357,7 @@ let out = forge.audio("reel.wav").voice().run("out/")?;
 | `resize::{Resampler, resize, Filter, Transfer, fit_within}` | yes | streaming, separable, linear light, premultiplied alpha; Lanczos3 (default), Mitchell, Catmull-Rom, box |
 | `quality::{ssimulacra2, search}` | | |
 | `color::{Profile, Transform}` | | ICC v2/v4 matrix-TRC, CICP |
-| `placeholder::{thumbhash, dominant_color, perceptual_hash}` | | |
+| `placeholder::{thumbhash, dominant_color, hex_color, base64, perceptual_hash}` | yes (perceptual hash in 0.5) | ThumbHash byte-identical to the reference encoder; dominant colour by k-means in Oklab on a 64 px thumbnail |
 
 ---
 

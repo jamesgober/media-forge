@@ -12,6 +12,10 @@
 ## [Unreleased]
 
 ### Added
+- `placeholder`: ThumbHash (our encoder, byte-identical to the reference
+  implementation, which is used only as a test oracle) and the dominant
+  colour (k-means in Oklab on a 64 px thumbnail, alpha-weighted,
+  deterministic), with `hex_color` and `base64` for the manifest.
 
 - Format sniffing by content (`sniff`, `check_declared`), refusing SVG and
   markup; `probe` for JPEG, PNG, WebP, GIF, HEIC/AVIF, JPEG XL, BMP and TIFF

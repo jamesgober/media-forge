@@ -34,7 +34,7 @@ Exit: dealer photos from any phone or camera produce the full delivery set, scor
   - Done: WebP, JPEG, PNG, AVIF. Next: graphic detection.
 - [ ] SSIMULACRA2 (ours, matched to the reference) and quality search.
 - [ ] Image watermark (anchor, margin, opacity, scale).
-- [ ] ThumbHash, dominant colour.
+- [x] ThumbHash, dominant colour.
 - [ ] Format plan, deferred renditions, manifest, reprocess.
   - Done: format plan, manifest (JSON, strict reader), path template. Next: deferred builds and reprocess with the pipeline.
 - [ ] Isolation worker (separate executable or re-entered host binary) with OS limits.
