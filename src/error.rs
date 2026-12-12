@@ -69,7 +69,50 @@ pub enum Error {
         /// What is wrong with it.
         detail: String,
     },
+    /// A job run by a service failed there. `code()` is the server's code,
+    /// so hosts match on it the same way in both modes (`busy` comes back
+    /// as [`Error::Busy`]).
+    Remote {
+        /// The server's error code.
+        code: &'static str,
+        /// The server's message.
+        detail: String,
+    },
 }
+
+/// Every code `Error::code` can return.
+pub const CODES: [&str; 30] = [
+    "busy",
+    "config.invalid",
+    "engine.failed",
+    "engine.missing",
+    "invalid_argument",
+    "limit.time",
+    "refused.bytes",
+    "refused.corrupt",
+    "refused.dimensions",
+    "refused.duration",
+    "refused.empty",
+    "refused.forbidden",
+    "refused.frame_rate",
+    "refused.frames",
+    "refused.memory",
+    "refused.metadata",
+    "refused.pixels",
+    "refused.polyglot",
+    "refused.streams",
+    "refused.truncated",
+    "refused.type",
+    "refused.type_mismatch",
+    "store.bad_key",
+    "store.conflict",
+    "store.integrity",
+    "store.io",
+    "store.not_found",
+    "unsupported",
+    "worker.failed",
+    "service.failed",
+];
 
 /// Why an input was refused.
 #[non_exhaustive]
@@ -226,13 +269,44 @@ impl Error {
             Error::Store(s) => s.code(),
             Error::Config(_) => "config.invalid",
             Error::InvalidArgument { .. } => "invalid_argument",
+            Error::Remote { code, .. } => code,
         }
     }
 
     /// True when retrying the same job later may succeed.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Error::Busy { .. }) || matches!(self, Error::Store(StoreFailure::Io { .. }))
+        matches!(self, Error::Busy { .. })
+            || matches!(self, Error::Store(StoreFailure::Io { .. }))
+            || matches!(self, Error::Remote { code, .. } if *code == "store.io" || *code == "service.failed")
+    }
+
+    /// The error a client reports for a server's `code` and message. An
+    /// unknown code (from a newer server) becomes `engine.failed`.
+    #[must_use]
+    pub fn remote(code: &str, detail: &str, retry_after_ms: u64) -> Self {
+        if code == "busy" {
+            return Error::Busy { retry_after_ms };
+        }
+        let code = CODES
+            .iter()
+            .find(|c| **c == code)
+            .copied()
+            .unwrap_or("engine.failed");
+        Error::Remote {
+            code,
+            detail: detail.chars().take(1024).collect(),
+        }
+    }
+
+    /// The service connection failed (refused, dropped, timed out, or a
+    /// frame was wrong). Retryable: the job may run on another try.
+    #[cfg_attr(not(feature = "service"), allow(dead_code))]
+    pub(crate) fn service(detail: impl Into<String>) -> Self {
+        Error::Remote {
+            code: "service.failed",
+            detail: detail.into(),
+        }
     }
 
     pub(crate) fn corrupt(reason: &'static str) -> Self {
@@ -342,6 +416,7 @@ impl fmt::Display for Error {
                 write!(f, "invalid configuration: {}", problems.join("; "))
             }
             Error::InvalidArgument { what, detail } => write!(f, "invalid {what}: {detail}"),
+            Error::Remote { code, detail } => write!(f, "service: {code}: {detail}"),
         }
     }
 }
@@ -490,6 +565,14 @@ mod tests {
                 limit: 1,
                 actual: 2,
             }),
+            Error::Refused(Refusal::TooManyStreams {
+                limit: 1,
+                actual: 2,
+            }),
+            Error::Refused(Refusal::FrameRate {
+                limit: 1,
+                actual_milli: 2,
+            }),
             Error::Refused(Refusal::Truncated { at: "x" }),
             Error::Refused(Refusal::Corrupt { reason: "x" }),
             Error::Refused(Refusal::Polyglot { reason: "x" }),
@@ -512,15 +595,28 @@ mod tests {
             Error::Store(StoreFailure::NotFound { key: "k".into() }),
             Error::Config(vec!["x".into()]),
             Error::invalid("frame", "x"),
+            Error::service("x"),
         ];
         let mut codes: Vec<&str> = all.iter().map(Error::code).collect();
         let n = codes.len();
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), n, "every variant has its own code");
+        let mut listed = CODES.to_vec();
+        listed.sort_unstable();
+        assert_eq!(codes, listed, "CODES lists every code");
         for e in &all {
             assert!(!e.to_string().is_empty());
+            // A client reports the server's error under the same code.
+            let back = Error::remote(e.code(), &e.to_string(), 5);
+            assert_eq!(back.code(), e.code());
         }
+        assert_eq!(
+            Error::remote("busy", "", 7),
+            Error::Busy { retry_after_ms: 7 }
+        );
+        assert_eq!(Error::remote("newer.code", "", 0).code(), "engine.failed");
+        assert!(Error::service("dropped").is_retryable());
     }
 
     #[test]

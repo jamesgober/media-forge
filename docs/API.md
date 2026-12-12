@@ -112,7 +112,7 @@ let manifest = out.manifest();                   // what was built and what is d
 
 | Method | Returns | Notes |
 |---|---|---|
-| `Forge::builder(Config)` | `ForgeBuilder` | `.store(impl Store)`, `.watermark(name, Watermark)`, `.build() -> Result<Forge>` (validates the config and that every preset's mark is registered); `.observer(impl Observer)` comes in 0.5 |
+| `Forge::builder(Config)` | `ForgeBuilder` | `.store(impl Store)`, `.watermark(name, Watermark)`, `.observer(impl Observer)`, `.build() -> Result<Forge>` (validates the config and that every preset's mark is registered) |
 | `Forge::new(Config)` | `Result<Forge>` | builder with no store, marks or observer |
 | `ingest(&[u8])` | `Result<Original>` | checks only; no decode. `Original` holds the key, the probe and the bytes (shared); `Original::new(&[u8], &Limits)` makes one without a forge |
 | `ingest_declared(&[u8], declared: &str)` | `Result<Original>` | as `ingest`, also refusing a type mismatch |
@@ -175,7 +175,7 @@ With a store, a run puts the original, every built file not already stored, and 
 
 ### `ImageOutput` **(in)**
 
-`renditions: Vec<Rendition>`, `deferred: Vec<Deferred>` (preset, width, height, format, recipe id, name), `placeholder: Placeholder` (ThumbHash bytes, dominant colour), `metadata: Extracted` (capture time; GPS only with `metadata.extract_gps`), and `manifest() -> Manifest`. `perceptual_hash: u64` comes in 0.5.
+`renditions: Vec<Rendition>`, `deferred: Vec<Deferred>` (preset, width, height, format, recipe id, name), `placeholder: Placeholder` (ThumbHash bytes, dominant colour), `metadata: Extracted` (capture time; GPS only with `metadata.extract_gps`), `perceptual_hash: u64` and `difference_hash: u64` of the upright picture (FR-26; compare with `placeholder::hamming`, about 10 bits or fewer is the same picture), and `manifest() -> Manifest`.
 
 How a rendition is made: the original is decoded once, converted to 16-bit sRGB, turned upright, an all-opaque alpha channel dropped, and capped at `image.master_max_edge`; each rendition is cut from that master, resized in linear light (Lanczos3), marked, quantised to 8 bits (ordered 8 x 8 dither for lossy files, plain rounding for lossless ones) and encoded. A lossy file's quality search starts at a fixed quality per format, so the same rendition is the same bytes whether it is built in a run or alone. `metadata.keep_copyright` and `keep_artist` are refused until the encoders write those fields.
 
@@ -197,7 +197,9 @@ One record per original, JSON, written by `Manifest::to_json()` and read by `Man
     "width": 4032,
     "height": 3024,
     "bytes": 2483112,
-    "capture_time": "2026-06-14T10:21:07"
+    "capture_time": "2026-06-14T10:21:07",
+    "phash": "ba0a092d2f3d3537",
+    "dhash": "9c2e62d3db620600"
   },
   "placeholder": { "thumbhash": "3OcRJYB4d3h/iIeHeEh3eIhw+j2w", "color": "#4a6b8c" },
   "renditions": [
@@ -406,10 +408,20 @@ A video's audio track is measured the same way before any encode (stereo, as del
 
 ## 10. Service mode and isolation
 
-- `Processor` trait: `process_image`, `process_video`, `process_audio`, `build_deferred`, `capabilities`. Implemented by `Forge` (in process) and `service::Client` (remote), so a host switches modes in config.
-- `service::Server::bind(addr, forge, key)`: std blocking I/O, one thread per connection under a cap, HMAC-authenticated requests (crypt-io). Transport encryption is the deployment's.
+```rust
+let key = ServiceKey::from_hex(&secret_hex)?;                 // 32 bytes from the host's secret store
+let server = Server::bind("10.0.0.5:7600", forge, key.clone())?.max_connections(64).spawn()?;
+let remote: Box<dyn Processor> = Box::new(Client::tcp("10.0.0.5:7600", key)?);
+let local: Box<dyn Processor> = Box::new(Forge::new(config)?);  // same calls either way
+```
+
+- `Processor` trait **(in)**: `process_image(&[u8], &ImageRequest) -> ImageResult` (the manifest and the built files), `process_video(&Path, &VideoRequest, out_dir) -> MediaManifest`, `process_audio(&Path, &AudioRequest, out_dir) -> MediaManifest`, `build_deferred(&[u8], &RecipeId) -> DerivedFile`, `capabilities()`. Implemented by `Forge` (in process; image jobs go through its bounded queue, so `busy` comes back when it is full) and `service::Client` (remote), so a host switches modes in config. The request types carry the same fields as `ImageJob`, `VideoJob` and `AudioJob` (`VideoJob::request` and `AudioJob::request` take one whole). The same input gives the same manifest and bytes in both modes.
+- `service::Server` **(in)**: `bind(addr, forge, key)` (TCP) or `bind_unix(path, ...)`; `.max_connections(n)` (64; more are answered `busy`), `.max_media_jobs(n)` (2 video or audio jobs at once; more are `busy`), `.handshake_timeout(d)` (10 s), `.idle_timeout(d)` (1 h), `.work_dir(dir)` (a folder per video or audio job, removed when it ends); `serve()` on the calling thread or `spawn() -> ServerHandle` with `addr()` and `stop()`. std blocking I/O, one thread per connection, no runtime.
+- `service::Client` **(in)**: `tcp(addr, key)` or `unix(path, key)`, `.timeout(d)` (the longest wait for one reply, 1 h). One connection per call; cheap to clone and share across threads. Every reply is checked before it is returned or written: the manifest must be for the original sent, each file must be the next one the manifest lists with its size and content id, media files are written under `out_dir` as `.part` files and renamed only when they match.
+- Protocol **(in)**, `service::protocol` (sans IO, fuzzed): length-prefixed frames, at most 1 MiB, data in 256 KiB pieces with a BLAKE3 over each file. The server sends a nonce; the client proves the shared `ServiceKey` with keyed BLAKE3 over both nonces; the server reads nothing else first. Every later frame carries a keyed BLAKE3 tag under a key derived from both nonces, over the sender's side, a sequence number and the body, so frames from another connection, replays, reordering and reflection all fail (D-040). A job is announced with its size and the server answers `Ready` or the refusal (`refused.bytes` against `limits.image_bytes` or `limits.video_bytes`) before any data is sent. Errors come back as `Error::Remote` with the server's code. Transport encryption is the deployment's (a private network or a TLS front).
+- Observer **(in)**, `observe::Observer` (all methods optional): `job_started(JobKind)`, `job_finished(&JobFinished { kind, elapsed, error })` with the error's code, and `security(&SecurityEvent)`: `AuthFailed`, `BadFrame`, `ConnectionLimit` with the peer address. Called on the working thread; keep them short.
 - Isolation **(in)**: `Config::isolation` picks which decoders run in a worker process: `c-engines` (default) isolates AV1 (rav1d), `all` every decoder but HEIC (its tiles already go to an ffmpeg process), `none` decodes in process for trusted input. The worker is `media_forge::worker::main`, run by the `media-forge-worker` program (`worker_program`) or by the host's own binary when its `main` starts with `media_forge::worker::run_if_worker()`, so a single binary deployment needs nothing extra. With neither, an isolated format is refused with `worker.failed` and a message naming both ways; it is never decoded in process behind the host's back.
-- The worker reads a fixed-size header first, limits itself (Windows: a job object with a committed-memory cap of `limits.job_memory` plus 256 MiB, CPU time, one process; Linux and macOS: address space of `job_memory` plus 1 GiB, CPU seconds, no file writes, no core dumps), then reads the file. The parent applies `limits.image_time_ms` as a wall-time limit and checks every field of the reply against the limits it sent. A crash, a limit or a malformed reply fails that job with `worker.failed`; a decoder's refusal keeps its code. One process per decode for now; reusing workers is an optimisation for 0.6.
+- The worker reads a fixed-size header first, limits itself (Windows: a job object with a committed-memory cap of `limits.job_memory` plus 256 MiB, CPU time, one process; Linux and macOS: address space of `job_memory` plus 1 GiB, CPU seconds, no file writes, no core dumps), sandboxes itself (D-041), then reads the file. Linux (x86_64, aarch64): no new privileges and a seccomp-bpf allowlist: reads and writes on its pipes, memory without executable mappings, threads (`clone` with `CLONE_THREAD` only), futexes, clocks, random bytes; any other call fails with `EPERM`, and `execve`, `execveat`, `ptrace` or a call from another architecture kill it. Windows: process mitigation policies: no dynamic code, strict handle checks, no extension points, no remote or low-integrity images, system fonts only, and no Win32k calls where the process has not loaded a GUI library. A worker that cannot apply its controls refuses to decode. macOS keeps the resource limits only until its sandbox profile (P2). The parent applies `limits.image_time_ms` as a wall-time limit and checks every field of the reply against the limits it sent. A crash, a limit or a malformed reply fails that job with `worker.failed`; a decoder's refusal keeps its code. One process per decode for now; reusing workers is an optimisation for 0.6.
 
 ---
 
@@ -427,7 +439,7 @@ A video's audio track is measured the same way before any encode (stereo, as del
 | `color::{Profile, Curve, Space, to_srgb16}` | yes | ICC v2/v4 matrix/TRC and CICP to 16-bit sRGB; LUT and CMYK profiles refused with a clear error; PQ and HLG stills refused until tone mapping lands |
 | `watermark::{Watermark, Anchor, Tile}` | yes | image and text marks, single or tiled |
 | `font::Font` | yes | TrueType (`glyf`) reader and rasterizer for text marks; damaged fonts refused; fuzzed |
-| `placeholder::{thumbhash, dominant_color, hex_color, base64, perceptual_hash}` | yes (perceptual hash in 0.5) | ThumbHash byte-identical to the reference encoder; dominant colour by k-means in Oklab on a 64 px thumbnail |
+| `placeholder::{thumbhash, dominant_color, hex_color, base64, perceptual_hash, difference_hash, hamming}` | yes | ThumbHash byte-identical to the reference encoder; dominant colour by k-means in Oklab on a 64 px thumbnail; perceptual hash: DCT of a 32 x 32 luma thumbnail, 64 lowest frequencies against their median, cosines from an exact recurrence so the bits match on every platform; difference hash: 9 x 8 neighbours |
 
 ---
 
@@ -447,6 +459,7 @@ A video's audio track is measured the same way before any encode (stereo, as del
 | `Store(StoreFailure)` | `store.io`, `store.integrity`, `store.conflict`, `store.bad_key`, `store.not_found` | storage failed or bytes do not match their hash | alarm on integrity; never overwrite an original |
 | `Config` | `config.invalid` | config problems, all listed | fix the config |
 | `InvalidArgument` | `invalid_argument` | the caller passed a wrong value | fix the calling code |
+| `Remote` | the server's code, or `service.failed` | a job run by a service failed there with that code; `service.failed` is the connection (refused, dropped, timed out) | as for the code; `service.failed` is retryable |
 
 `is_retryable()` is true for `busy` and `store.io`. A quality target missed at the highest setting is not an error: the rendition is kept with `target_met = false`.
 
@@ -467,6 +480,7 @@ A video's audio track is measured the same way before any encode (stereo, as del
 |---|---|---|
 | `images` | yes | `jpeg`, `png`, `webp`, `avif`, `heic`, `hash` |
 | `hash` | via `images` | keys, names, `Store`, `LocalStore` (crypt-io) |
+| `service` | no | `service::{Server, Client}` (keyed BLAKE3 from crypt-io) |
 | `jpeg` | via `images` | zune-jpeg decode, mozjpeg-rs encode |
 | `png` | via `images` | our PNG codec over compress-lib |
 | `webp` | via `images` | image-webp decode, libwebp encode |

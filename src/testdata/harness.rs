@@ -1,6 +1,6 @@
 //! Fuzz harnesses for every decoder entry, the ICC and EXIF parsers, the
-//! HEIF, MP4 and Matroska containers, the TrueType reader and the
-//! pipeline's decode step, shared by the cargo-fuzz targets and the
+//! HEIF, MP4 and Matroska containers, the TrueType reader, the service
+//! protocol and the pipeline's decode step, shared by the cargo-fuzz targets and the
 //! in-repo sweep tests (mutations of valid files, run on every
 //! `cargo test`).
 //!
@@ -445,3 +445,34 @@ pub fn mutations(seed: &[u8], count: usize, salt: u64) -> Vec<Vec<u8>> {
 
 #[cfg(test)]
 mod tests;
+
+/// One service frame case. The first four bytes are a frame header, the
+/// rest a body and tag: the length check, the tag check and the decoder
+/// must never panic, a decoded body must encode back to exactly the same
+/// bytes (one byte form per message), and a frame tagged under a fixed
+/// key must open only with that key, side and sequence number.
+#[cfg(feature = "service")]
+pub fn fuzz_service(data: &[u8]) {
+    use crate::service::protocol::{MAX_BODY, ServiceKey, Side, TAG_LEN, body_len, decode, encode};
+    if let Ok(m) = decode(data) {
+        assert_eq!(encode(&m), data, "one byte form per message");
+        let key = ServiceKey::new([0x11; 32]);
+        let mut a = key.session(&[1; 32], &[2; 32]);
+        let mut b = key.session(&[1; 32], &[2; 32]);
+        let frame = a.seal(Side::Client, &m);
+        let n = body_len(frame[..4].try_into().unwrap_or_default(), MAX_BODY).unwrap_or(0);
+        let (body, tag) = frame[4..].split_at(n);
+        assert!(b.clone().open(Side::Server, body, tag).is_err());
+        assert_eq!(b.open(Side::Client, body, tag).ok().as_ref(), Some(&m));
+        assert!(b.open(Side::Client, body, tag).is_err(), "no replay");
+    }
+    if data.len() >= 4 {
+        let head: [u8; 4] = [data[0], data[1], data[2], data[3]];
+        if let Ok(n) = body_len(head, MAX_BODY)
+            && data.len() >= 4 + n + TAG_LEN
+        {
+            let mut s = ServiceKey::new([0x22; 32]).session(&[3; 32], &[4; 32]);
+            let _ = s.open(Side::Client, &data[4..4 + n], &data[4 + n..4 + n + TAG_LEN]);
+        }
+    }
+}

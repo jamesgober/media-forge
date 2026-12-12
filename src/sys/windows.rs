@@ -20,6 +20,76 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
     fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn SetProcessMitigationPolicy(policy: i32, buffer: *const c_void, len: usize) -> i32;
+    fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+    fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
+}
+
+/// `PROCESS_MITIGATION_POLICY` values used here.
+const POLICY_DYNAMIC_CODE: i32 = 2;
+const POLICY_STRICT_HANDLE_CHECK: i32 = 3;
+const POLICY_SYSTEM_CALL_DISABLE: i32 = 4;
+const POLICY_EXTENSION_POINT_DISABLE: i32 = 6;
+const POLICY_FONT_DISABLE: i32 = 9;
+const POLICY_IMAGE_LOAD: i32 = 10;
+
+fn set_policy(policy: i32, flags: u32) -> io::Result<()> {
+    // SAFETY: every policy structure used here is one DWORD of flags;
+    // `flags` outlives the call, which only reads it.
+    let ok =
+        unsafe { SetProcessMitigationPolicy(policy, (&raw const flags).cast(), size_of::<u32>()) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Process mitigation policies for an isolation worker, set after its
+/// job object and before it reads input: no executable memory made at run
+/// time, invalid handles raise instead of being ignored, no legacy
+/// extension DLLs, no images from remote or low-integrity paths, no
+/// non-system fonts. Those are required. Win32k system calls are disabled
+/// when the process has not already loaded a GUI library (a host binary
+/// re-entered as the worker may have); that one is reported, not required.
+pub(super) fn mitigate_this_process() -> io::Result<Vec<&'static str>> {
+    let mut on = Vec::new();
+    for (policy, flags, name) in [
+        (POLICY_DYNAMIC_CODE, 0b1, "no-dynamic-code"),
+        (POLICY_STRICT_HANDLE_CHECK, 0b11, "strict-handles"),
+        (POLICY_EXTENSION_POINT_DISABLE, 0b1, "no-extension-points"),
+        (POLICY_IMAGE_LOAD, 0b111, "no-remote-images"),
+        (POLICY_FONT_DISABLE, 0b1, "system-fonts-only"),
+    ] {
+        set_policy(policy, flags)?;
+        on.push(name);
+    }
+    if set_policy(POLICY_SYSTEM_CALL_DISABLE, 0b1).is_ok() {
+        on.push("no-win32k");
+    }
+    Ok(on)
+}
+
+/// True when this process may make memory executable (the probe of the
+/// dynamic-code policy).
+pub(super) fn can_map_executable() -> bool {
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    // SAFETY: allocates and at once frees one page; no pointer escapes.
+    unsafe {
+        let p = VirtualAlloc(
+            std::ptr::null_mut(),
+            4096,
+            MEM_COMMIT_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        );
+        if p.is_null() {
+            return false;
+        }
+        VirtualFree(p, 0, MEM_RELEASE);
+        true
+    }
 }
 
 /// `JOBOBJECT_BASIC_LIMIT_INFORMATION`.

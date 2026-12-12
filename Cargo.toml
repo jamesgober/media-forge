@@ -57,6 +57,10 @@ images = ["jpeg", "png", "webp", "avif", "heic", "hash"]
 # Content ids, recipe ids and integrity checks (BLAKE3, SHA-256) through crypt-io.
 hash = ["dep:crypt-io"]
 
+# Service mode: `service::{Server, Client}` over TCP (and Unix sockets),
+# std blocking I/O, frames authenticated with keyed BLAKE3 (crypt-io).
+service = ["hash", "crypt-io/mac-blake3"]
+
 # PNG decode and encode (our own codec, DEFLATE from compress-lib).
 png = ["dep:compress-lib"]
 

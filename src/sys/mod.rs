@@ -3,6 +3,11 @@
 //! This is the only place, besides C-engine adapters, where `unsafe` is
 //! allowed. Every block carries a `// SAFETY:` comment.
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod seccomp;
 #[cfg(all(unix, target_pointer_width = "64"))]
 mod unix;
 #[cfg(windows)]
@@ -144,5 +149,52 @@ pub(crate) fn limit_this_process(memory: u64, cpu_ms: u64) -> io::Result<()> {
     {
         let _ = (memory, cpu_ms);
         Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Narrow what this process (an isolation worker, already limited) may ask
+/// of the kernel, before it reads input. Returns the controls now on.
+///
+/// Linux x86_64 and aarch64: no new privileges and a seccomp-bpf allowlist
+/// (`sys/seccomp.rs`). Windows: process mitigation policies. Elsewhere
+/// (macOS until its sandbox profile, P2): nothing more than the resource
+/// limits, and an empty list.
+pub(crate) fn sandbox_this_process() -> io::Result<Vec<&'static str>> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        seccomp::install().map(|()| vec!["no-new-privileges", "seccomp"])
+    }
+    #[cfg(windows)]
+    {
+        windows::mitigate_this_process()
+    }
+    #[cfg(not(any(
+        windows,
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// True when this process may map writable executable memory.
+pub(crate) fn can_map_executable() -> bool {
+    #[cfg(windows)]
+    {
+        windows::can_map_executable()
+    }
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        unix::can_map_executable()
+    }
+    #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+    {
+        true
     }
 }

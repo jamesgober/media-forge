@@ -93,3 +93,41 @@ limit (`limits.video_time_ms`, `limits.audio_time_ms`), and writes only
 into the output folder given. Temporary files are dot-prefixed `.part`
 files in that folder, removed on failure. Plan disk space for the
 renditions plus one rendition's partial file.
+
+---
+
+## Service mode
+
+Built with the `service` feature. One `Server` per media node wraps a
+`Forge`; application nodes hold a `Client`.
+
+- **Key.** 32 random bytes shared by server and clients, kept in the
+  host's secret store and passed as 64 hex characters
+  (`ServiceKey::from_hex`). Generate one with `openssl rand -hex 32`.
+  Never a password; rotate by restarting both sides with the new key.
+- **Network.** Frames are authenticated, not encrypted. Bind to a private
+  address or a Unix socket, or put a TLS front in between. A peer without
+  the key gets a nonce and nothing else; failed handshakes reach the
+  observer as `SecurityEvent::AuthFailed`.
+- **Capacity.** `max_connections` (64) and `max_media_jobs` (2) bound
+  threads and ffmpeg processes; image jobs use the forge's queue and memory
+  budget. Over a bound, clients get `busy` with a retry hint.
+- **Disk.** Video and audio jobs keep their input and outputs in a folder
+  of their own under `work_dir` (the system temp folder by default) until
+  the files are sent; plan for the largest upload plus its renditions per
+  concurrent media job.
+
+## Isolation worker sandbox
+
+The worker that decodes isolated formats limits and then sandboxes itself
+before reading input (see `docs/API.md`, section 10).
+
+- **Linux** (x86_64, aarch64): seccomp needs a kernel built with
+  `CONFIG_SECCOMP_FILTER` (every mainstream distribution kernel). Inside a
+  container that already applies a seccomp profile the worker's filter is
+  added on top, which the kernel allows once no-new-privileges is set. If
+  the filter cannot be installed the worker refuses, so a decode never
+  runs unsandboxed by surprise.
+- **Windows**: mitigation policies need Windows 10 or Server 2016 or
+  newer.
+- **macOS**: resource limits only, until the sandbox profile (P2).

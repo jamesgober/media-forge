@@ -84,6 +84,12 @@ impl ContentId {
         ContentId(crypt_io::hash::blake3(bytes))
     }
 
+    /// A content id from its 32 bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        ContentId(bytes)
+    }
+
     /// The content id of everything `r` reads, in pieces.
     pub fn of_reader(mut r: impl std::io::Read) -> std::io::Result<Self> {
         let mut h = crypt_io::hash::Blake3Hasher::new();
@@ -153,6 +159,18 @@ pub struct RecipeId([u8; 32]);
 pub const PIPELINE_VERSION: u32 = 1;
 
 impl RecipeId {
+    /// The 32 bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// A recipe id from its 32 bytes (as sent by a service client).
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        RecipeId(bytes)
+    }
+
     /// Hash the original key and the canonical recipe text.
     ///
     /// The canonical text is produced by the caller from a fixed field order

@@ -63,9 +63,11 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
   - Decode through ffmpeg in its contained process (D-038).
 - [ ] Symphonia decode adapter, in process, for deployments without ffmpeg (P2).
 - [x] Opus and AAC through ffmpeg; FLAC master; waveform peaks.
-- [ ] Service protocol, server and client; `Processor` trait; observer hooks.
-- [ ] Perceptual hash; Linux seccomp, Windows mitigation policies.
-- [ ] Attack test T14; protocol fuzzing.
+- [x] Service protocol, server and client; `Processor` trait; observer hooks.
+  - Keyed BLAKE3 frame tags (D-040).
+- [x] Perceptual hash; Linux seccomp, Windows mitigation policies.
+  - Worker sandbox (D-041); macOS sandbox profile stays P2.
+- [x] Attack test T14; protocol fuzzing.
 
 ## v0.6.0 - Optimisation
 - [ ] Full comparison against libvips, sharp, ImageMagick and ffmpeg presets at equal perceptual quality; `docs/PERFORMANCE.md`.

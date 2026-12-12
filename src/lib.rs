@@ -50,12 +50,17 @@ mod limits;
 #[cfg(feature = "hash")]
 pub mod manifest;
 pub mod metadata;
+pub mod observe;
 pub mod placeholder;
 #[cfg(feature = "hash")]
 pub mod plan;
 mod probe;
+#[cfg(feature = "hash")]
+pub mod processor;
 pub mod quality;
 pub mod resize;
+#[cfg(feature = "service")]
+pub mod service;
 mod sniff;
 #[cfg(feature = "hash")]
 pub mod store;
@@ -79,6 +84,10 @@ pub use ids::{Canonical, ContentId, DerivedName, OriginalKey, PIPELINE_VERSION, 
 pub use limits::{Limits, estimate_image_memory};
 pub use metadata::Orientation;
 pub use probe::{MediaInfo, Probe, Track, TrackKind, probe, probe_file, probe_with};
+#[cfg(feature = "hash")]
+pub use processor::{
+    AudioRequest, DerivedFile, ImageRequest, ImageResult, Processor, VideoRequest,
+};
 pub use sniff::{Format, MediaKind, check_declared, sniff};
 #[cfg(feature = "hash")]
 pub use store::{LocalStore, ScrubReport, Store};

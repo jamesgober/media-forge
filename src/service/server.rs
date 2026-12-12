@@ -1,0 +1,566 @@
+//! The server: accepts connections, proves the peer has the key, then runs
+//! its jobs on the wrapped `Forge`.
+
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use super::protocol::{Message, ServiceKey, Side, VERSION};
+use super::{Conn, Stream, io};
+use crate::error::{Error, Result};
+use crate::forge::Forge;
+use crate::ids::RecipeId;
+use crate::image::Original;
+use crate::observe::SecurityEvent;
+use crate::processor::Processor;
+
+/// Largest manifest sent or accepted.
+pub(crate) const MAX_MANIFEST: u64 = 4 << 20;
+
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixListener, SocketFile),
+}
+
+/// The socket file of a Unix listener, removed with it.
+#[cfg(unix)]
+struct SocketFile(PathBuf);
+
+#[cfg(unix)]
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A job server over a `Forge`.
+pub struct Server {
+    listener: Listener,
+    ctx: Ctx,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("addr", &self.addr())
+            .field("max_connections", &self.ctx.max_connections)
+            .field("max_media_jobs", &self.ctx.max_media_jobs)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Ctx {
+    forge: Forge,
+    key: ServiceKey,
+    max_connections: usize,
+    max_media_jobs: usize,
+    handshake_timeout: Duration,
+    idle_timeout: Duration,
+    work_dir: PathBuf,
+    connections: AtomicUsize,
+    media_jobs: AtomicUsize,
+}
+
+impl Server {
+    /// Listen on a TCP address. Defaults: 64 connections, 2 video or audio
+    /// jobs at once (image jobs go through the forge's queue), 10 s for the
+    /// handshake, 1 hour idle, work files under the system temp folder.
+    pub fn bind(addr: impl ToSocketAddrs, forge: Forge, key: ServiceKey) -> Result<Self> {
+        let l = TcpListener::bind(addr).map_err(|e| io("bind", &e))?;
+        Ok(Self::with(Listener::Tcp(l), forge, key))
+    }
+
+    /// Listen on a Unix socket at `path` (which must not exist).
+    #[cfg(unix)]
+    pub fn bind_unix(path: impl AsRef<Path>, forge: Forge, key: ServiceKey) -> Result<Self> {
+        let p = path.as_ref().to_path_buf();
+        let l = std::os::unix::net::UnixListener::bind(&p).map_err(|e| io("bind", &e))?;
+        Ok(Self::with(Listener::Unix(l, SocketFile(p)), forge, key))
+    }
+
+    fn with(listener: Listener, forge: Forge, key: ServiceKey) -> Self {
+        Self {
+            listener,
+            ctx: Ctx {
+                forge,
+                key,
+                max_connections: 64,
+                max_media_jobs: 2,
+                handshake_timeout: Duration::from_secs(10),
+                idle_timeout: Duration::from_secs(3600),
+                work_dir: std::env::temp_dir().join("media-forge-service"),
+                connections: AtomicUsize::new(0),
+                media_jobs: AtomicUsize::new(0),
+            },
+        }
+    }
+
+    /// Connections served at once; more are told `busy` and closed.
+    #[must_use]
+    pub fn max_connections(mut self, n: usize) -> Self {
+        self.ctx.max_connections = n.max(1);
+        self
+    }
+
+    /// Video and audio jobs run at once; more are told `busy`.
+    #[must_use]
+    pub fn max_media_jobs(mut self, n: usize) -> Self {
+        self.ctx.max_media_jobs = n.max(1);
+        self
+    }
+
+    /// Time a peer has to prove the key.
+    #[must_use]
+    pub fn handshake_timeout(mut self, d: Duration) -> Self {
+        self.ctx.handshake_timeout = d;
+        self
+    }
+
+    /// Time a connection may wait for its next frame (and a frame write may
+    /// take).
+    #[must_use]
+    pub fn idle_timeout(mut self, d: Duration) -> Self {
+        self.ctx.idle_timeout = d;
+        self
+    }
+
+    /// Where video and audio jobs keep their input and output while they
+    /// run; each job has its own folder, removed when it ends.
+    #[must_use]
+    pub fn work_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.ctx.work_dir = dir.as_ref().to_path_buf();
+        self
+    }
+
+    /// The TCP address it listens on.
+    #[must_use]
+    pub fn addr(&self) -> Option<SocketAddr> {
+        match &self.listener {
+            Listener::Tcp(l) => l.local_addr().ok(),
+            #[cfg(unix)]
+            Listener::Unix(..) => None,
+        }
+    }
+
+    /// Serve until the process ends, on the calling thread.
+    pub fn serve(self) -> Result<()> {
+        self.serve_until(&AtomicBool::new(false))
+    }
+
+    /// Serve on a thread of its own; the handle stops it.
+    pub fn spawn(self) -> Result<ServerHandle> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = match &self.listener {
+            Listener::Tcp(l) => Wake::Tcp(l.local_addr().map_err(|e| io("address", &e))?),
+            #[cfg(unix)]
+            Listener::Unix(_, p) => Wake::Unix(p.0.clone()),
+        };
+        let s = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("media-forge-service".into())
+            .spawn(move || self.serve_until(&s))
+            .map_err(|e| io("start server thread", &e))?;
+        Ok(ServerHandle {
+            stop,
+            wake,
+            thread: Some(thread),
+        })
+    }
+
+    fn serve_until(self, stop: &AtomicBool) -> Result<()> {
+        let Server { listener, ctx } = self;
+        let shared = Arc::new(ctx);
+        loop {
+            let accepted = match &listener {
+                Listener::Tcp(l) => l.accept().map(|(s, _)| {
+                    let _ = s.set_nodelay(true);
+                    Stream::Tcp(s)
+                }),
+                #[cfg(unix)]
+                Listener::Unix(l, _) => l.accept().map(|(s, _)| Stream::Unix(s)),
+            };
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let stream = match accepted {
+                Ok(s) => s,
+                // A peer that reset before accept, or a full descriptor
+                // table: keep serving.
+                Err(_) => continue,
+            };
+            let ctx = Arc::clone(&shared);
+            let n = ctx.connections.fetch_add(1, Ordering::SeqCst);
+            if n >= ctx.max_connections {
+                let peer = stream.peer();
+                turn_away(stream, ctx.handshake_timeout);
+                ctx.connections.fetch_sub(1, Ordering::SeqCst);
+                ctx.forge
+                    .observe(|o| o.security(&SecurityEvent::ConnectionLimit { peer }));
+                continue;
+            }
+            let spawned = std::thread::Builder::new()
+                .name("media-forge-conn".into())
+                .spawn(move || {
+                    let _ = serve_conn(&ctx, stream);
+                    ctx.connections.fetch_sub(1, Ordering::SeqCst);
+                });
+            if spawned.is_err() {
+                shared.connections.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+enum Wake {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+/// A server running on its own thread.
+pub struct ServerHandle {
+    stop: Arc<AtomicBool>,
+    wake: Wake,
+    thread: Option<JoinHandle<Result<()>>>,
+}
+
+impl std::fmt::Debug for ServerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerHandle")
+            .field("addr", &self.addr())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerHandle {
+    /// The TCP address it listens on.
+    #[must_use]
+    pub fn addr(&self) -> Option<SocketAddr> {
+        match &self.wake {
+            Wake::Tcp(a) => Some(*a),
+            #[cfg(unix)]
+            Wake::Unix(_) => None,
+        }
+    }
+
+    /// Stop accepting connections and wait for the accept loop to end.
+    /// Connections already open finish their current job.
+    pub fn stop(mut self) -> Result<()> {
+        self.halt()
+    }
+
+    fn halt(&mut self) -> Result<()> {
+        let Some(t) = self.thread.take() else {
+            return Ok(());
+        };
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the blocking accept.
+        match &self.wake {
+            Wake::Tcp(a) => {
+                let _ = TcpStream::connect_timeout(a, Duration::from_secs(2));
+            }
+            #[cfg(unix)]
+            Wake::Unix(p) => {
+                let _ = std::os::unix::net::UnixStream::connect(p);
+            }
+        }
+        t.join()
+            .map_err(|_| Error::service("server thread panicked"))?
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        let _ = self.halt();
+    }
+}
+
+fn turn_away(stream: Stream, timeout: Duration) {
+    let _ = stream.set_timeout(timeout);
+    let mut c = Conn {
+        stream,
+        side: Side::Server,
+        session: None,
+    };
+    let _ = c.send(&Message::Failed {
+        code: "busy".into(),
+        detail: "connection limit reached".into(),
+        retry_after_ms: 1000,
+    });
+}
+
+/// A nonce for one connection. It must never repeat, which time, the
+/// process id, a counter and std's per-process random hash keys ensure; it
+/// need not be secret.
+pub(crate) fn nonce() -> [u8; 32] {
+    use std::hash::BuildHasher;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut h = crypt_io::hash::Blake3Hasher::new();
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    h.update(&t.to_le_bytes());
+    h.update(&std::process::id().to_le_bytes());
+    h.update(&COUNTER.fetch_add(1, Ordering::SeqCst).to_le_bytes());
+    let r = std::collections::hash_map::RandomState::new().hash_one(t);
+    h.update(&r.to_le_bytes());
+    h.finalize()
+}
+
+fn serve_conn(ctx: &Ctx, stream: Stream) -> Result<()> {
+    let peer = stream.peer();
+    let security = |e: SecurityEvent| ctx.forge.observe(|o| o.security(&e));
+    stream
+        .set_timeout(ctx.handshake_timeout)
+        .map_err(|e| io("timeout", &e))?;
+    let mut c = Conn {
+        stream,
+        side: Side::Server,
+        session: None,
+    };
+    let server_nonce = nonce();
+    c.send(&Message::Hello {
+        version: VERSION,
+        nonce: server_nonce,
+    })?;
+    let client_nonce = match c.recv() {
+        Ok(Message::Auth {
+            version,
+            nonce,
+            tag,
+        }) if version == VERSION && ctx.key.check_auth(&server_nonce, &nonce, &tag) => nonce,
+        _ => {
+            security(SecurityEvent::AuthFailed { peer });
+            return Ok(());
+        }
+    };
+    c.session = Some(ctx.key.session(&server_nonce, &client_nonce));
+    c.stream
+        .set_timeout(ctx.idle_timeout)
+        .map_err(|e| io("timeout", &e))?;
+    loop {
+        let m = match c.recv_or_close() {
+            Ok(Some(m)) => m,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                if e.code().starts_with("refused.") {
+                    security(SecurityEvent::BadFrame { peer });
+                }
+                return Err(e);
+            }
+        };
+        let r = match m {
+            Message::Capabilities => capabilities(ctx, &mut c),
+            Message::Image { request, size } => {
+                let limit = ctx.forge.config().limits.image_bytes;
+                match receive_bytes(&mut c, size, limit)? {
+                    Some(bytes) => image(ctx, &mut c, &bytes, &request),
+                    None => Ok(()),
+                }
+            }
+            Message::Deferred { recipe, size } => {
+                let limit = ctx.forge.config().limits.image_bytes;
+                match receive_bytes(&mut c, size, limit)? {
+                    Some(bytes) => deferred(ctx, &mut c, &bytes, recipe),
+                    None => Ok(()),
+                }
+            }
+            Message::Video { request, size } => media(ctx, &mut c, size, |input, out| {
+                ctx.forge.process_video(input, &request, out)
+            }),
+            Message::Audio { request, size } => media(ctx, &mut c, size, |input, out| {
+                ctx.forge.process_audio(input, &request, out)
+            }),
+            _ => {
+                security(SecurityEvent::BadFrame { peer });
+                return Ok(());
+            }
+        };
+        if let Err(e) = r {
+            if e.code().starts_with("refused.") {
+                security(SecurityEvent::BadFrame { peer });
+            }
+            return Err(e);
+        }
+    }
+}
+
+fn failed(c: &mut Conn, e: &Error) -> Result<()> {
+    let retry_after_ms = match e {
+        Error::Busy { retry_after_ms } => *retry_after_ms,
+        _ => 0,
+    };
+    c.send(&Message::Failed {
+        code: e.code().into(),
+        detail: e.to_string().chars().take(1024).collect(),
+        retry_after_ms,
+    })
+}
+
+/// Accept or refuse `size` bytes against `limit`, then read them.
+/// `Ok(None)` when refused (the refusal was sent).
+fn receive_bytes(c: &mut Conn, size: u64, limit: u64) -> Result<Option<Vec<u8>>> {
+    if size == 0 || size > limit {
+        failed(c, &refusal(size, limit))?;
+        return Ok(None);
+    }
+    c.send(&Message::Ready)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size as usize).map_err(|_| {
+        Error::Refused(crate::error::Refusal::TooMuchMemory {
+            needed: size,
+            budget: limit,
+        })
+    })?;
+    c.recv_data(size, &mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn refusal(size: u64, limit: u64) -> Error {
+    if size == 0 {
+        Error::Refused(crate::error::Refusal::Empty)
+    } else {
+        Error::Refused(crate::error::Refusal::TooManyBytes {
+            limit,
+            actual: size,
+        })
+    }
+}
+
+fn capabilities(ctx: &Ctx, c: &mut Conn) -> Result<()> {
+    let caps = Forge::capabilities(&ctx.forge);
+    c.send(&Message::Caps {
+        decoders: caps.decoders,
+        encoders: caps.encoders,
+        ffmpeg: caps.ffmpeg,
+    })
+}
+
+fn image(ctx: &Ctx, c: &mut Conn, bytes: &[u8], request: &crate::ImageRequest) -> Result<()> {
+    let out = match ctx.forge.process_image(bytes, request) {
+        Ok(o) => o,
+        Err(e) => return failed(c, &e),
+    };
+    let json = out.manifest.to_json()?;
+    send_manifest(c, json.as_bytes())?;
+    for f in &out.files {
+        c.send(&Message::File {
+            path: f.name.as_path(),
+            size: f.bytes.len() as u64,
+        })?;
+        c.send_data(&f.bytes[..], f.bytes.len() as u64)?;
+    }
+    c.send(&Message::Done)
+}
+
+fn deferred(ctx: &Ctx, c: &mut Conn, bytes: &[u8], recipe: [u8; 32]) -> Result<()> {
+    let built = Original::new(bytes, &ctx.forge.config().limits)
+        .and_then(|o| ctx.forge.build_deferred(&o, &RecipeId::from_bytes(recipe)));
+    let r = match built {
+        Ok(r) => r,
+        Err(e) => return failed(c, &e),
+    };
+    c.send(&Message::File {
+        path: r.name.as_path(),
+        size: r.bytes.len() as u64,
+    })?;
+    c.send_data(&r.bytes[..], r.bytes.len() as u64)?;
+    c.send(&Message::Done)
+}
+
+fn send_manifest(c: &mut Conn, json: &[u8]) -> Result<()> {
+    c.send(&Message::Manifest {
+        size: json.len() as u64,
+    })?;
+    c.send_data(json, json.len() as u64)
+}
+
+/// A video or audio job: the input goes to a folder of its own, the job
+/// runs into `out/` there, every file the manifest lists is sent, and the
+/// folder is removed.
+fn media(
+    ctx: &Ctx,
+    c: &mut Conn,
+    size: u64,
+    run: impl FnOnce(&Path, &Path) -> Result<crate::manifest::MediaManifest>,
+) -> Result<()> {
+    let limit = ctx.forge.config().limits.video_bytes;
+    if size == 0 || size > limit {
+        return failed(c, &refusal(size, limit));
+    }
+    let Some(_slot) = Slot::take(&ctx.media_jobs, ctx.max_media_jobs) else {
+        return failed(
+            c,
+            &Error::Busy {
+                retry_after_ms: 5_000,
+            },
+        );
+    };
+    let mut name = String::from("job-");
+    for b in &nonce()[..12] {
+        name.push_str(&format!("{b:02x}"));
+    }
+    let dir = ctx.work_dir.join(name);
+    std::fs::create_dir_all(&dir).map_err(|e| io("create job folder", &e))?;
+    let _cleanup = Cleanup(dir.clone());
+    let input = dir.join("input");
+    let out = dir.join("out");
+    c.send(&Message::Ready)?;
+    {
+        let file = std::fs::File::create(&input).map_err(|e| io("create input", &e))?;
+        let mut w = std::io::BufWriter::new(file);
+        c.recv_data(size, &mut w)?;
+        std::io::Write::flush(&mut w).map_err(|e| io("write input", &e))?;
+    }
+    let manifest = match run(&input, &out) {
+        Ok(m) => m,
+        Err(e) => return failed(c, &e),
+    };
+    let json = manifest.to_json()?;
+    send_manifest(c, json.as_bytes())?;
+    for f in &manifest.files {
+        let path = f.path.split('/').fold(out.clone(), |p, part| p.join(part));
+        let file = std::fs::File::open(&path).map_err(|e| io("open output", &e))?;
+        c.send(&Message::File {
+            path: f.path.clone(),
+            size: f.bytes,
+        })?;
+        c.send_data(std::io::BufReader::new(file), f.bytes)?;
+    }
+    c.send(&Message::Done)
+}
+
+/// One of `max` slots, released on drop.
+struct Slot<'a>(&'a AtomicUsize);
+
+impl<'a> Slot<'a> {
+    fn take(n: &'a AtomicUsize, max: usize) -> Option<Self> {
+        let mut v = n.load(Ordering::SeqCst);
+        while v < max {
+            match n.compare_exchange(v, v + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Slot(n)),
+                Err(now) => v = now,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Removes a job folder this server made.
+struct Cleanup(PathBuf);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

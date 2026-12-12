@@ -35,6 +35,8 @@ fn sample() -> Manifest {
             height: 1500,
             bytes: 2_483_112,
             capture_time: Some("2026-06-14T10:21:07".into()),
+            phash: Some(0x0123_4567_89ab_cdef),
+            dhash: Some(7),
         },
         placeholder: Some(Placeholder {
             thumbhash: "3OcRJYB4d3h/iIeHeEh3eIhw+j2w".into(),

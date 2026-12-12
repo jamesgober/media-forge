@@ -15,6 +15,35 @@ struct RLimit {
 unsafe extern "C" {
     fn setrlimit(resource: i32, limit: *const RLimit) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+}
+
+/// True when this process may map executable memory (the probe of the
+/// seccomp filter's W^X rule).
+pub(super) fn can_map_executable() -> bool {
+    const PROT_READ_WRITE_EXEC: i32 = 7;
+    #[cfg(target_os = "linux")]
+    const MAP_PRIVATE_ANON: i32 = 0x22;
+    #[cfg(not(target_os = "linux"))]
+    const MAP_PRIVATE_ANON: i32 = 0x1002;
+    // SAFETY: maps and at once unmaps one anonymous page; no pointer
+    // escapes.
+    unsafe {
+        let p = mmap(
+            std::ptr::null_mut(),
+            4096,
+            PROT_READ_WRITE_EXEC,
+            MAP_PRIVATE_ANON,
+            -1,
+            0,
+        );
+        if p.is_null() || p as isize == -1 {
+            return false;
+        }
+        munmap(p, 4096);
+        true
+    }
 }
 
 const SIGKILL: i32 = 9;

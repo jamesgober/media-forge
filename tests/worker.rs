@@ -12,7 +12,7 @@
 use media_forge::codec::{Pixels, avif, jpeg};
 use media_forge::frame::{Frame, Layout};
 use media_forge::testdata::harness::mutations;
-use media_forge::worker::{allocate_in_worker, decode_with_worker};
+use media_forge::worker::{allocate_in_worker, decode_with_worker, probe_worker};
 use media_forge::{Config, Forge, Format, Limits};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_media-forge-worker");
@@ -111,4 +111,34 @@ fn test_pipeline_isolates_avif() {
     let o = forge.ingest(&j).expect("ingest");
     assert!(forge.image(&o).widths(&[40]).run().is_ok());
     let _ = Pixels::U8(frame(Layout::Gray));
+}
+
+#[test]
+fn test_sandbox_stops_files_processes_and_executable_memory() {
+    let report = probe_worker(std::path::Path::new(WORKER), &Limits::default()).expect("probe");
+    // Threads keep working everywhere: decoders use them.
+    assert!(report.contains("thread=allowed"), "{report}");
+    if cfg!(target_os = "linux") && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        assert!(
+            report.contains("controls=no-new-privileges,seccomp "),
+            "{report}"
+        );
+        assert!(report.contains("open=denied"), "{report}");
+        assert!(report.contains("spawn=denied"), "{report}");
+        assert!(report.contains("exec_memory=denied"), "{report}");
+    }
+    if cfg!(windows) {
+        for c in [
+            "no-dynamic-code",
+            "strict-handles",
+            "no-extension-points",
+            "no-remote-images",
+            "system-fonts-only",
+        ] {
+            assert!(report.contains(c), "{report}");
+        }
+        // The job object allows one process; dynamic code is refused.
+        assert!(report.contains("spawn=denied"), "{report}");
+        assert!(report.contains("exec_memory=denied"), "{report}");
+    }
 }

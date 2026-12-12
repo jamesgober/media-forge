@@ -9,14 +9,16 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::audio::{AudioClass, AudioOutput, Gain};
-use crate::config::{AudioConfig, Config, Rung, VideoConfig, valid_preset};
+use crate::config::{Config, Rung, valid_preset};
 use crate::error::{Error, Result};
 use crate::ids::{OriginalKey, RecipeId};
 use crate::image::{self, ImageOutput, Original, Rendition};
 use crate::limits::estimate_image_memory;
 use crate::manifest::Manifest;
+use crate::observe::{JobKind, Observer};
 use crate::plan::{self, Plan, Request, Source};
 use crate::probe::Probe;
+use crate::processor::{AudioRequest, VideoRequest};
 use crate::sniff::{Format, check_declared};
 use crate::store::Store;
 use crate::video::VideoOutput;
@@ -27,6 +29,7 @@ pub struct ForgeBuilder {
     config: Config,
     store: Option<Box<dyn Store>>,
     marks: BTreeMap<String, Watermark>,
+    observer: Option<Arc<dyn Observer>>,
 }
 
 impl std::fmt::Debug for ForgeBuilder {
@@ -34,6 +37,7 @@ impl std::fmt::Debug for ForgeBuilder {
         f.debug_struct("ForgeBuilder")
             .field("store", &self.store.is_some())
             .field("marks", &self.marks.keys().collect::<Vec<_>>())
+            .field("observer", &self.observer.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -44,6 +48,14 @@ impl ForgeBuilder {
     #[must_use]
     pub fn store(mut self, store: impl Store + 'static) -> Self {
         self.store = Some(Box::new(store));
+        self
+    }
+
+    /// Call `observer` as jobs start and end and when the service refuses a
+    /// peer.
+    #[must_use]
+    pub fn observer(mut self, observer: impl Observer + 'static) -> Self {
+        self.observer = Some(Arc::new(observer));
         self
     }
 
@@ -87,6 +99,7 @@ impl ForgeBuilder {
                 config: self.config,
                 store: self.store,
                 marks: self.marks,
+                observer: self.observer,
                 workers,
                 queue: Mutex::new(Queue::default()),
             }),
@@ -122,6 +135,7 @@ struct Inner {
     config: Config,
     store: Option<Box<dyn Store>>,
     marks: BTreeMap<String, Watermark>,
+    observer: Option<Arc<dyn Observer>>,
     workers: usize,
     queue: Mutex<Queue>,
 }
@@ -145,7 +159,7 @@ pub struct Capabilities {
     /// Image formats it decodes (HEIC only when ffmpeg was found).
     pub decoders: Vec<Format>,
     /// Image formats it encodes, with the engine.
-    pub encoders: Vec<(Format, &'static str)>,
+    pub encoders: Vec<(Format, String)>,
     /// The ffmpeg version line, when ffmpeg was found.
     pub ffmpeg: Option<String>,
 }
@@ -158,6 +172,7 @@ impl Forge {
             config,
             store: None,
             marks: BTreeMap::new(),
+            observer: None,
         }
     }
 
@@ -228,10 +243,7 @@ impl Forge {
         VideoJob {
             forge: self.clone(),
             input: input.as_ref().to_path_buf(),
-            config: self.inner.config.video.clone(),
-            preset: None,
-            mark: None,
-            poster_at: None,
+            request: VideoRequest::default(),
         }
     }
 
@@ -241,8 +253,30 @@ impl Forge {
         AudioJob {
             forge: self.clone(),
             input: input.as_ref().to_path_buf(),
-            config: self.inner.config.audio.clone(),
+            request: AudioRequest::default(),
         }
+    }
+
+    /// Call the observer, if there is one.
+    pub(crate) fn observe(&self, f: impl FnOnce(&dyn Observer)) {
+        if let Some(o) = &self.inner.observer {
+            f(o.as_ref());
+        }
+    }
+
+    fn finished(
+        &self,
+        kind: JobKind,
+        started: std::time::Instant,
+        r: std::result::Result<(), &Error>,
+    ) {
+        self.observe(|o| {
+            o.job_finished(&crate::observe::JobFinished {
+                kind,
+                elapsed: started.elapsed(),
+                error: r.err().map(Error::code),
+            });
+        });
     }
 
     /// The registered mark `name`, or `invalid_argument` naming it.
@@ -364,7 +398,7 @@ impl Forge {
         .collect();
         let encoders = [Format::Avif, Format::WebP, Format::Jpeg, Format::Png]
             .into_iter()
-            .filter_map(|f| crate::codec::encoder(f).map(|e| (f, e)))
+            .filter_map(|f| crate::codec::encoder(f).map(|e| (f, e.to_string())))
             .collect();
         Capabilities {
             decoders,
@@ -435,10 +469,7 @@ impl Forge {
 pub struct VideoJob {
     forge: Forge,
     input: PathBuf,
-    config: VideoConfig,
-    preset: Option<String>,
-    mark: Option<String>,
-    poster_at: Option<u64>,
+    request: VideoRequest,
 }
 
 impl VideoJob {
@@ -446,22 +477,21 @@ impl VideoJob {
     /// image settings (widths, crops, formats) do not apply.
     #[must_use]
     pub fn preset(mut self, name: &str) -> Self {
-        self.preset = Some(name.to_string());
+        self.request.preset = Some(name.to_string());
         self
     }
 
     /// The largest delivered size, by long edge.
     #[must_use]
     pub fn max_size(mut self, width: u32, height: u32) -> Self {
-        self.config.max_width = width;
-        self.config.max_height = height;
+        self.request.max_size = Some((width, height));
         self
     }
 
     /// The rungs, largest first, in place of `video.ladder`.
     #[must_use]
     pub fn ladder(mut self, rungs: &[Rung]) -> Self {
-        self.config.ladder = rungs.to_vec();
+        self.request.ladder = Some(rungs.to_vec());
         self
     }
 
@@ -469,21 +499,28 @@ impl VideoJob {
     /// A time past the end takes the last frame.
     #[must_use]
     pub fn poster_at(mut self, ms: u64) -> Self {
-        self.poster_at = Some(ms);
+        self.request.poster_at = Some(ms);
         self
     }
 
     /// No preview clip.
     #[must_use]
     pub fn no_preview(mut self) -> Self {
-        self.config.preview_s = 0;
+        self.request.no_preview = true;
         self
     }
 
     /// Burn in the registered mark `name`, over any the preset names.
     #[must_use]
     pub fn watermark(mut self, name: &str) -> Self {
-        self.mark = Some(name.to_string());
+        self.request.watermark = Some(name.to_string());
+        self
+    }
+
+    /// Every setting at once, replacing earlier ones.
+    #[must_use]
+    pub fn request(mut self, request: VideoRequest) -> Self {
+        self.request = request;
         self
     }
 
@@ -491,29 +528,43 @@ impl VideoJob {
     /// mark and a config the overrides made invalid before any work.
     pub fn run(self, out_dir: impl AsRef<Path>) -> Result<VideoOutput> {
         let f = &self.forge;
+        let r = self.request;
         let mut config = f.inner.config.clone();
-        config.video = self.config;
+        if let Some((w, h)) = r.max_size {
+            config.video.max_width = w;
+            config.video.max_height = h;
+        }
+        if let Some(l) = r.ladder {
+            config.video.ladder = l;
+        }
+        if r.no_preview {
+            config.video.preview_s = 0;
+        }
         config.validate()?;
-        let preset_mark = match &self.preset {
+        let preset_mark = match &r.preset {
             Some(p) => match config.presets.get(p) {
                 Some(p) => p.watermark.clone(),
                 None => return Err(Error::invalid("preset", format!("{p:?} is not configured"))),
             },
             None => None,
         };
-        let mark = match self.mark.or(preset_mark) {
+        let mark = match r.watermark.or(preset_mark) {
             Some(name) => Some(f.mark(&name)?),
             None => None,
         };
-        crate::video::run(
+        f.observe(|o| o.job_started(JobKind::Video));
+        let started = std::time::Instant::now();
+        let out = crate::video::run(
             &config,
             &self.input,
             out_dir.as_ref(),
             &crate::video::Job {
                 mark,
-                poster_at: self.poster_at,
+                poster_at: r.poster_at,
             },
-        )
+        );
+        f.finished(JobKind::Video, started, out.as_ref().map(|_| ()));
+        out
     }
 }
 
@@ -523,44 +574,65 @@ impl VideoJob {
 pub struct AudioJob {
     forge: Forge,
     input: PathBuf,
-    config: AudioConfig,
+    request: AudioRequest,
 }
 
 impl AudioJob {
     /// Speech: the voice bit rate and Opus's speech mode, without detection.
     #[must_use]
     pub fn voice(mut self) -> Self {
-        self.config.class = Some(AudioClass::Voice);
+        self.request.class = Some(AudioClass::Voice);
         self
     }
 
     /// Music, without detection.
     #[must_use]
     pub fn music(mut self) -> Self {
-        self.config.class = Some(AudioClass::Music);
+        self.request.class = Some(AudioClass::Music);
         self
     }
 
     /// How the loudness gain is applied.
     #[must_use]
     pub fn normalize(mut self, gain: Gain) -> Self {
-        self.config.normalize = gain;
+        self.request.normalize = Some(gain);
         self
     }
 
     /// No waveform JSON.
     #[must_use]
     pub fn no_waveform(mut self) -> Self {
-        self.config.waveform = false;
+        self.request.no_waveform = true;
+        self
+    }
+
+    /// Every setting at once, replacing earlier ones.
+    #[must_use]
+    pub fn request(mut self, request: AudioRequest) -> Self {
+        self.request = request;
         self
     }
 
     /// Run the job, writing into `out_dir`.
     pub fn run(self, out_dir: impl AsRef<Path>) -> Result<AudioOutput> {
-        let mut config = self.forge.inner.config.clone();
-        config.audio = self.config;
+        let f = &self.forge;
+        let r = self.request;
+        let mut config = f.inner.config.clone();
+        if r.class.is_some() {
+            config.audio.class = r.class;
+        }
+        if let Some(g) = r.normalize {
+            config.audio.normalize = g;
+        }
+        if r.no_waveform {
+            config.audio.waveform = false;
+        }
         config.validate()?;
-        crate::audio::process_with(&config, &self.input, out_dir.as_ref())
+        f.observe(|o| o.job_started(JobKind::Audio));
+        let started = std::time::Instant::now();
+        let out = crate::audio::process_with(&config, &self.input, out_dir.as_ref());
+        f.finished(JobKind::Audio, started, out.as_ref().map(|_| ()));
+        out
     }
 }
 
@@ -742,7 +814,18 @@ impl ImageJob {
 
     /// Run on the calling thread.
     pub fn run(self) -> Result<ImageOutput> {
-        self.forge.run(&self.original, &self.request)
+        let f = &self.forge;
+        f.observe(|o| o.job_started(JobKind::Image));
+        let started = std::time::Instant::now();
+        let out = f.run(&self.original, &self.request);
+        f.finished(JobKind::Image, started, out.as_ref().map(|_| ()));
+        out
+    }
+
+    /// Every setting at once, replacing earlier ones.
+    pub(crate) fn request(mut self, request: Request) -> Self {
+        self.request = request;
+        self
     }
 
     /// Build the one rendition of this job's plan with `recipe` (a deferred

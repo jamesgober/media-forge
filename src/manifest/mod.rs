@@ -50,6 +50,10 @@ pub struct Original {
     pub bytes: u64,
     /// Capture time from EXIF (`YYYY-MM-DDTHH:MM:SS`), when kept by policy.
     pub capture_time: Option<String>,
+    /// Perceptual (DCT) hash of the upright picture, FR-26.
+    pub phash: Option<u64>,
+    /// Difference hash of the upright picture.
+    pub dhash: Option<u64>,
 }
 
 /// Placeholder values.
@@ -208,6 +212,11 @@ impl Manifest {
             o.push_str(",\n    \"capture_time\": ");
             json::write_str(&mut o, t);
         }
+        for (k, v) in [("phash", g.phash), ("dhash", g.dhash)] {
+            if let Some(v) = v {
+                o.push_str(&format!(",\n    \"{k}\": \"{v:016x}\""));
+            }
+        }
         o.push_str("\n  }");
         if let Some(p) = &self.placeholder {
             o.push_str(",\n  \"placeholder\": { \"thumbhash\": ");
@@ -277,6 +286,8 @@ impl Manifest {
             height: g.u32("height")?,
             bytes: g.u64("bytes")?,
             capture_time: g.opt_string("capture_time")?,
+            phash: g.opt_hash64("phash")?,
+            dhash: g.opt_hash64("dhash")?,
         };
         g.done()?;
         let placeholder = match r.opt("placeholder") {
@@ -386,6 +397,21 @@ impl Fields {
                 .parse()
                 .map_err(|_| Error::corrupt("manifest: expected a whole number")),
             _ => Err(Error::corrupt("manifest: expected a number")),
+        }
+    }
+
+    /// 16 lowercase hex characters.
+    fn opt_hash64(&mut self, key: &str) -> Result<Option<u64>> {
+        match self.opt_string(key)? {
+            None => Ok(None),
+            Some(s)
+                if s.len() == 16
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                Ok(u64::from_str_radix(&s, 16).ok())
+            }
+            Some(_) => Err(Error::corrupt("manifest: bad hash")),
         }
     }
 

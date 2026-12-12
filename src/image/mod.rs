@@ -184,6 +184,11 @@ pub struct ImageOutput {
     pub deferred: Vec<Deferred>,
     /// Placeholder values.
     pub placeholder: Placeholder,
+    /// Perceptual (DCT) hash of the upright picture, for finding it again
+    /// (FR-26); compare with `placeholder::hamming`.
+    pub perceptual_hash: u64,
+    /// Difference hash of the upright picture.
+    pub difference_hash: u64,
     /// Reported metadata.
     pub metadata: Extracted,
     original: manifest::Original,
@@ -312,10 +317,14 @@ pub(crate) fn run(
         color: crate::placeholder::dominant_color(&m.preview)?,
     };
     let metadata = extracted(&original.probe, config);
+    let perceptual_hash = crate::placeholder::perceptual_hash(&m.preview)?;
+    let difference_hash = crate::placeholder::difference_hash(&m.preview)?;
     Ok(ImageOutput {
         renditions,
         deferred,
         placeholder,
+        perceptual_hash,
+        difference_hash,
         original: manifest::Original {
             key: key.clone(),
             format: original.probe.format,
@@ -323,6 +332,8 @@ pub(crate) fn run(
             height: m.source.height,
             bytes: original.bytes.len() as u64,
             capture_time: metadata.capture_time.clone(),
+            phash: Some(perceptual_hash),
+            dhash: Some(difference_hash),
         },
         metadata,
         entries,

@@ -1,0 +1,525 @@
+use std::sync::{Arc, Mutex};
+
+use super::protocol::*;
+use super::*;
+use crate::config::{AudioClass, Gain, Rung};
+use crate::observe::{JobFinished, JobKind, Observer, SecurityEvent};
+use crate::processor::{AudioRequest, ImageRequest, Processor, VideoRequest};
+use crate::sniff::Format;
+use crate::{Config, Forge};
+
+fn every_message() -> Vec<Message> {
+    vec![
+        Message::Hello {
+            version: VERSION,
+            nonce: [1; 32],
+        },
+        Message::Auth {
+            version: VERSION,
+            nonce: [2; 32],
+            tag: [3; 32],
+        },
+        Message::Image {
+            request: ImageRequest::default(),
+            size: 10,
+        },
+        Message::Image {
+            request: ImageRequest {
+                preset: Some("card".into()),
+                widths: Some(vec![320, 640]),
+                size: Some((300, 200)),
+                aspect: Some((16, 9)),
+                focal_point: Some((0.25, 0.75)),
+                formats: Some(vec![Format::Avif, Format::Jpeg]),
+                quality: Some(85.5),
+                watermark: Some(None),
+                eager: true,
+            },
+            size: u64::MAX,
+        },
+        Message::Video {
+            request: VideoRequest {
+                preset: Some("listing".into()),
+                max_size: Some((1920, 1080)),
+                ladder: Some(vec![Rung {
+                    height: 720,
+                    h264_kbps: 3000,
+                }]),
+                poster_at: Some(1500),
+                no_preview: true,
+                watermark: Some("logo".into()),
+            },
+            size: 5,
+        },
+        Message::Video {
+            request: VideoRequest::default(),
+            size: 1,
+        },
+        Message::Audio {
+            request: AudioRequest {
+                class: Some(AudioClass::Voice),
+                normalize: Some(Gain::Bake),
+                no_waveform: true,
+            },
+            size: 7,
+        },
+        Message::Deferred {
+            recipe: [9; 32],
+            size: 3,
+        },
+        Message::Capabilities,
+        Message::Data(vec![1, 2, 3]),
+        Message::End { hash: [4; 32] },
+        Message::Failed {
+            code: "busy".into(),
+            detail: "full".into(),
+            retry_after_ms: 250,
+        },
+        Message::Ready,
+        Message::Manifest { size: 99 },
+        Message::File {
+            path: "cmaf/master.m3u8".into(),
+            size: 12,
+        },
+        Message::Done,
+        Message::Caps {
+            decoders: vec![Format::Jpeg, Format::Png],
+            encoders: vec![(Format::Jpeg, "mozjpeg-rs".into())],
+            ffmpeg: Some("ffmpeg version 8.1.1".into()),
+        },
+    ]
+}
+
+#[test]
+fn test_every_message_round_trips() {
+    for m in every_message() {
+        let body = encode(&m);
+        assert_eq!(decode(&body).unwrap(), m, "{m:?}");
+    }
+}
+
+#[test]
+fn test_decode_is_strict() {
+    for m in every_message() {
+        let body = encode(&m);
+        // A trailing byte, and every truncation, are refused.
+        let mut long = body.clone();
+        long.push(0);
+        assert!(decode(&long).is_err(), "{m:?}");
+        for n in 0..body.len() {
+            assert!(decode(&body[..n]).is_err(), "{m:?} at {n}");
+        }
+        // Flipped bits never panic, and what decodes has one byte form.
+        crate::testdata::harness::fuzz_service(&body);
+        for i in 0..body.len() {
+            for x in [0x01, 0x80, 0xFF] {
+                let mut b = body.clone();
+                b[i] ^= x;
+                crate::testdata::harness::fuzz_service(&b);
+            }
+        }
+        let key = ServiceKey::new([0x22; 32]);
+        let frame = key.session(&[3; 32], &[4; 32]).seal(Side::Client, &m);
+        crate::testdata::harness::fuzz_service(&frame);
+    }
+    assert!(decode(&[0xEE]).is_err(), "unknown kind");
+    assert!(decode(&[]).is_err());
+    // A Data piece over the chunk size, a bool that is not 0 or 1, a
+    // number that is not finite, an unknown format name.
+    let mut big = vec![20u8];
+    big.extend_from_slice(&((CHUNK as u32) + 1).to_be_bytes());
+    big.resize(big.len() + CHUNK + 1, 0);
+    assert!(decode(&big).is_err());
+    let mut b = encode(&Message::Video {
+        request: VideoRequest::default(),
+        size: 1,
+    });
+    let at = b.len() - 2;
+    b[at] = 2;
+    assert!(decode(&b).is_err());
+    let mut img = encode(&Message::Image {
+        request: ImageRequest {
+            quality: Some(80.0),
+            ..ImageRequest::default()
+        },
+        size: 1,
+    });
+    let q = img.len() - 6;
+    img[q..q + 4].copy_from_slice(&f32::NAN.to_bits().to_be_bytes());
+    assert!(decode(&img).is_err());
+    let caps = encode(&Message::Caps {
+        decoders: vec![Format::Jpeg],
+        encoders: vec![],
+        ffmpeg: None,
+    });
+    let text = String::from_utf8_lossy(&caps).replace("jpeg", "jpex");
+    assert!(decode(text.as_bytes()).is_err());
+    assert!(body_len([0, 0, 0, 0], MAX_BODY).is_err());
+    assert!(body_len(((MAX_BODY as u32) + 1).to_be_bytes(), MAX_BODY).is_err());
+    assert_eq!(body_len([0, 0, 1, 0], MAX_BODY).unwrap(), 256);
+}
+
+/// Split a sealed frame into body and tag.
+fn parts(frame: &[u8]) -> (&[u8], &[u8]) {
+    let n = body_len(frame[..4].try_into().unwrap(), MAX_BODY).unwrap();
+    (&frame[4..4 + n], &frame[4 + n..])
+}
+
+#[test]
+fn test_frames_are_bound_to_session_side_and_order() {
+    let key = ServiceKey::new([7; 32]);
+    let (s, c) = ([1; 32], [2; 32]);
+    assert!(key.check_auth(&s, &c, &key.auth_tag(&s, &c)));
+    assert!(!key.check_auth(&s, &[3; 32], &key.auth_tag(&s, &c)));
+    assert!(!ServiceKey::new([8; 32]).check_auth(&s, &c, &key.auth_tag(&s, &c)));
+
+    let mut client = key.session(&s, &c);
+    let mut server = key.session(&s, &c);
+    let f1 = client.seal(Side::Client, &Message::Capabilities);
+    let f2 = client.seal(Side::Client, &Message::Done);
+    let (b1, t1) = parts(&f1);
+    let (b2, t2) = parts(&f2);
+    // Out of order fails; in order works; a replay fails.
+    let mut s2 = server.clone();
+    assert!(s2.open(Side::Client, b2, t2).is_err());
+    assert_eq!(
+        server.open(Side::Client, b1, t1).unwrap(),
+        Message::Capabilities
+    );
+    assert!(server.clone().open(Side::Client, b1, t1).is_err());
+    assert_eq!(server.open(Side::Client, b2, t2).unwrap(), Message::Done);
+    // Reflected back as if the server sent it.
+    let mut c2 = key.session(&s, &c);
+    assert!(c2.open(Side::Server, b1, t1).is_err());
+    // Another connection's session, or a changed body.
+    let mut other = key.session(&s, &[9; 32]);
+    assert!(other.open(Side::Client, b1, t1).is_err());
+    let mut fresh = key.session(&s, &c);
+    let mut changed = b1.to_vec();
+    changed[0] ^= 1;
+    assert!(fresh.open(Side::Client, &changed, t1).is_err());
+    // Keys never show in Debug.
+    assert_eq!(format!("{key:?}"), "ServiceKey(..)");
+    assert!(!format!("{client:?}").contains("key:"));
+    let hex = "07".repeat(32);
+    assert_eq!(ServiceKey::from_hex(&hex).unwrap(), key);
+    assert!(ServiceKey::from_hex(&hex[1..]).is_err());
+    assert!(ServiceKey::from_hex(&"zz".repeat(32)).is_err());
+}
+
+#[derive(Clone, Default)]
+struct Rec(Arc<Mutex<Vec<String>>>);
+
+impl Observer for Rec {
+    fn job_started(&self, kind: JobKind) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("start {}", kind.name()));
+    }
+    fn job_finished(&self, e: &JobFinished) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("end {} {:?}", e.kind.name(), e.error));
+    }
+    fn security(&self, e: &SecurityEvent) {
+        let s = match e {
+            SecurityEvent::AuthFailed { .. } => "auth",
+            SecurityEvent::BadFrame { .. } => "frame",
+            SecurityEvent::ConnectionLimit { .. } => "limit",
+        };
+        self.0.lock().unwrap().push(s.into());
+    }
+}
+
+impl Rec {
+    fn has(&self, s: &str) -> bool {
+        self.0.lock().unwrap().iter().any(|e| e == s)
+    }
+}
+
+fn config() -> Config {
+    let mut c = Config::default();
+    c.set_all([
+        ("image.widths", "48, 96"),
+        ("image.formats", "jpeg"),
+        ("presets.card.widths", "40"),
+    ])
+    .unwrap();
+    c.image.deferred = vec![(Format::Jpeg, 96)];
+    c
+}
+
+fn key() -> ServiceKey {
+    ServiceKey::new([0x5a; 32])
+}
+
+fn serve(forge: Forge) -> ServerHandle {
+    Server::bind("127.0.0.1:0", forge, key())
+        .unwrap()
+        .handshake_timeout(Duration::from_secs(2))
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(feature = "jpeg")]
+fn photo() -> Vec<u8> {
+    let (w, h) = (120u32, 90u32);
+    let d: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            [(x * 2) as u8, (y * 2) as u8, ((x + y) % 256) as u8]
+        })
+        .collect();
+    let f = crate::Frame::from_vec(w, h, crate::Layout::Rgb, d).unwrap();
+    crate::codec::jpeg::encode(&f, &crate::codec::jpeg::EncodeOptions::default()).unwrap()
+}
+
+#[cfg(feature = "jpeg")]
+#[test]
+fn test_image_jobs_match_in_process() {
+    let rec = Rec::default();
+    let forge = Forge::builder(config())
+        .observer(rec.clone())
+        .build()
+        .unwrap();
+    let server = serve(forge.clone());
+    let client = Client::tcp(server.addr().unwrap(), key()).unwrap();
+    let bytes = photo();
+    let request = ImageRequest::default();
+    let remote = client.process_image(&bytes, &request).unwrap();
+    let local = forge.process_image(&bytes, &request).unwrap();
+    assert_eq!(remote, local, "same manifest and bytes in both modes");
+    assert_eq!(remote.files.len(), 1);
+    assert!(rec.has("start image") && rec.has("end image None"));
+    // The deferred 96 px file, built remotely, is the eager one.
+    let deferred = remote
+        .manifest
+        .renditions
+        .iter()
+        .find(|e| !e.is_built())
+        .expect("deferred");
+    let recipe = deferred_recipe(&forge, &bytes, &deferred.recipe);
+    let built = client.build_deferred(&bytes, &recipe).unwrap();
+    assert_eq!(built.name, deferred.name);
+    let eager = forge
+        .process_image(
+            &bytes,
+            &ImageRequest {
+                eager: true,
+                ..request.clone()
+            },
+        )
+        .unwrap();
+    let same = eager.files.iter().find(|f| f.name == built.name).unwrap();
+    assert_eq!(same.bytes, built.bytes);
+    // Capabilities, and refusals with the forge's own codes.
+    assert_eq!(
+        client.capabilities().unwrap(),
+        Processor::capabilities(&forge).unwrap()
+    );
+    let e = client.process_image(b"not an image", &request).unwrap_err();
+    assert_eq!(e.code(), "refused.type");
+    let e = client
+        .process_image(
+            &bytes,
+            &ImageRequest {
+                preset: Some("nope".into()),
+                ..ImageRequest::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        e.code(),
+        Processor::process_image(
+            &forge,
+            &bytes,
+            &ImageRequest {
+                preset: Some("nope".into()),
+                ..ImageRequest::default()
+            }
+        )
+        .unwrap_err()
+        .code()
+    );
+    server.stop().unwrap();
+}
+
+#[cfg(feature = "jpeg")]
+fn deferred_recipe(forge: &Forge, bytes: &[u8], hex: &str) -> crate::RecipeId {
+    let o = forge.ingest(bytes).unwrap();
+    let plan = forge.image(&o).plan().unwrap();
+    plan.outputs
+        .iter()
+        .map(|p| p.recipe(o.key()))
+        .find(|r| r.to_hex() == hex)
+        .unwrap()
+}
+
+#[test]
+fn test_wrong_key_and_oversize_are_refused_before_any_job() {
+    let rec = Rec::default();
+    let mut c = config();
+    c.limits.image_bytes = 1_000;
+    let forge = Forge::builder(c).observer(rec.clone()).build().unwrap();
+    let server = serve(forge);
+    let addr = server.addr().unwrap();
+    // Wrong key: the server hangs up after the handshake.
+    let wrong = Client::tcp(addr, ServiceKey::new([1; 32])).unwrap();
+    let e = wrong.capabilities().unwrap_err();
+    assert_eq!(e.code(), "service.failed");
+    // Over the byte limit: refused with the forge's code before the bytes
+    // are sent.
+    let client = Client::tcp(addr, key()).unwrap();
+    let e = client
+        .process_image(&vec![0u8; 2_000], &ImageRequest::default())
+        .unwrap_err();
+    assert_eq!(e.code(), "refused.bytes");
+    assert!(
+        client
+            .process_image(&[], &ImageRequest::default())
+            .unwrap_err()
+            .code()
+            == "refused.empty"
+    );
+    server.stop().unwrap();
+    assert!(rec.has("auth"));
+    assert!(!rec.0.lock().unwrap().iter().any(|e| e.starts_with("start")));
+}
+
+#[test]
+fn test_connection_cap_answers_busy() {
+    let rec = Rec::default();
+    let forge = Forge::builder(config())
+        .observer(rec.clone())
+        .build()
+        .unwrap();
+    let server = Server::bind("127.0.0.1:0", forge, key())
+        .unwrap()
+        .max_connections(1)
+        .handshake_timeout(Duration::from_secs(5))
+        .spawn()
+        .unwrap();
+    let addr = server.addr().unwrap();
+    // One connection sits in the handshake.
+    let mut held = std::net::TcpStream::connect(addr).unwrap();
+    let mut hello = [0u8; 4];
+    held.read_exact(&mut hello).unwrap();
+    let client = Client::tcp(addr, key()).unwrap();
+    let e = client.capabilities().unwrap_err();
+    assert_eq!(
+        e,
+        crate::Error::Busy {
+            retry_after_ms: 1000
+        }
+    );
+    assert!(e.is_retryable());
+    drop(held);
+    server.stop().unwrap();
+    assert!(rec.has("limit"));
+}
+
+#[test]
+fn test_bad_frame_after_auth_drops_the_connection() {
+    let rec = Rec::default();
+    let forge = Forge::builder(config())
+        .observer(rec.clone())
+        .build()
+        .unwrap();
+    let server = serve(forge);
+    let mut s = std::net::TcpStream::connect(server.addr().unwrap()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut c = Conn {
+        stream: Stream::Tcp(s.try_clone().unwrap()),
+        side: Side::Client,
+        session: None,
+    };
+    let Message::Hello { nonce: sn, .. } = c.recv().unwrap() else {
+        panic!("hello")
+    };
+    let cn = [4; 32];
+    c.send(&Message::Auth {
+        version: VERSION,
+        nonce: cn,
+        tag: key().auth_tag(&sn, &cn),
+    })
+    .unwrap();
+    // A frame tagged under another session.
+    let mut other = key().session(&sn, &[5; 32]);
+    s.write_all(&other.seal(Side::Client, &Message::Capabilities))
+        .unwrap();
+    let mut b = [0u8; 1];
+    assert!(matches!(s.read(&mut b), Ok(0) | Err(_)), "closed");
+    server.stop().unwrap();
+    assert!(rec.has("frame"));
+}
+
+fn ffmpeg_ok() -> bool {
+    let ok = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        assert!(
+            std::env::var_os("MEDIA_FORGE_REQUIRE_FFMPEG").is_none(),
+            "ffmpeg required"
+        );
+    }
+    ok
+}
+
+#[test]
+fn test_audio_job_over_the_service_writes_checked_files() {
+    if !ffmpeg_ok() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mf-service-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = dir.join("in.wav");
+    let o = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+        .args(["-i", "sine=f=440:duration=2,volume=0.05"])
+        .arg(&wav)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let forge = Forge::new(config()).unwrap();
+    let server = Server::bind("127.0.0.1:0", forge.clone(), key())
+        .unwrap()
+        .work_dir(dir.join("work"))
+        .spawn()
+        .unwrap();
+    let client = Client::tcp(server.addr().unwrap(), key()).unwrap();
+    let request = AudioRequest {
+        class: Some(AudioClass::Music),
+        ..AudioRequest::default()
+    };
+    let remote = client
+        .process_audio(&wav, &request, &dir.join("remote"))
+        .unwrap();
+    let local = forge
+        .process_audio(&wav, &request, &dir.join("local"))
+        .unwrap();
+    assert_eq!(remote, local);
+    for f in &remote.files {
+        let b = std::fs::read(dir.join("remote").join(&f.path)).unwrap();
+        assert_eq!(crate::ContentId::of(&b).to_hex(), f.content);
+    }
+    // The server's job folder is gone.
+    assert_eq!(std::fs::read_dir(dir.join("work")).unwrap().count(), 0);
+    // A video job on audio is the forge's refusal, through the service.
+    let e = client
+        .process_video(&wav, &VideoRequest::default(), &dir.join("v"))
+        .unwrap_err();
+    assert_eq!(
+        e.code(),
+        forge
+            .process_video(&wav, &VideoRequest::default(), &dir.join("v2"))
+            .unwrap_err()
+            .code()
+    );
+    server.stop().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}

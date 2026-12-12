@@ -1,0 +1,659 @@
+//! The service protocol, sans IO: messages, their byte form and the MAC on
+//! every frame. Nothing here reads or writes a socket, so the whole codec
+//! is fuzzed directly (`fuzz/` target `service`).
+//!
+//! A frame is a 4-byte big-endian body length, the body, and (after the
+//! handshake) a 32-byte tag: keyed BLAKE3 under the session key over the
+//! sender's side, the frame's sequence number and the body. The session key
+//! is derived from the shared key and both sides' nonces, so a frame from
+//! another connection, a replayed or reordered frame, or a frame reflected
+//! back to its sender fails its tag.
+//!
+//! Handshake: the server sends `Hello` (its nonce), the client answers
+//! `Auth` (its nonce and a tag over both nonces under the shared key). Both
+//! are untagged frames of at most [`MAX_HELLO`] bytes; the server reads
+//! nothing else before the client has proved the key.
+
+use crate::config::{AudioClass, Gain, Rung};
+use crate::error::{Error, Result};
+use crate::sniff::Format;
+
+use crate::processor::{AudioRequest, ImageRequest, VideoRequest};
+
+/// Protocol version; both sides must speak the same one.
+pub const VERSION: u16 = 1;
+/// Largest frame body.
+pub const MAX_BODY: usize = 1 << 20;
+/// Data is sent in pieces of at most this many bytes.
+pub const CHUNK: usize = 256 * 1024;
+/// Largest handshake frame body.
+pub const MAX_HELLO: usize = 96;
+/// Length of a frame tag and of a nonce.
+pub const TAG_LEN: usize = 32;
+
+const MAX_TEXT: usize = 4096;
+const MAX_LIST: usize = 64;
+
+/// Which side wrote a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The client.
+    Client,
+    /// The server.
+    Server,
+}
+
+impl Side {
+    fn byte(self) -> u8 {
+        match self {
+            Side::Client => 1,
+            Side::Server => 2,
+        }
+    }
+}
+
+/// One protocol message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    /// Server, first, untagged: version and nonce.
+    Hello {
+        /// Protocol version.
+        version: u16,
+        /// The server's nonce.
+        nonce: [u8; 32],
+    },
+    /// Client, untagged: version, nonce and proof of the key.
+    Auth {
+        /// Protocol version.
+        version: u16,
+        /// The client's nonce.
+        nonce: [u8; 32],
+        /// Keyed BLAKE3 over both nonces.
+        tag: [u8; 32],
+    },
+    /// An image job; `size` bytes of the original follow as `Data`.
+    Image {
+        /// What to make.
+        request: ImageRequest,
+        /// Bytes that follow.
+        size: u64,
+    },
+    /// A video job; the file follows as `Data`.
+    Video {
+        /// What to make.
+        request: VideoRequest,
+        /// Bytes that follow.
+        size: u64,
+    },
+    /// An audio job; the file follows as `Data`.
+    Audio {
+        /// What to make.
+        request: AudioRequest,
+        /// Bytes that follow.
+        size: u64,
+    },
+    /// Build one deferred rendition; the original follows as `Data`.
+    Deferred {
+        /// Recipe id.
+        recipe: [u8; 32],
+        /// Bytes that follow.
+        size: u64,
+    },
+    /// Ask what the server can do.
+    Capabilities,
+    /// A piece of a file.
+    Data(Vec<u8>),
+    /// End of a file: BLAKE3 of every `Data` byte since it started.
+    End {
+        /// The hash.
+        hash: [u8; 32],
+    },
+    /// The job failed: the error's code, its message, and the retry hint.
+    Failed {
+        /// `Error::code()`.
+        code: String,
+        /// The error's message.
+        detail: String,
+        /// For `busy`: when to retry, in ms.
+        retry_after_ms: u64,
+    },
+    /// The job was accepted: send its data.
+    Ready,
+    /// The job's manifest, JSON, follows as `Data` and `End`.
+    Manifest {
+        /// Its size, at most 4 MiB.
+        size: u64,
+    },
+    /// A file of the result follows as `Data` and `End`.
+    File {
+        /// Its name or relative path.
+        path: String,
+        /// Its size.
+        size: u64,
+    },
+    /// The job is complete.
+    Done,
+    /// What the server can do.
+    Caps {
+        /// Image formats decoded.
+        decoders: Vec<Format>,
+        /// Image formats encoded, with the engine.
+        encoders: Vec<(Format, String)>,
+        /// The ffmpeg version line.
+        ffmpeg: Option<String>,
+    },
+}
+
+fn bad() -> Error {
+    Error::corrupt("service: malformed message")
+}
+
+struct W(Vec<u8>);
+
+impl W {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_be_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
+    }
+    fn bool(&mut self, v: bool) {
+        self.u8(u8::from(v));
+    }
+    fn raw(&mut self, v: &[u8]) {
+        self.0.extend_from_slice(v);
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.u32(v.len() as u32);
+        self.raw(v);
+    }
+    fn str(&mut self, v: &str) {
+        self.bytes(v.as_bytes());
+    }
+    fn opt<T>(&mut self, v: Option<T>, f: impl FnOnce(&mut Self, T)) {
+        match v {
+            None => self.u8(0),
+            Some(x) => {
+                self.u8(1);
+                f(self, x);
+            }
+        }
+    }
+    fn pair(&mut self, v: (u32, u32)) {
+        self.u32(v.0);
+        self.u32(v.1);
+    }
+    fn list<T>(&mut self, v: &[T], mut f: impl FnMut(&mut Self, &T)) {
+        self.u32(v.len() as u32);
+        for x in v {
+            f(self, x);
+        }
+    }
+}
+
+struct R<'a> {
+    b: &'a [u8],
+}
+
+impl<'a> R<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.b.len() < n {
+            return Err(bad());
+        }
+        let (h, t) = self.b.split_at(n);
+        self.b = t;
+        Ok(h)
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(self.take(8)?);
+        Ok(u64::from_be_bytes(a))
+    }
+    fn f32(&mut self) -> Result<f32> {
+        let v = f32::from_bits(self.u32()?);
+        if v.is_finite() { Ok(v) } else { Err(bad()) }
+    }
+    fn bool(&mut self) -> Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(bad()),
+        }
+    }
+    fn arr(&mut self) -> Result<[u8; 32]> {
+        let mut a = [0u8; 32];
+        a.copy_from_slice(self.take(32)?);
+        Ok(a)
+    }
+    fn bytes(&mut self, max: usize) -> Result<Vec<u8>> {
+        let n = self.u32()? as usize;
+        if n > max {
+            return Err(bad());
+        }
+        Ok(self.take(n)?.to_vec())
+    }
+    fn str(&mut self) -> Result<String> {
+        String::from_utf8(self.bytes(MAX_TEXT)?).map_err(|_| bad())
+    }
+    fn opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
+        if self.bool()? {
+            f(self).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    fn pair(&mut self) -> Result<(u32, u32)> {
+        Ok((self.u32()?, self.u32()?))
+    }
+    fn list<T>(&mut self, mut f: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let n = self.u32()? as usize;
+        if n > MAX_LIST {
+            return Err(bad());
+        }
+        (0..n).map(|_| f(self)).collect()
+    }
+    fn format(&mut self) -> Result<Format> {
+        let s = self.str()?;
+        Format::parse(&s).filter(|f| f.name() == s).ok_or_else(bad)
+    }
+}
+
+const HELLO: u8 = 1;
+const AUTH: u8 = 2;
+const IMAGE: u8 = 10;
+const VIDEO: u8 = 11;
+const AUDIO: u8 = 12;
+const DEFERRED: u8 = 13;
+const CAPABILITIES: u8 = 14;
+const DATA: u8 = 20;
+const END: u8 = 21;
+const FAILED: u8 = 30;
+const MANIFEST: u8 = 31;
+const FILE: u8 = 32;
+const DONE: u8 = 33;
+const CAPS: u8 = 34;
+const READY: u8 = 35;
+
+/// The body of `m`.
+#[must_use]
+pub fn encode(m: &Message) -> Vec<u8> {
+    let mut w = W(Vec::new());
+    match m {
+        Message::Hello { version, nonce } => {
+            w.u8(HELLO);
+            w.u16(*version);
+            w.raw(nonce);
+        }
+        Message::Auth {
+            version,
+            nonce,
+            tag,
+        } => {
+            w.u8(AUTH);
+            w.u16(*version);
+            w.raw(nonce);
+            w.raw(tag);
+        }
+        Message::Image { request: r, size } => {
+            w.u8(IMAGE);
+            w.u64(*size);
+            w.opt(r.preset.as_deref(), W::str);
+            w.opt(r.widths.as_deref(), |w, v| w.list(v, |w, x| w.u32(*x)));
+            w.opt(r.size, W::pair);
+            w.opt(r.aspect, W::pair);
+            w.opt(r.focal_point, |w, (x, y)| {
+                w.f32(x);
+                w.f32(y);
+            });
+            w.opt(r.formats.as_deref(), |w, v| {
+                w.list(v, |w, f| w.str(f.name()))
+            });
+            w.opt(r.quality, W::f32);
+            w.opt(r.watermark.as_ref(), |w, m| w.opt(m.as_deref(), W::str));
+            w.bool(r.eager);
+        }
+        Message::Video { request: r, size } => {
+            w.u8(VIDEO);
+            w.u64(*size);
+            w.opt(r.preset.as_deref(), W::str);
+            w.opt(r.max_size, W::pair);
+            w.opt(r.ladder.as_deref(), |w, v| {
+                w.list(v, |w, r| {
+                    w.u32(r.height);
+                    w.u32(r.h264_kbps);
+                });
+            });
+            w.opt(r.poster_at, W::u64);
+            w.bool(r.no_preview);
+            w.opt(r.watermark.as_deref(), W::str);
+        }
+        Message::Audio { request: r, size } => {
+            w.u8(AUDIO);
+            w.u64(*size);
+            w.opt(r.class, |w, c| {
+                w.u8(match c {
+                    AudioClass::Music => 0,
+                    AudioClass::Voice => 1,
+                });
+            });
+            w.opt(r.normalize, |w, g| {
+                w.u8(match g {
+                    Gain::Tag => 0,
+                    Gain::Bake => 1,
+                });
+            });
+            w.bool(r.no_waveform);
+        }
+        Message::Deferred { recipe, size } => {
+            w.u8(DEFERRED);
+            w.u64(*size);
+            w.raw(recipe);
+        }
+        Message::Capabilities => w.u8(CAPABILITIES),
+        Message::Data(d) => {
+            w.u8(DATA);
+            w.bytes(d);
+        }
+        Message::End { hash } => {
+            w.u8(END);
+            w.raw(hash);
+        }
+        Message::Failed {
+            code,
+            detail,
+            retry_after_ms,
+        } => {
+            w.u8(FAILED);
+            w.str(code);
+            w.str(detail);
+            w.u64(*retry_after_ms);
+        }
+        Message::Ready => w.u8(READY),
+        Message::Manifest { size } => {
+            w.u8(MANIFEST);
+            w.u64(*size);
+        }
+        Message::File { path, size } => {
+            w.u8(FILE);
+            w.str(path);
+            w.u64(*size);
+        }
+        Message::Done => w.u8(DONE),
+        Message::Caps {
+            decoders,
+            encoders,
+            ffmpeg,
+        } => {
+            w.u8(CAPS);
+            w.list(decoders, |w, f| w.str(f.name()));
+            w.list(encoders, |w, (f, e)| {
+                w.str(f.name());
+                w.str(e);
+            });
+            w.opt(ffmpeg.as_deref(), W::str);
+        }
+    }
+    w.0
+}
+
+/// Read a body. Strict: an unknown kind, a bad value, a length past its
+/// bound or a trailing byte is refused.
+pub fn decode(body: &[u8]) -> Result<Message> {
+    if body.len() > MAX_BODY {
+        return Err(bad());
+    }
+    let mut r = R { b: body };
+    let m = match r.u8()? {
+        HELLO => Message::Hello {
+            version: r.u16()?,
+            nonce: r.arr()?,
+        },
+        AUTH => Message::Auth {
+            version: r.u16()?,
+            nonce: r.arr()?,
+            tag: r.arr()?,
+        },
+        IMAGE => {
+            let size = r.u64()?;
+            let request = ImageRequest {
+                preset: r.opt(R::str)?,
+                widths: r.opt(|r| r.list(R::u32))?,
+                size: r.opt(R::pair)?,
+                aspect: r.opt(R::pair)?,
+                focal_point: r.opt(|r| Ok((r.f32()?, r.f32()?)))?,
+                formats: r.opt(|r| r.list(R::format))?,
+                quality: r.opt(R::f32)?,
+                watermark: r.opt(|r| r.opt(R::str))?,
+                eager: r.bool()?,
+            };
+            Message::Image { request, size }
+        }
+        VIDEO => {
+            let size = r.u64()?;
+            let request = VideoRequest {
+                preset: r.opt(R::str)?,
+                max_size: r.opt(R::pair)?,
+                ladder: r.opt(|r| {
+                    r.list(|r| {
+                        Ok(Rung {
+                            height: r.u32()?,
+                            h264_kbps: r.u32()?,
+                        })
+                    })
+                })?,
+                poster_at: r.opt(R::u64)?,
+                no_preview: r.bool()?,
+                watermark: r.opt(R::str)?,
+            };
+            Message::Video { request, size }
+        }
+        AUDIO => {
+            let size = r.u64()?;
+            let request = AudioRequest {
+                class: r.opt(|r| match r.u8()? {
+                    0 => Ok(AudioClass::Music),
+                    1 => Ok(AudioClass::Voice),
+                    _ => Err(bad()),
+                })?,
+                normalize: r.opt(|r| match r.u8()? {
+                    0 => Ok(Gain::Tag),
+                    1 => Ok(Gain::Bake),
+                    _ => Err(bad()),
+                })?,
+                no_waveform: r.bool()?,
+            };
+            Message::Audio { request, size }
+        }
+        DEFERRED => Message::Deferred {
+            size: r.u64()?,
+            recipe: r.arr()?,
+        },
+        CAPABILITIES => Message::Capabilities,
+        DATA => Message::Data(r.bytes(CHUNK)?),
+        END => Message::End { hash: r.arr()? },
+        FAILED => Message::Failed {
+            code: r.str()?,
+            detail: r.str()?,
+            retry_after_ms: r.u64()?,
+        },
+        READY => Message::Ready,
+        MANIFEST => Message::Manifest { size: r.u64()? },
+        FILE => Message::File {
+            path: r.str()?,
+            size: r.u64()?,
+        },
+        DONE => Message::Done,
+        CAPS => Message::Caps {
+            decoders: r.list(R::format)?,
+            encoders: r.list(|r| Ok((r.format()?, r.str()?)))?,
+            ffmpeg: r.opt(R::str)?,
+        },
+        _ => return Err(bad()),
+    };
+    if r.b.is_empty() { Ok(m) } else { Err(bad()) }
+}
+
+/// The 32-byte shared key. Its `Debug` output never shows the key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServiceKey([u8; 32]);
+
+impl ServiceKey {
+    /// A key from 32 bytes (from a secret store; never a password).
+    #[must_use]
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// A key from 64 hex characters.
+    pub fn from_hex(text: &str) -> Result<Self> {
+        let b = text.trim().as_bytes();
+        let nib = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        };
+        if b.len() != 64 {
+            return Err(Error::invalid("service key", "64 hex characters expected"));
+        }
+        let mut k = [0u8; 32];
+        for (i, o) in k.iter_mut().enumerate() {
+            match (nib(b[2 * i]), nib(b[2 * i + 1])) {
+                (Some(h), Some(l)) => *o = h << 4 | l,
+                _ => return Err(Error::invalid("service key", "64 hex characters expected")),
+            }
+        }
+        Ok(Self(k))
+    }
+
+    fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        let mut m = crypt_io::mac::Blake3Mac::new(&self.0);
+        for p in parts {
+            m.update(p);
+        }
+        m.finalize()
+    }
+
+    /// The client's proof of the key for this pair of nonces.
+    #[must_use]
+    pub fn auth_tag(&self, server: &[u8; 32], client: &[u8; 32]) -> [u8; 32] {
+        self.mac(&[b"media-forge service 1 auth", server, client])
+    }
+
+    /// True when `tag` proves the key for this pair (constant time).
+    #[must_use]
+    pub fn check_auth(&self, server: &[u8; 32], client: &[u8; 32], tag: &[u8; 32]) -> bool {
+        let want = self.auth_tag(server, client);
+        constant_eq(&want, tag)
+    }
+
+    /// The session's frame keys: one per direction is not needed, since
+    /// the side is in every tag.
+    #[must_use]
+    pub fn session(&self, server: &[u8; 32], client: &[u8; 32]) -> Session {
+        Session {
+            key: self.mac(&[b"media-forge service 1 session", server, client]),
+            sent: 0,
+            received: 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for ServiceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServiceKey(..)")
+    }
+}
+
+fn constant_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// One connection's frame tags and sequence numbers.
+#[derive(Clone)]
+pub struct Session {
+    key: [u8; 32],
+    sent: u64,
+    received: u64,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("sent", &self.sent)
+            .field("received", &self.received)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    fn tag(&self, side: Side, seq: u64, body: &[u8]) -> [u8; 32] {
+        let mut m = crypt_io::mac::Blake3Mac::new(&self.key);
+        m.update(&[side.byte()]);
+        m.update(&seq.to_be_bytes());
+        m.update(body);
+        m.finalize()
+    }
+
+    /// The frame for `m` sent by `side`: length, body, tag.
+    pub fn seal(&mut self, side: Side, m: &Message) -> Vec<u8> {
+        let body = encode(m);
+        let tag = self.tag(side, self.sent, &body);
+        self.sent += 1;
+        let mut f = Vec::with_capacity(4 + body.len() + TAG_LEN);
+        f.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        f.extend_from_slice(&body);
+        f.extend_from_slice(&tag);
+        f
+    }
+
+    /// Check the tag of a frame the peer `side` sent, then read it. A
+    /// wrong tag is `refused.corrupt` and the connection must be dropped.
+    pub fn open(&mut self, side: Side, body: &[u8], tag: &[u8]) -> Result<Message> {
+        let want = self.tag(side, self.received, body);
+        if !constant_eq(&want, tag) {
+            return Err(Error::corrupt("service: frame tag does not match"));
+        }
+        self.received += 1;
+        decode(body)
+    }
+}
+
+/// An untagged handshake frame.
+#[must_use]
+pub fn plain(m: &Message) -> Vec<u8> {
+    let body = encode(m);
+    let mut f = Vec::with_capacity(4 + body.len());
+    f.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    f.extend_from_slice(&body);
+    f
+}
+
+/// The body length a frame header announces, refused past `max`.
+pub fn body_len(header: [u8; 4], max: usize) -> Result<usize> {
+    let n = u32::from_be_bytes(header) as usize;
+    if n == 0 || n > max {
+        return Err(Error::corrupt("service: frame length out of bounds"));
+    }
+    Ok(n)
+}

@@ -2,7 +2,8 @@
 //! T3 and T4 (memory exhaustion and memory-safety bugs inside a decoder)
 //! are covered by the fuzz sweeps and by `tests/worker.rs`; T8 (hostile
 //! ICC and EXIF) by the ICC and EXIF sweeps in `testdata::harness`. The
-//! video threats (T9 to T11) are in the `video` module at the end.
+//! video threats (T9 to T11) are in the `video` module, and service abuse
+//! (T14) in the `service` module, at the end.
 #![cfg(all(
     feature = "jpeg",
     feature = "png",
@@ -624,6 +625,237 @@ mod video {
         assert!(e.to_string().contains("time"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         no_partial_files(&out);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// T14: service abuse. Nothing reaches a job before the peer proves the
+/// key; frames past their bounds, with a bad tag or out of order drop the
+/// connection; a hostile server cannot make the client write outside its
+/// folder.
+#[cfg(feature = "service")]
+mod service {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    use media_forge::service::protocol::{
+        self, MAX_BODY, Message, ServiceKey, Side, TAG_LEN, VERSION, body_len, decode,
+    };
+    use media_forge::service::{Client, Server, ServerHandle};
+    use media_forge::{AudioRequest, Processor};
+
+    use super::{forge, photo};
+
+    fn key() -> ServiceKey {
+        ServiceKey::new([0x3c; 32])
+    }
+
+    fn server() -> ServerHandle {
+        Server::bind("127.0.0.1:0", forge(), key())
+            .expect("bind")
+            .handshake_timeout(Duration::from_millis(500))
+            .idle_timeout(Duration::from_secs(5))
+            .spawn()
+            .expect("spawn")
+    }
+
+    /// Read one untagged frame.
+    fn read_plain(s: &mut TcpStream) -> Message {
+        let mut h = [0u8; 4];
+        s.read_exact(&mut h).expect("header");
+        let n = body_len(h, MAX_BODY).expect("length");
+        let mut b = vec![0u8; n];
+        s.read_exact(&mut b).expect("body");
+        decode(&b).expect("message")
+    }
+
+    /// True when the server has closed the connection (within 5 s).
+    fn closed(s: &mut TcpStream) -> bool {
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut b = [0u8; 64];
+        loop {
+            match s.read(&mut b) {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn hello(addr: std::net::SocketAddr) -> (TcpStream, [u8; 32]) {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        let Message::Hello { version, nonce } = read_plain(&mut s) else {
+            panic!("hello first")
+        };
+        assert_eq!(version, VERSION);
+        (s, nonce)
+    }
+
+    #[test]
+    fn t14_unauthenticated_peers_are_dropped_at_once() {
+        let server = server();
+        let addr = server.addr().expect("addr");
+        // A frame header announcing 4 GiB before the handshake.
+        let (mut s, _) = hello(addr);
+        let t = Instant::now();
+        s.write_all(&u32::MAX.to_be_bytes()).expect("write");
+        assert!(closed(&mut s));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        // A handshake frame larger than any handshake.
+        let (mut s, _) = hello(addr);
+        s.write_all(&1024u32.to_be_bytes()).expect("write");
+        s.write_all(&[0u8; 1024]).ok();
+        assert!(closed(&mut s));
+        // The wrong key, and a job sent instead of the handshake.
+        let (mut s, sn) = hello(addr);
+        let cn = [7u8; 32];
+        let bad = ServiceKey::new([1; 32]).auth_tag(&sn, &cn);
+        s.write_all(&protocol::plain(&Message::Auth {
+            version: VERSION,
+            nonce: cn,
+            tag: bad,
+        }))
+        .expect("write");
+        assert!(closed(&mut s));
+        let (mut s, _) = hello(addr);
+        s.write_all(&protocol::plain(&Message::Capabilities))
+            .expect("write");
+        assert!(closed(&mut s));
+        // A peer that says nothing is dropped at the handshake timeout.
+        let (mut s, _) = hello(addr);
+        let t = Instant::now();
+        assert!(closed(&mut s));
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        server.stop().expect("stop");
+    }
+
+    /// An authenticated raw connection.
+    fn authed(addr: std::net::SocketAddr) -> (TcpStream, protocol::Session) {
+        let (mut s, sn) = hello(addr);
+        let cn = [9u8; 32];
+        s.write_all(&protocol::plain(&Message::Auth {
+            version: VERSION,
+            nonce: cn,
+            tag: key().auth_tag(&sn, &cn),
+        }))
+        .expect("write");
+        (s, key().session(&sn, &cn))
+    }
+
+    #[test]
+    fn t14_oversized_replayed_and_overlong_frames_drop_the_connection() {
+        let server = server();
+        let addr = server.addr().expect("addr");
+        // Over the frame size.
+        let (mut s, _) = authed(addr);
+        s.write_all(&((MAX_BODY as u32) + 1).to_be_bytes())
+            .expect("write");
+        assert!(closed(&mut s));
+        // A replayed frame.
+        let (mut s, mut session) = authed(addr);
+        let f = session.seal(Side::Client, &Message::Capabilities);
+        s.write_all(&f).expect("write");
+        s.write_all(&f).expect("write");
+        let mut h = [0u8; 4];
+        s.read_exact(&mut h).expect("caps reply");
+        assert!(closed(&mut s));
+        // More data than the job declared.
+        let (mut s, mut session) = authed(addr);
+        let photo = photo();
+        s.write_all(&session.seal(
+            Side::Client,
+            &Message::Image {
+                request: media_forge::ImageRequest::default(),
+                size: 10,
+            },
+        ))
+        .expect("write");
+        s.read_exact(&mut h).expect("ready");
+        let n = body_len(h, MAX_BODY).expect("len");
+        let mut rest = vec![0u8; n + TAG_LEN];
+        s.read_exact(&mut rest).expect("ready body");
+        s.write_all(&session.seal(Side::Client, &Message::Data(photo)))
+            .expect("write");
+        assert!(closed(&mut s));
+        server.stop().expect("stop");
+    }
+
+    #[test]
+    fn t14_a_hostile_server_cannot_write_outside_the_folder() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let dir = std::env::temp_dir().join(format!("mf-t14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let input = dir.join("in.wav");
+        std::fs::write(&input, b"RIFF....WAVE").expect("input");
+        let fake = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let sn = [5u8; 32];
+            s.write_all(&protocol::plain(&Message::Hello {
+                version: VERSION,
+                nonce: sn,
+            }))
+            .expect("hello");
+            let Message::Auth { nonce: cn, .. } = read_plain(&mut s) else {
+                panic!("auth")
+            };
+            let mut session = key().session(&sn, &cn);
+            // Skip the job header, then answer Ready and swallow the data.
+            let mut h = [0u8; 4];
+            s.read_exact(&mut h).expect("job");
+            let n = body_len(h, MAX_BODY).expect("len");
+            let mut rest = vec![0u8; n + TAG_LEN];
+            s.read_exact(&mut rest).expect("job body");
+            s.write_all(&session.seal(Side::Server, &Message::Ready))
+                .expect("ready");
+            for _ in 0..2 {
+                s.read_exact(&mut h).expect("data");
+                let n = body_len(h, MAX_BODY).expect("len");
+                let mut rest = vec![0u8; n + TAG_LEN];
+                s.read_exact(&mut rest).expect("data body");
+            }
+            // A manifest naming a file outside the folder.
+            let c = "0".repeat(64);
+            let k = media_forge::OriginalKey::of(b"RIFF....WAVE");
+            let json = format!(
+                "{{\"media_manifest\": 1, \"pipeline\": 1, \"run\": \"audio\", \"original\": {{ \"key\": \"{k}\", \"format\": \"wav\", \"bytes\": 12, \"duration_ms\": 1, \"width\": 0, \"height\": 0 }}, \"files\": [{{ \"role\": \"audio\", \"path\": \"../escaped.txt\", \"content\": \"{c}\", \"bytes\": 1 }}]}}"
+            );
+            let json = json.into_bytes();
+            s.write_all(&session.seal(
+                Side::Server,
+                &Message::Manifest {
+                    size: json.len() as u64,
+                },
+            ))
+            .expect("manifest");
+            s.write_all(&session.seal(Side::Server, &Message::Data(json.clone())))
+                .expect("data");
+            let hash = media_forge::ContentId::of(&json);
+            let mut arr = [0u8; 32];
+            for (i, b) in arr.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&hash.to_hex()[2 * i..2 * i + 2], 16).expect("hex");
+            }
+            s.write_all(&session.seal(Side::Server, &Message::End { hash: arr }))
+                .ok();
+            s.write_all(&session.seal(
+                Side::Server,
+                &Message::File {
+                    path: "../escaped.txt".into(),
+                    size: 1,
+                },
+            ))
+            .ok();
+        });
+        let client = Client::tcp(addr, key()).expect("client");
+        let out = dir.join("out");
+        let e = client
+            .process_audio(&input, &AudioRequest::default(), &out)
+            .unwrap_err();
+        assert!(e.code().starts_with("refused."), "{e}");
+        assert!(!dir.join("escaped.txt").exists());
+        fake.join().expect("fake server");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

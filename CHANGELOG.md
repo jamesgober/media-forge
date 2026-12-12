@@ -72,6 +72,28 @@
   (`bake`); voice or music bitrates (`audio.class`). The length limit is
   counted on the decoded samples (D-038). Attack tests for hostile
   lengths, channel counts, paths and tags, and the wall-time limit.
+- Service mode (feature `service`): `service::Server` and
+  `service::Client` over TCP or Unix sockets with std blocking I/O, a
+  connection cap, a cap on concurrent video and audio jobs, handshake and
+  idle timeouts. Frames are authenticated with keyed BLAKE3 under a
+  per-connection key, bound to side and sequence (D-040); jobs are
+  refused by size before their data is sent; every file returned is
+  checked against the manifest. `service::protocol` is sans IO and fuzzed
+  (target `service`).
+- `Processor` trait with `ImageRequest`, `VideoRequest`, `AudioRequest`,
+  `ImageResult` and `DerivedFile`, implemented by `Forge` and
+  `service::Client`; `VideoJob::request` and `AudioJob::request`.
+- `observe::Observer` hooks (`ForgeBuilder::observer`): job start and end
+  with the error code, and service security events.
+- `Error::Remote` carries a server's error code; `service.failed` for the
+  connection. `error::CODES` lists every code.
+- Perceptual and difference hashes (FR-26): `placeholder::perceptual_hash`,
+  `difference_hash`, `hamming`; on `ImageOutput` and in the manifest's
+  original record (`phash`, `dhash`).
+- The isolation worker sandboxes itself after its limits (D-041): a
+  seccomp-bpf allowlist with no new privileges on Linux, process
+  mitigation policies on Windows. Attack test T14 for the service.
+- `Capabilities::encoders` names engines as `String`.
 - `Forge::video(path)` and `Forge::audio(path)` with `VideoJob` (preset
   watermark, max size, ladder, poster time, no preview, watermark) and
   `AudioJob` (voice or music, gain mode, no waveform); unknown names and

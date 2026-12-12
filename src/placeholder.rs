@@ -287,6 +287,109 @@ pub fn dominant_color(frame: &Frame<u8>) -> Result<[u8; 3]> {
     Ok(from_oklab(centres[biggest]))
 }
 
+/// Side of the square the perceptual hash is computed on.
+const PHASH_EDGE: usize = 32;
+
+/// `cos(pi * m / 64)` for `m` in `0..128`, from the angle-addition
+/// recurrence on one constant: plain IEEE arithmetic, so every platform
+/// gets the same table (a libm `cos` may differ in its last bit).
+fn cos_table() -> [f64; 128] {
+    // cos(pi / 64).
+    const C1: f64 = 0.998_795_456_205_172_4;
+    let mut t = [0.0f64; 128];
+    t[0] = 1.0;
+    t[1] = C1;
+    for m in 2..128 {
+        t[m] = 2.0 * C1 * t[m - 1] - t[m - 2];
+    }
+    t
+}
+
+/// A 64-bit perceptual hash of a picture, for finding the same picture
+/// again after resizing, recompression or small edits (FR-26, T15): the
+/// luma is reduced to 32 x 32, transformed (DCT-II), and each of the 64
+/// lowest frequencies gives one bit, set when it is above their median.
+/// Compare two hashes with [`hamming`]: up to about 10 differing bits is
+/// the same picture.
+///
+/// ```
+/// use media_forge::frame::{Frame, Layout};
+/// let d: Vec<u8> = (0..64u32 * 48).map(|i| (i % 64 * 4) as u8).collect();
+/// let f = Frame::from_vec(64, 48, Layout::Gray, d)?;
+/// let h = media_forge::placeholder::perceptual_hash(&f)?;
+/// assert_eq!(media_forge::placeholder::hamming(h, h), 0);
+/// # Ok::<(), media_forge::Error>(())
+/// ```
+pub fn perceptual_hash(frame: &Frame<u8>) -> Result<u64> {
+    const N: usize = PHASH_EDGE;
+    let small = resize(frame, Transfer::Srgb, N as u32, N as u32, Filter::Box)?;
+    let ch = small.layout().channels();
+    let luma: Vec<f64> = small
+        .as_slice()
+        .chunks_exact(ch)
+        .map(|p| match small.layout() {
+            Layout::Gray | Layout::GrayAlpha => f64::from(p[0]),
+            Layout::Rgb | Layout::Rgba => {
+                (299.0 * f64::from(p[0]) + 587.0 * f64::from(p[1]) + 114.0 * f64::from(p[2]))
+                    / 1000.0
+            }
+        })
+        .collect();
+    let cos = cos_table();
+    // c(u, x) = cos(pi * (2x + 1) * u / 64); the table has period 128.
+    let c = |u: usize, x: usize| cos[((2 * x + 1) * u) % 128];
+    let mut rows = [[0.0f64; 8]; N];
+    for (y, row) in rows.iter_mut().enumerate() {
+        for (u, out) in row.iter_mut().enumerate() {
+            *out = (0..N).map(|x| c(u, x) * luma[y * N + x]).sum();
+        }
+    }
+    let mut coef = [0.0f64; 64];
+    for v in 0..8 {
+        for u in 0..8 {
+            coef[v * 8 + u] = (0..N).map(|y| c(v, y) * rows[y][u]).sum();
+        }
+    }
+    let mut sorted: Vec<f64> = coef[1..].to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let median = sorted[31];
+    Ok(coef
+        .iter()
+        .fold(0u64, |h, &k| (h << 1) | u64::from(k > median)))
+}
+
+/// A 64-bit difference hash: the luma reduced to 9 x 8, one bit per pair
+/// of neighbours in a row, set where the left is brighter. Cheaper and
+/// more sensitive to crops than [`perceptual_hash`]; hosts that keep both
+/// can require both to match.
+pub fn difference_hash(frame: &Frame<u8>) -> Result<u64> {
+    let small = resize(frame, Transfer::Srgb, 9, 8, Filter::Box)?;
+    let ch = small.layout().channels();
+    let luma: Vec<u32> = small
+        .as_slice()
+        .chunks_exact(ch)
+        .map(|p| match small.layout() {
+            Layout::Gray | Layout::GrayAlpha => 1000 * u32::from(p[0]),
+            Layout::Rgb | Layout::Rgba => {
+                299 * u32::from(p[0]) + 587 * u32::from(p[1]) + 114 * u32::from(p[2])
+            }
+        })
+        .collect();
+    let mut h = 0u64;
+    for y in 0..8 {
+        for x in 0..8 {
+            h = (h << 1) | u64::from(luma[y * 9 + x] > luma[y * 9 + x + 1]);
+        }
+    }
+    Ok(h)
+}
+
+/// Bits that differ between two perceptual or difference hashes.
+#[must_use]
+pub fn hamming(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
 /// `#rrggbb`.
 #[must_use]
 pub fn hex_color(c: [u8; 3]) -> String {
@@ -428,4 +531,66 @@ mod tests {
             assert_eq!(base64(raw), enc);
         }
     }
+
+    /// A picture with structure at several scales.
+    fn scene(w: u32, h: u32, variant: u32) -> Frame<u8> {
+        let mut d = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (f64::from(x) / f64::from(w), f64::from(y) / f64::from(h));
+                let v = if variant == 0 {
+                    let r = ((fx - 0.4).powi(2) + (fy - 0.5).powi(2)).sqrt();
+                    120.0 + 100.0 * (r * 18.0).cos() * (1.0 - fy) + 30.0 * fx
+                } else {
+                    let band = ((fx * 3.0 + fy * 5.0).floor() as i64 % 2) as f64;
+                    60.0 + 140.0 * band + 20.0 * (fy * 9.0).sin()
+                };
+                let v = v.clamp(0.0, 255.0) as u8;
+                d.extend_from_slice(&[v, v.saturating_add(20), v / 2]);
+            }
+        }
+        Frame::from_vec(w, h, Layout::Rgb, d).unwrap()
+    }
+
+    #[test]
+    fn test_cos_table_matches_cos() {
+        for (m, c) in cos_table().iter().enumerate() {
+            let want = (std::f64::consts::PI * m as f64 / 64.0).cos();
+            assert!((c - want).abs() < 1e-12, "{m}");
+        }
+    }
+
+    #[test]
+    fn test_hashes_find_the_same_picture() {
+        let a = scene(640, 480, 0);
+        let b = scene(640, 480, 1);
+        let (pa, da) = (perceptual_hash(&a).unwrap(), difference_hash(&a).unwrap());
+        // Fixed values: the same bits on every platform.
+        assert_eq!(
+            (format!("{pa:016x}"), format!("{da:016x}")),
+            (PHASH_A.to_string(), DHASH_A.to_string())
+        );
+        // Smaller: still the same picture.
+        let small = resize(&a, Transfer::Srgb, 200, 150, Filter::Lanczos3).unwrap();
+        assert!(hamming(pa, perceptual_hash(&small).unwrap()) <= 6);
+        assert!(hamming(da, difference_hash(&small).unwrap()) <= 8);
+        // Brighter by a little: the same.
+        let mut bright = a.clone();
+        for v in bright.as_mut_slice() {
+            *v = v.saturating_add(12);
+        }
+        assert!(hamming(pa, perceptual_hash(&bright).unwrap()) <= 6);
+        // Another picture: far apart.
+        assert!(hamming(pa, perceptual_hash(&b).unwrap()) >= 20);
+        assert!(hamming(da, difference_hash(&b).unwrap()) >= 16);
+        // Grey and alpha layouts work; a 1 x 1 frame does not panic.
+        let g = Frame::from_vec(3, 2, Layout::Gray, vec![0, 50, 100, 150, 200, 250]).unwrap();
+        perceptual_hash(&g).unwrap();
+        difference_hash(&g).unwrap();
+        let one = Frame::from_vec(1, 1, Layout::Rgba, vec![1, 2, 3, 4]).unwrap();
+        perceptual_hash(&one).unwrap();
+    }
+
+    const PHASH_A: &str = "ba0a092d2f3d3537";
+    const DHASH_A: &str = "9c2e62d3db620600";
 }

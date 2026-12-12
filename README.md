@@ -54,7 +54,7 @@ See <a href="./dev/DIRECTIVES.md"><code>dev/DIRECTIVES.md</code></a> for enginee
 
 Video, audio and HEIC input need ffmpeg 8 at run time; [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) lists exactly what each pipeline needs and how to check a server.
 
-Fuzzing: `cd fuzz && cargo +nightly fuzz run decode` (targets `decode`, `media`, `font`, `icc`, `exif`, `strip`). The same checks run as mutation sweeps on every `cargo test`. On Windows the AddressSanitizer runtime from MSVC (`clang_rt.asan_dynamic-x86_64.dll`) must be on `PATH`.
+Fuzzing: `cd fuzz && cargo +nightly fuzz run decode` (targets `decode`, `media`, `font`, `service`, `icc`, `exif`, `strip`). The same checks run as mutation sweeps on every `cargo test`. On Windows the AddressSanitizer runtime from MSVC (`clang_rt.asan_dynamic-x86_64.dll`) must be on `PATH`.
 
 <br>
 

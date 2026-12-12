@@ -42,6 +42,7 @@ const MAGIC: &[u8; 4] = b"MFW1";
 const HEADER: usize = 4 + 1 + 1 + 10 * 8;
 const KIND_DECODE: u8 = 1;
 const KIND_ALLOCATE: u8 = 2;
+const KIND_PROBE: u8 = 3;
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
@@ -97,6 +98,15 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
         };
         return output.write_all(&error_reply(&err));
     }
+    let controls = match crate::sys::sandbox_this_process() {
+        Ok(c) => c,
+        Err(e) => {
+            let err = Error::Isolation {
+                detail: format!("the worker could not sandbox itself: {e}"),
+            };
+            return output.write_all(&error_reply(&err));
+        }
+    };
     match kind {
         KIND_DECODE => {
             let mut len = [0u8; 8];
@@ -144,8 +154,50 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
             };
             output.write_all(&reply)
         }
+        KIND_PROBE => {
+            // Test request: try what the sandbox should stop, and report.
+            let detail = probe(&controls);
+            output.write_all(&error_reply(&Error::Isolation { detail }))
+        }
         _ => Err(io::Error::from(io::ErrorKind::InvalidData)),
     }
+}
+
+/// What a sandboxed worker can still do: open a file, start a process,
+/// start a thread, map executable memory.
+fn probe(controls: &[&str]) -> String {
+    let path = if cfg!(windows) {
+        "C:\\Windows\\System32\\kernel32.dll"
+    } else {
+        "/proc/self/status"
+    };
+    let open = std::fs::File::open(path).is_ok();
+    let program = if cfg!(windows) {
+        "cmd.exe"
+    } else {
+        "/bin/true"
+    };
+    let spawn = std::process::Command::new(program)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|mut c| {
+            let _ = c.kill();
+            let _ = c.wait();
+        })
+        .is_ok();
+    let thread = std::thread::spawn(|| 2 + 2).join().is_ok_and(|v| v == 4);
+    let exec = crate::sys::can_map_executable();
+    let yes = |b: bool| if b { "allowed" } else { "denied" };
+    format!(
+        "controls={} open={} spawn={} thread={} exec_memory={}",
+        controls.join(","),
+        yes(open),
+        yes(spawn),
+        yes(thread),
+        yes(exec)
+    )
 }
 
 /// True when `format` is decoded in a worker under `policy`.
@@ -641,6 +693,21 @@ pub fn allocate_in_worker(program: &Path, bytes: u64, limits: &Limits) -> Result
     let request = header(KIND_ALLOCATE, Format::Png, &l);
     let reply = exchange(program, &request, limits)?;
     parse_reply(&reply, &Limits::default()).map(|_| ())
+}
+
+/// Ask a worker what its sandbox lets it do (tests of the OS controls):
+/// `controls=... open=... spawn=... thread=... exec_memory=...`.
+#[doc(hidden)]
+pub fn probe_worker(program: &Path, limits: &Limits) -> Result<String> {
+    let request = header(KIND_PROBE, Format::Png, limits);
+    let reply = exchange(program, &request, limits)?;
+    match parse_reply(&reply, &Limits::default()) {
+        Err(Error::Isolation { detail }) => Ok(detail),
+        Err(e) => Err(e),
+        Ok(_) => Err(Error::Isolation {
+            detail: "probe: unexpected image".into(),
+        }),
+    }
 }
 
 /// Decode in a worker from `program` (tests and tools; the pipeline goes
