@@ -246,8 +246,8 @@ fn test_recipe_is_stable_and_complete() {
     // a PIPELINE_VERSION bump.
     assert_eq!(
         o.recipe_text(),
-        "kind=image\nsize=768x576\ncrop=0,0,1600x1200\nresize=lanczos3-linear\n\
-         format=avif\nlossless=0\ntarget=80\nprobes=6\ntolerance=1.5\navif_bit_depth=8\n\
+        "kind=image\nsize=768x576\ncrop=0,0,1600x1200\nmaster=4096\nresize=lanczos3-linear\n\
+         quantise=bayer8\nformat=avif\nlossless=0\ntarget=80\nprobes=6\ntolerance=1.5\navif_bit_depth=8\n\
          color=srgb\nmetadata=copyright:0,artist:0\nwatermark=none\nencoder=ravif 0.13\n"
     );
     let tag = o.recipe(&key()).tag();

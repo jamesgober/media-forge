@@ -72,8 +72,8 @@ let audio = media_forge::audio::process("reel.wav", "out/")?;
 | `check_declared` **(in)** | `fn check_declared(&[u8], declared: &str) -> Result<Format>` | refuses an upload whose bytes are not what its name or MIME type says |
 | `probe` **(in)** | `fn probe(&[u8]) -> Result<Probe>` | default limits |
 | `probe_with` **(in)** | `fn probe_with(&[u8], &Limits) -> Result<Probe>` | |
-| `image::process` | `fn process(&[u8]) -> Result<ImageOutput>` | `Config::default()`, every preset in `image.widths` |
-| `image::convert` | `fn convert(&[u8], Format) -> Result<Rendition>` | one output, capped at `image.max_width` x `image.max_height` |
+| `image::process` **(in)** | `fn process(&[u8]) -> Result<ImageOutput>` | `Config::default()`, every width in `image.widths`, deferred files built too |
+| `image::convert` **(in)** | `fn convert(&[u8], Format) -> Result<Rendition>` | one output, capped at `image.max_width` x `image.max_height`; alpha turns JPEG into PNG, a graphic asked for as AVIF comes back as lossless WebP |
 | `video::process` | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<VideoOutput>` | default ladder and poster |
 | `audio::process` | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<AudioOutput>` | default formats, loudness, waveform |
 
@@ -105,25 +105,29 @@ let out = forge
 let manifest = out.manifest();                   // what was built and what is deferred
 ```
 
-### `Forge`
+### `Forge` **(in)**
 
 | Method | Returns | Notes |
 |---|---|---|
-| `Forge::builder(Config)` | `ForgeBuilder` | `.store(impl Store)`, `.watermark(name, Watermark)`, `.observer(impl Observer)`, `.build() -> Result<Forge>` |
+| `Forge::builder(Config)` | `ForgeBuilder` | `.store(impl Store)`, `.watermark(name, Watermark)`, `.build() -> Result<Forge>` (validates the config and that every preset's mark is registered); `.observer(impl Observer)` comes in 0.5 |
 | `Forge::new(Config)` | `Result<Forge>` | builder with no store, marks or observer |
-| `ingest(&[u8])` | `Result<Original>` | checks only; no decode. `Original` holds the key, the probe and the bytes (shared) |
+| `ingest(&[u8])` | `Result<Original>` | checks only; no decode. `Original` holds the key, the probe and the bytes (shared); `Original::new(&[u8], &Limits)` makes one without a forge |
 | `ingest_declared(&[u8], declared: &str)` | `Result<Original>` | as `ingest`, also refusing a type mismatch |
 | `ingest_keyed(&[u8], &OriginalKey)` | `Result<Original>` | for hosts that already hashed: re-hashes and refuses a mismatch |
 | `image(&Original)` | `ImageJob` | builder below |
 | `video(path)` / `audio(path)` | `VideoJob` / `AudioJob` | section 8 and 9 |
 | `plan(&Probe, preset: &str)` | `Result<Plan>` | the outputs a job would make, without running it |
-| `build_deferred(&Original, &RecipeId)` | `Result<Rendition>` | builds one deferred rendition exactly as planned (the 404 path) |
+| `build_deferred(&Original, &RecipeId)` | `Result<Rendition>` | builds one deferred rendition exactly as planned (the 404 path), byte for byte what an eager run makes; looks in the plans of the manifest's presets, every configured preset and the default ladder (a job with other overrides uses `ImageJob::build`) |
 | `reprocess(&Original, preset: &str)` | `Result<ImageOutput>` | after a config or engine change; old names stay valid until the host deletes them |
-| `capabilities()` | `Capabilities` | engines compiled in, ffmpeg found and what it can encode |
+| `capabilities()` | `Capabilities` | `decoders`, `encoders` (format and engine), `ffmpeg` (version line when found) |
+| `manifest(&OriginalKey)` | `Result<Option<Manifest>>` | the stored manifest, when there is a store |
+| `submit(ImageJob)` | `Result<Ticket>` | `Ticket::wait()`, `try_wait()` |
 
-`Forge` is `Send + Sync`; share it behind an `Arc`. Jobs run on the calling thread unless the host uses `forge.submit(job)` (bounded queue, worker threads, memory admission), which returns `Busy { retry_after_ms }` when full.
+`Forge` is `Send + Sync` and cheap to clone (clones share the queue). Jobs run on the calling thread unless the host uses `forge.submit(job)`: up to `workers` threads (default one per logical core); a job starts when its memory estimate fits beside the running ones under `limits.memory_total` (the head of the queue always starts when nothing runs); over `limits.job_memory` it is refused at once, and with `limits.queue_jobs` already waiting the call returns `Busy { retry_after_ms }`.
 
-### `ImageJob`
+With a store, a run puts the original, every built file not already stored, and the manifest, keeping the entries of presets the run did not touch.
+
+### `ImageJob` **(in)**
 
 | Method | Effect |
 |---|---|
@@ -136,13 +140,17 @@ let manifest = out.manifest();                   // what was built and what is d
 | `.quality(score)` | override the SSIMULACRA2 target |
 | `.watermark(name)` | a mark registered on the forge; `.no_watermark()` to drop a preset's mark |
 | `.eager()` | build deferred renditions now |
+| `.plan()` | `Result<Plan>` from the probe, before decoding |
 | `.run()` | `Result<ImageOutput>` |
+| `.build(&RecipeId)` | `Result<Rendition>`: one deferred file of this job's plan |
+
+`ImageJob` owns its forge handle and original, so it can be sent to `submit`.
 
 ---
 
 ## 4. Outputs and the manifest
 
-### `Rendition`
+### `Rendition` **(in)**
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -153,18 +161,20 @@ let manifest = out.manifest();                   // what was built and what is d
 | `preset` | `String` | |
 | `recipe` | `RecipeId` | everything that made these bytes |
 | `content` | `ContentId` | BLAKE3 of `bytes`, for ETags and verification |
-| `score` | `f32` | SSIMULACRA2 against the resized source |
-| `target` | `f32` | the score asked for |
+| `score` | `Option<f32>` | SSIMULACRA2 against the resized source; `None` for lossless files and files under 8 x 8 |
+| `target` | `Option<f32>` | the score asked for; `None` for lossless files |
 | `target_met` | `bool` | false when the best quality still missed the target; the file is kept and flagged |
-| `encoder_quality` | `u32` | the encoder setting chosen |
+| `encoder_quality` | `u32` | the encoder setting chosen (100 for lossless) |
 | `probes` | `u32` | encodes tried |
 | `encoder` | `&'static str` | engine name and version |
 
 `file_name()` gives `name.file()`; `path(template)` fills the URL template.
 
-### `ImageOutput`
+### `ImageOutput` **(in)**
 
-`renditions: Vec<Rendition>`, `deferred: Vec<Deferred>` (preset, width, format, recipe id, name), `placeholder: Placeholder` (ThumbHash bytes, dominant colour), `perceptual_hash: u64` (P1), `metadata: Extracted` (capture time; GPS only with `metadata.extract_gps`), and `manifest() -> Manifest`.
+`renditions: Vec<Rendition>`, `deferred: Vec<Deferred>` (preset, width, height, format, recipe id, name), `placeholder: Placeholder` (ThumbHash bytes, dominant colour), `metadata: Extracted` (capture time; GPS only with `metadata.extract_gps`), and `manifest() -> Manifest`. `perceptual_hash: u64` comes in 0.5.
+
+How a rendition is made: the original is decoded once, converted to 16-bit sRGB, turned upright, an all-opaque alpha channel dropped, and capped at `image.master_max_edge`; each rendition is cut from that master, resized in linear light (Lanczos3), marked, quantised to 8 bits (ordered 8 x 8 dither for lossy files, plain rounding for lossless ones) and encoded. A lossy file's quality search starts at a fixed quality per format, so the same rendition is the same bytes whether it is built in a run or alone. `metadata.keep_copyright` and `keep_artist` are refused until the encoders write those fields.
 
 ### Manifest
 

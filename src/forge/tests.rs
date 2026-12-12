@@ -1,0 +1,297 @@
+use super::*;
+use crate::codec::{self, Pixels};
+use crate::frame::{Frame, Layout};
+use crate::store::LocalStore;
+
+fn photo(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(2_654_435_761).max(1);
+    let mut d = Vec::with_capacity((w * h * 3) as usize);
+    for py in 0..h {
+        for px in 0..w {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let n = (x >> 27) as u8;
+            d.extend_from_slice(&[
+                (40 + px * 160 / w) as u8 + n,
+                (60 + py * 140 / h) as u8 + n / 2,
+                (120 + (px + py) % 60) as u8 + n,
+            ]);
+        }
+    }
+    let f = Frame::from_vec(w, h, Layout::Rgb, d).unwrap();
+    codec::jpeg::encode(
+        &f,
+        &codec::jpeg::EncodeOptions {
+            quality: 92,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn store(tag: &str) -> (LocalStore, std::path::PathBuf) {
+    let d = std::env::temp_dir().join(format!("mf-forge-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    (LocalStore::open(&d).unwrap(), d)
+}
+
+fn config() -> Config {
+    let mut c = Config::default();
+    c.set_all([
+        ("image.widths", "48, 96"),
+        ("image.formats", "webp, jpeg"),
+        ("presets.card.aspect", "1:1"),
+        ("presets.card.widths", "40"),
+    ])
+    .unwrap();
+    // The default deferred list names AVIF, which this config drops.
+    c.image.deferred.clear();
+    c
+}
+
+fn logo() -> Watermark {
+    let d: Vec<u8> = (0..32 * 16)
+        .flat_map(|i| {
+            if (i % 32) < 16 {
+                [255, 255, 255, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        })
+        .collect();
+    Watermark::image(&Frame::from_vec(32, 16, Layout::Rgba, d).unwrap())
+        .unwrap()
+        .min_target_width(0)
+        .min_width(16)
+        .opacity(1.0)
+}
+
+#[test]
+fn test_build_checks_the_config_and_marks() {
+    let mut c = config();
+    c.set("presets.card.watermark", "logo").unwrap();
+    let e = Forge::new(c.clone()).unwrap_err();
+    assert_eq!(e.code(), "config.invalid");
+    assert!(e.to_string().contains("logo"), "{e}");
+    assert!(Forge::builder(c).watermark("logo", logo()).build().is_ok());
+    let e = Forge::builder(config())
+        .watermark("Bad Name", logo())
+        .build()
+        .unwrap_err();
+    assert_eq!(e.code(), "config.invalid");
+    let mut c = config();
+    c.limits.memory_total = c.limits.job_memory - 1;
+    assert!(Forge::new(c).is_err());
+}
+
+#[test]
+fn test_ingest_checks() {
+    let forge = Forge::new(config()).unwrap();
+    let bytes = photo(32, 24, 1);
+    let o = forge.ingest(&bytes).unwrap();
+    assert_eq!(o.probe().format, Format::Jpeg);
+    assert!(forge.ingest_declared(&bytes, "image/jpeg").is_ok());
+    let e = forge.ingest_declared(&bytes, "png").unwrap_err();
+    assert_eq!(e.code(), "refused.type_mismatch");
+    assert!(forge.ingest_keyed(&bytes, o.key()).is_ok());
+    let other = OriginalKey::of(b"other");
+    assert!(forge.ingest_keyed(&bytes, &other).is_err());
+}
+
+#[test]
+fn test_store_manifest_merge_and_deferred() {
+    let (s, dir) = store("merge");
+    let mut c = config();
+    // WebP at 96 is built on demand.
+    c.set("image.deferred", "webp:96").unwrap();
+    let forge = Forge::builder(c).store(s).build().unwrap();
+    let bytes = photo(120, 90, 2);
+    let o = forge.ingest(&bytes).unwrap();
+    let out = forge.image(&o).run().unwrap();
+    assert_eq!(out.renditions.len(), 3);
+    assert_eq!(out.deferred.len(), 1);
+    let check = LocalStore::open(&dir).unwrap();
+    assert!(check.has_original(o.key()).unwrap());
+    for r in &out.renditions {
+        assert_eq!(check.get_derived(&r.name).unwrap(), r.bytes);
+    }
+    let m = forge.manifest(o.key()).unwrap().unwrap();
+    assert_eq!(m, out.manifest());
+
+    // Another preset keeps the first preset's entries.
+    let card = forge.image(&o).preset("card").run().unwrap();
+    assert_eq!(card.renditions.len(), 2);
+    assert!(
+        card.renditions
+            .iter()
+            .all(|r| r.width == 40 && r.height == 40)
+    );
+    let m = forge.manifest(o.key()).unwrap().unwrap();
+    assert_eq!(m.renditions.len(), 6);
+    // Running a preset again replaces only its own entries.
+    forge.image(&o).preset("card").run().unwrap();
+    assert_eq!(
+        forge.manifest(o.key()).unwrap().unwrap().renditions.len(),
+        6
+    );
+
+    // The deferred file, built later, is what an eager run makes.
+    let d = &out.deferred[0];
+    assert!(!check.has_derived(&d.name).unwrap());
+    let built = forge.build_deferred(&o, &d.recipe).unwrap();
+    assert_eq!((built.name.clone(), built.width), (d.name.clone(), 96));
+    assert_eq!(check.get_derived(&d.name).unwrap(), built.bytes);
+    let eager = forge.image(&o).eager().run().unwrap();
+    let same = eager
+        .renditions
+        .iter()
+        .find(|r| r.recipe == d.recipe)
+        .unwrap();
+    assert_eq!(same.bytes, built.bytes);
+    let m = forge.manifest(o.key()).unwrap().unwrap();
+    assert!(m.renditions.iter().all(|e| e.is_built()));
+    // An unknown recipe is refused.
+    let e = forge
+        .build_deferred(&o, &RecipeId::new(o.key(), "nothing"))
+        .unwrap_err();
+    assert_eq!(e.code(), "invalid_argument");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn test_job_overrides_and_build() {
+    let forge = Forge::new(config()).unwrap();
+    let o = forge.ingest(&photo(120, 90, 3)).unwrap();
+    let job = forge
+        .image(&o)
+        .size(30, 20)
+        .focal_point(0.0, 0.5)
+        .formats(&[Format::Jpeg])
+        .quality(70.0);
+    let plan = job.plan().unwrap();
+    assert_eq!(plan.outputs.len(), 1);
+    let out = job.clone().run().unwrap();
+    let r = &out.renditions[0];
+    assert_eq!((r.width, r.height, r.target), (30, 20, Some(70.0)));
+    assert_eq!(job.build(&r.recipe).unwrap().bytes, r.bytes);
+    // The forge-level plan from the probe agrees on sizes.
+    let p = forge.plan(o.probe(), "card").unwrap();
+    assert!(p.outputs.iter().all(|x| (x.width, x.height) == (40, 40)));
+}
+
+#[test]
+fn test_watermark_changes_the_corner_and_the_name() {
+    let forge = Forge::builder(config())
+        .watermark("logo", logo())
+        .build()
+        .unwrap();
+    let o = forge.ingest(&photo(120, 90, 4)).unwrap();
+    let plain = forge
+        .image(&o)
+        .widths(&[96])
+        .formats(&[Format::WebP])
+        .run()
+        .unwrap();
+    let marked = forge
+        .image(&o)
+        .widths(&[96])
+        .formats(&[Format::WebP])
+        .watermark("logo")
+        .run()
+        .unwrap();
+    let (a, b) = (&plain.renditions[0], &marked.renditions[0]);
+    assert_ne!(a.recipe, b.recipe);
+    assert_ne!(a.name, b.name);
+    let decode = |r: &Rendition| match codec::webp::decode(&r.bytes, &crate::Limits::default())
+        .unwrap()
+        .pixels
+    {
+        Pixels::U8(f) => f,
+        Pixels::U16(_) => panic!("16-bit"),
+    };
+    let (fa, fb) = (decode(a), decode(b));
+    // The mark's white half sits bottom right: brighter there, untouched at
+    // the top left.
+    let at = |f: &Frame<u8>, x: u32, y: u32| {
+        let i = ((y * f.width() + x) * 3) as usize;
+        f.as_slice()[i..i + 3]
+            .iter()
+            .map(|&v| u32::from(v))
+            .sum::<u32>()
+    };
+    let (mx, my) = (96 - 2 - 16 + 4, 72 - 2 - 4);
+    assert!(at(&fb, mx, my) > at(&fa, mx, my) + 60);
+    assert!(at(&fb, 5, 5).abs_diff(at(&fa, 5, 5)) < 40);
+    let e = forge.image(&o).watermark("missing").run().unwrap_err();
+    assert_eq!(e.code(), "invalid_argument");
+}
+
+#[test]
+fn test_submit_queue_and_admission() {
+    let mut c = config();
+    c.workers = 1;
+    c.limits.queue_jobs = 1;
+    let forge = Forge::new(c).unwrap();
+    let o = forge.ingest(&photo(160, 120, 5)).unwrap();
+    // The first starts at once, the second waits, the third is refused.
+    let t1 = forge.submit(forge.image(&o)).unwrap();
+    let t2 = forge.submit(forge.image(&o).preset("card")).unwrap();
+    let e = forge.submit(forge.image(&o)).unwrap_err();
+    assert!(matches!(e, Error::Busy { retry_after_ms } if retry_after_ms > 0));
+    assert!(e.is_retryable());
+    let a = t1.wait().unwrap();
+    let b = t2.wait().unwrap();
+    assert_eq!(a.renditions.len(), 4);
+    assert_eq!(b.renditions.len(), 2);
+    // Room again.
+    let t = forge.submit(forge.image(&o).preset("card")).unwrap();
+    let mut done = None;
+    while done.is_none() {
+        done = t.try_wait();
+        std::thread::yield_now();
+    }
+    assert!(done.unwrap().is_ok());
+    // Over the per-job budget: refused before queueing.
+    let mut c = config();
+    c.limits.job_memory = 1000;
+    let small = Forge::new(c).unwrap();
+    let e = small.submit(small.image(&o)).unwrap_err();
+    assert_eq!(e.code(), "refused.memory");
+    let q = lock(&forge.inner.queue);
+    assert_eq!((q.running, q.memory, q.waiting.len()), (0, 0, 0));
+}
+
+#[test]
+fn test_memory_admission_runs_jobs_one_at_a_time() {
+    let mut c = config();
+    c.workers = 4;
+    let o = Original::new(&photo(64, 48, 6), &c.limits).unwrap();
+    let estimate = estimate_image_memory(64, 48, 4, c.image.master_max_edge);
+    // Room for one job's estimate only.
+    c.limits.memory_total = estimate + estimate / 2;
+    c.limits.job_memory = c.limits.memory_total;
+    let forge = Forge::new(c).unwrap();
+    let tickets: Vec<_> = (0..3)
+        .map(|_| forge.submit(forge.image(&o).preset("card")).unwrap())
+        .collect();
+    {
+        let q = lock(&forge.inner.queue);
+        assert!(q.running <= 1 && q.memory <= forge.config().limits.memory_total);
+    }
+    for t in tickets {
+        assert!(t.wait().is_ok());
+    }
+}
+
+#[test]
+fn test_capabilities() {
+    let forge = Forge::new(config()).unwrap();
+    let caps = forge.capabilities();
+    assert!(caps.decoders.contains(&Format::Jpeg));
+    assert_eq!(caps.encoders.len(), 4);
+    assert_eq!(caps.decoders.contains(&Format::Heic), caps.ffmpeg.is_some());
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<Forge>();
+    send_sync::<ImageJob>();
+}

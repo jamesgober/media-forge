@@ -12,6 +12,20 @@
 ## [Unreleased]
 
 ### Added
+- The image pipeline: `image::process` and `image::convert` (Tier 1) and
+  `Forge` (Tier 2) with `ingest`, `ingest_declared`, `ingest_keyed`,
+  `ImageJob` (preset, widths, size, aspect, focal point, formats,
+  quality, watermark, eager), `plan`, `build_deferred`, `reprocess`,
+  `capabilities` and `submit` (bounded queue, worker threads, memory
+  admission under the new `limits.memory_total`, `Busy` past
+  `limits.queue_jobs`). Decode once to an upright 16-bit sRGB master,
+  then crop, resize in linear light, mark, dither to 8 bits and encode;
+  lossy files are searched to their SSIMULACRA2 target. Runs are
+  deterministic, and a deferred file built later is byte for byte the
+  eager one. With a store, originals, files and a merged manifest are
+  written. Capture time comes from EXIF per the metadata policy.
+- The recipe text now names the master edge and the quantiser, so a
+  change to either gives new names.
 - `quality::ssimulacra2`: our SSIMULACRA2. It matches the reference crate
   within 0.03 on test images up to 257 x 129 and is more exact on large
   ones, where the reference's f32 rounding lowers its score by up to half

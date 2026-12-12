@@ -28,19 +28,17 @@ Exit: dealer photos from any phone or camera produce the full delivery set, scor
   - Done: JPEG, PNG, WebP, HEIF container, AVIF (rav1d: grids, alpha, crop, 10/12-bit), JPEG XL, HEIC (HEVC tiles through ffmpeg).
 - [ ] EXIF and HEIF orientation; metadata policy with an independent leak test.
 - [ ] Colour: ICC matrix/TRC parser and transforms, nclx, CMYK JPEG, gain-map photos to SDR base.
-  - Done: ICC parser and matrix/TRC transforms, CICP (nclx) primaries and transfers, `color::to_srgb16`. CMYK JPEG decodes with the plain CMYK transform (profile-accurate CMYK needs a LUT engine: the P2 `color-lcms` adapter); HEIC and AVIF decoders return the SDR base image, so gain-map photos are covered. Next: wire into the pipeline; ordered dither when going to 8 bits.
-- [ ] Streaming linear-light resampler, crop, focal point, presets.
-  - Done: resampler (streaming rows, linear light, premultiplied alpha, four filters). Next: crop, focal point, presets.
+  - Done: ICC parser and matrix/TRC transforms, CICP (nclx) primaries and transfers, `color::to_srgb16`, in the pipeline with an ordered dither to 8 bits. CMYK JPEG decodes with the plain CMYK transform (profile-accurate CMYK needs a LUT engine: the P2 `color-lcms` adapter); HEIC and AVIF decoders return the SDR base image, so gain-map photos are covered.
+- [x] Streaming linear-light resampler, crop, focal point, presets.
 - [ ] Encoders: AVIF (ravif), WebP (libwebp), JPEG (mozjpeg-rs), PNG (ours); graphic detection and lossless path.
   - Done: WebP, JPEG, PNG, AVIF, graphic detection (`quality::is_graphic`, used by the plan through `Source::from_frame`). Thresholds to be checked on the corpus.
 - [ ] SSIMULACRA2 (ours, matched to the reference) and quality search.
-  - Done: SSIMULACRA2 (D-032), quality search. Next: wire into the pipeline with the neighbouring size's quality as the first probe; content-based first guess (edge energy, noise) measured against that on the corpus.
+  - Done: SSIMULACRA2 (D-032), quality search, wired into the pipeline. The first probe is a fixed quality per format (D-034), not the neighbouring size's result. Next: a content-based first guess (edge energy, noise; a function of the rendition's own pixels, so still deterministic) measured on the corpus.
 - [x] Image watermark (anchor, margin, opacity, scale).
 - [x] ThumbHash, dominant colour.
-- [ ] Format plan, deferred renditions, manifest, reprocess.
-  - Done: format plan, manifest (JSON, strict reader), path template. Next: deferred builds and reprocess with the pipeline.
+- [x] Format plan, deferred renditions, manifest, reprocess.
 - [ ] Isolation worker (separate executable or re-entered host binary) with OS limits.
-- [ ] Tier 1 and Tier 2 image API; `Forge` with bounded queue and memory admission.
+- [x] Tier 1 and Tier 2 image API; `Forge` with bounded queue and memory admission.
 - [ ] Fuzz targets for every image decoder entry, ICC, EXIF, containers; attack tests T1 to T8, T12, T13.
 - [ ] Benchmarks: own pipeline vs the spike pipeline, libvips, sharp; written up.
 

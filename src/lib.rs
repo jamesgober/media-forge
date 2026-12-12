@@ -36,9 +36,13 @@ pub mod config;
 pub mod container;
 mod error;
 pub mod ffmpeg;
+#[cfg(feature = "hash")]
+mod forge;
 pub mod frame;
 #[cfg(feature = "hash")]
 mod ids;
+#[cfg(feature = "hash")]
+pub mod image;
 mod limits;
 #[cfg(feature = "hash")]
 pub mod manifest;
@@ -60,6 +64,8 @@ pub mod watermark;
 
 pub use config::Config;
 pub use error::{Error, Refusal, Result, StoreFailure};
+#[cfg(feature = "hash")]
+pub use forge::{Capabilities, Forge, ForgeBuilder, ImageJob, Ticket};
 pub use frame::{Color, Frame, Layout};
 #[cfg(feature = "hash")]
 pub use ids::{Canonical, ContentId, DerivedName, OriginalKey, PIPELINE_VERSION, RecipeId};

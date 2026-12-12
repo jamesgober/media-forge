@@ -373,7 +373,9 @@ fn recipe(
             "crop",
             format!("{},{},{}x{}", crop.x, crop.y, crop.width, crop.height),
         )
+        .field("master", config.image.master_max_edge)
         .field("resize", "lanczos3-linear")
+        .field("quantise", if lossless { "round" } else { "bayer8" })
         .field("format", format.name())
         .field("lossless", u8::from(lossless));
     match target {

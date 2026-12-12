@@ -1,0 +1,535 @@
+//! The pixel work of one image job: decode to a 16-bit sRGB master, then
+//! crop, resize, mark, quantise and encode each rendition.
+
+use std::collections::BTreeMap;
+
+use super::Original;
+use crate::codec::{self, Pixels};
+use crate::color;
+use crate::config::Config;
+use crate::error::{Error, Result};
+use crate::frame::{Color, Frame, Layout, Sample};
+use crate::limits::estimate_image_memory;
+use crate::plan::{Crop, Planned, Source};
+use crate::quality::{self, Search};
+use crate::resize::{self, Filter, Transfer};
+use crate::sniff::Format;
+use crate::watermark::Watermark;
+
+/// The decoded, upright, sRGB source every rendition is cut from.
+pub(crate) struct Master {
+    /// 16-bit sRGB, long edge at most `image.master_max_edge`, alpha only
+    /// when some pixel uses it.
+    pub frame: Frame<u16>,
+    /// What the planner needs: the upright size of the original, alpha and
+    /// the graphic flag.
+    pub source: Source,
+    /// The master quantised to 8 bits, for placeholders.
+    pub preview: Frame<u8>,
+}
+
+/// Decode `original` with the engine for its format.
+#[allow(unused_variables)]
+fn decode(original: &Original, config: &Config) -> Result<codec::Image> {
+    let data = &original.bytes[..];
+    let limits = &config.limits;
+    let missing = |f: Format| Error::EngineMissing {
+        engine: f.name(),
+        install: format!("enable the `{}` feature", f.name()),
+    };
+    match original.probe.format {
+        #[cfg(feature = "jpeg")]
+        Format::Jpeg => codec::jpeg::decode(data, limits),
+        #[cfg(feature = "png")]
+        Format::Png => codec::png::decode(data, limits),
+        #[cfg(feature = "webp")]
+        Format::WebP => codec::webp::decode(data, limits),
+        #[cfg(feature = "avif")]
+        Format::Avif => codec::avif::decode(data, limits),
+        #[cfg(feature = "heic")]
+        Format::Heic => match &config.video.ffmpeg {
+            Some(path) => codec::heic::decode_with(
+                data,
+                limits,
+                &crate::ffmpeg::Ffmpeg::find(Some(path.as_path()))?,
+            ),
+            None => codec::heic::decode(data, limits),
+        },
+        #[cfg(feature = "jxl")]
+        Format::Jxl => codec::jxl::decode(data, limits),
+        #[allow(unreachable_patterns)]
+        f @ (Format::Jpeg
+        | Format::Png
+        | Format::WebP
+        | Format::Avif
+        | Format::Heic
+        | Format::Jxl) => Err(missing(f)),
+        other => Err(Error::unsupported(
+            "image input",
+            format!("{} images are not decoded", other.name()),
+        )),
+    }
+}
+
+/// Decode, convert to 16-bit sRGB, turn upright, drop an unused alpha
+/// channel and cap the long edge.
+pub(crate) fn master(original: &Original, config: &Config) -> Result<Master> {
+    if config.metadata.keep_copyright || config.metadata.keep_artist {
+        return Err(Error::unsupported(
+            "metadata",
+            "keeping the copyright or artist field in derived files is not done yet",
+        ));
+    }
+    let p = &original.probe;
+    config.limits.check_memory(estimate_image_memory(
+        p.width,
+        p.height,
+        4,
+        config.image.master_max_edge,
+    ))?;
+    let image = decode(original, config)?;
+    let srgb = match &image.pixels {
+        Pixels::U8(f) => color::to_srgb16(f, &config.limits)?,
+        Pixels::U16(f) => color::to_srgb16(f, &config.limits)?,
+    };
+    drop(image.pixels);
+    let mut frame = srgb.oriented(image.orientation)?;
+    if frame.layout().has_alpha() {
+        let n = frame.layout().channels();
+        if frame
+            .as_slice()
+            .chunks_exact(n)
+            .all(|px| px[n - 1] == u16::MAX)
+        {
+            frame = drop_alpha(&frame)?;
+        }
+    }
+    let (width, height) = (frame.width(), frame.height());
+    let edge = config.image.master_max_edge.max(1);
+    let (mw, mh) = resize::fit_within(width, height, edge, edge);
+    if (mw, mh) != (width, height) {
+        frame = resize::resize(&frame, Transfer::Srgb, mw, mh, Filter::Lanczos3)?;
+    }
+    let preview = quantise(&frame, false)?;
+    let alpha = frame.layout().has_alpha();
+    let graphic = quality::is_graphic(&preview);
+    Ok(Master {
+        frame,
+        source: Source {
+            width,
+            height,
+            alpha,
+            graphic,
+        },
+        preview,
+    })
+}
+
+/// One rendition's bytes and how they were chosen.
+pub(crate) struct Built {
+    pub bytes: Vec<u8>,
+    pub score: Option<f32>,
+    pub target_met: bool,
+    pub quality: u8,
+    pub probes: u32,
+}
+
+/// Starting quality for a format when the job has not chosen one yet.
+fn default_quality(format: Format) -> u8 {
+    match format {
+        Format::Avif => 65,
+        _ => 80,
+    }
+}
+
+/// Build one planned rendition from the master. Everything that decides
+/// the bytes comes from the master and the plan entry alone (the search
+/// starts at a fixed quality per format, not at another width's result),
+/// so a deferred file built later is byte for byte what an eager run makes.
+pub(crate) fn render(
+    master: &Master,
+    planned: &Planned,
+    config: &Config,
+    marks: &BTreeMap<String, Watermark>,
+) -> Result<Built> {
+    let crop = scale_crop(planned.crop, master);
+    let cut = if crop.x == 0
+        && crop.y == 0
+        && crop.width == master.frame.width()
+        && crop.height == master.frame.height()
+    {
+        None
+    } else {
+        Some(crop_frame(&master.frame, crop)?)
+    };
+    let region = cut.as_ref().unwrap_or(&master.frame);
+    let mut frame = if (region.width(), region.height()) == (planned.width, planned.height) {
+        region.clone()
+    } else {
+        resize::resize(
+            region,
+            Transfer::Srgb,
+            planned.width,
+            planned.height,
+            Filter::Lanczos3,
+        )?
+    };
+    drop(cut);
+    if let Some(name) = &planned.watermark {
+        let mark = marks
+            .get(name)
+            .ok_or_else(|| Error::invalid("watermark", format!("unknown watermark {name:?}")))?;
+        frame = mark.apply(&frame)?;
+    }
+    let mut px = quantise(&frame, !planned.lossless)?;
+    drop(frame);
+    px = match (planned.format, px.layout()) {
+        (Format::Jpeg, Layout::GrayAlpha | Layout::Rgba) => {
+            return Err(Error::invalid(
+                "image",
+                "a JPEG rendition of an image with alpha",
+            ));
+        }
+        (Format::WebP | Format::Avif, Layout::Gray | Layout::GrayAlpha) => gray_to_rgb(&px)?,
+        _ => px,
+    };
+
+    if planned.lossless {
+        let bytes = encode(planned.format, true, &px, 100, config)?;
+        return Ok(Built {
+            bytes,
+            score: None,
+            target_met: true,
+            quality: 100,
+            probes: 1,
+        });
+    }
+    let first = default_quality(planned.format);
+    // Too small for the metric: one encode at the starting quality.
+    let target = planned.target.unwrap_or(config.quality.target_large);
+    if px.width() < 8 || px.height() < 8 {
+        let bytes = encode(planned.format, false, &px, first, config)?;
+        return Ok(Built {
+            bytes,
+            score: None,
+            target_met: true,
+            quality: first,
+            probes: 1,
+        });
+    }
+    let search =
+        Search::new(target, config.quality.tolerance, config.quality.max_probes).starting_at(first);
+    let found = quality::search(&search, |q| {
+        let bytes = encode(planned.format, false, &px, q, config)?;
+        let back = decode_u8(planned.format, &bytes, config)?;
+        let back = match_layout(back, px.layout())?;
+        let score = quality::ssimulacra2(&px, &back)?;
+        Ok((bytes, score))
+    })?;
+    Ok(Built {
+        bytes: found.bytes,
+        score: Some(found.score as f32),
+        target_met: found.met,
+        quality: found.quality,
+        probes: found.probes,
+    })
+}
+
+/// The plan's crop (upright original coordinates) in master coordinates.
+fn scale_crop(c: Crop, master: &Master) -> Crop {
+    let (ow, oh) = (
+        u64::from(master.source.width),
+        u64::from(master.source.height),
+    );
+    let (mw, mh) = (
+        u64::from(master.frame.width()),
+        u64::from(master.frame.height()),
+    );
+    if (ow, oh) == (mw, mh) {
+        return c;
+    }
+    let sx = |v: u32| ((u64::from(v) * mw + ow / 2) / ow) as u32;
+    let sy = |v: u32| ((u64::from(v) * mh + oh / 2) / oh) as u32;
+    let (x, y) = (
+        sx(c.x).min(master.frame.width() - 1),
+        sy(c.y).min(master.frame.height() - 1),
+    );
+    let right = sx(c.x + c.width).clamp(x + 1, master.frame.width());
+    let bottom = sy(c.y + c.height).clamp(y + 1, master.frame.height());
+    Crop {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    }
+}
+
+/// Copy a rectangle of a frame.
+fn crop_frame<T: Sample>(f: &Frame<T>, c: Crop) -> Result<Frame<T>> {
+    let n = f.layout().channels();
+    let mut data = Vec::with_capacity(c.width as usize * c.height as usize * n);
+    for y in c.y..c.y + c.height {
+        let row = f
+            .row(y)
+            .ok_or_else(|| Error::invalid("crop", "outside the frame"))?;
+        let from = c.x as usize * n;
+        let to = from + c.width as usize * n;
+        data.extend_from_slice(
+            row.get(from..to)
+                .ok_or_else(|| Error::invalid("crop", "outside the frame"))?,
+        );
+    }
+    Frame::from_vec(c.width, c.height, f.layout(), data)?
+        .with_bit_depth(f.bit_depth())
+        .map(|g| g.with_color(f.color().clone()))
+}
+
+fn drop_alpha(f: &Frame<u16>) -> Result<Frame<u16>> {
+    let n = f.layout().channels();
+    let data: Vec<u16> = f
+        .as_slice()
+        .chunks_exact(n)
+        .flat_map(|px| px[..n - 1].iter().copied())
+        .collect();
+    Frame::from_vec(f.width(), f.height(), f.layout().without_alpha(), data)?
+        .with_bit_depth(16)
+        .map(|g| g.with_color(f.color().clone()))
+}
+
+/// The 8x8 Bayer matrix, values 0 to 63.
+const BAYER: [[u8; 8]; 8] = [
+    [0, 32, 8, 40, 2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44, 4, 36, 14, 46, 6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [3, 35, 11, 43, 1, 33, 9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47, 7, 39, 13, 45, 5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21],
+];
+
+/// 16 to 8 bits. With `dither`, colour samples get an ordered 8x8 dither
+/// so smooth gradients do not band; exact 8-bit values (`v * 257`) stay
+/// exact either way. Alpha is always rounded plainly.
+pub(crate) fn quantise(f: &Frame<u16>, dither: bool) -> Result<Frame<u8>> {
+    let layout = f.layout();
+    let n = layout.channels();
+    let alpha = layout.has_alpha();
+    let round = |v: u16| ((u32::from(v) + 128) / 257) as u8;
+    let mut out = Vec::with_capacity(f.as_slice().len());
+    for (y, row) in f.rows().enumerate() {
+        let b = &BAYER[y % 8];
+        for (x, px) in row.chunks_exact(n).enumerate() {
+            // Threshold in units of 1/64 of an 8-bit step, centred.
+            let t = u32::from(b[x % 8]) * 2 + 1;
+            for (c, &v) in px.iter().enumerate() {
+                if !dither || (alpha && c == n - 1) {
+                    out.push(round(v));
+                } else {
+                    // floor(v / 257 + t / 128)
+                    let q = (u32::from(v) * 128 + t * 257) / (257 * 128);
+                    out.push(q.min(255) as u8);
+                }
+            }
+        }
+    }
+    Frame::from_vec(f.width(), f.height(), layout, out).map(|g| g.with_color(Color::SRGB))
+}
+
+fn gray_to_rgb(f: &Frame<u8>) -> Result<Frame<u8>> {
+    let alpha = f.layout().has_alpha();
+    let n = f.layout().channels();
+    let mut out = Vec::with_capacity(f.as_slice().len() / n * if alpha { 4 } else { 3 });
+    for px in f.as_slice().chunks_exact(n) {
+        out.extend_from_slice(&[px[0], px[0], px[0]]);
+        if alpha {
+            out.push(px[1]);
+        }
+    }
+    let layout = if alpha { Layout::Rgba } else { Layout::Rgb };
+    Frame::from_vec(f.width(), f.height(), layout, out).map(|g| g.with_color(f.color().clone()))
+}
+
+/// Make a decoded probe comparable with the frame that was encoded.
+fn match_layout(f: Frame<u8>, want: Layout) -> Result<Frame<u8>> {
+    if f.layout() == want {
+        return Ok(f);
+    }
+    let n = f.layout().channels();
+    let mut out = Vec::with_capacity(f.as_slice().len() / n * want.channels());
+    for px in f.as_slice().chunks_exact(n) {
+        let (rgb, a) = match f.layout() {
+            Layout::Gray => ([px[0]; 3], 255),
+            Layout::GrayAlpha => ([px[0]; 3], px[1]),
+            Layout::Rgb => ([px[0], px[1], px[2]], 255),
+            Layout::Rgba => ([px[0], px[1], px[2]], px[3]),
+        };
+        let y = || {
+            ((u32::from(rgb[0]) * 2126 + u32::from(rgb[1]) * 7152 + u32::from(rgb[2]) * 722 + 5000)
+                / 10_000) as u8
+        };
+        match want {
+            Layout::Gray => out.push(y()),
+            Layout::GrayAlpha => out.extend_from_slice(&[y(), a]),
+            Layout::Rgb => out.extend_from_slice(&rgb),
+            Layout::Rgba => out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], a]),
+        }
+    }
+    Frame::from_vec(f.width(), f.height(), want, out).map(|g| g.with_color(Color::SRGB))
+}
+
+/// Encode 8-bit sRGB pixels.
+#[allow(unused_variables)]
+fn encode(
+    format: Format,
+    lossless: bool,
+    px: &Frame<u8>,
+    quality: u8,
+    config: &Config,
+) -> Result<Vec<u8>> {
+    match format {
+        #[cfg(feature = "jpeg")]
+        Format::Jpeg => codec::jpeg::encode(
+            px,
+            &codec::jpeg::EncodeOptions {
+                quality,
+                ..Default::default()
+            },
+        ),
+        #[cfg(feature = "webp")]
+        Format::WebP => codec::webp::encode(
+            px,
+            &codec::webp::EncodeOptions {
+                quality: f32::from(quality),
+                lossless,
+                ..Default::default()
+            },
+        ),
+        #[cfg(feature = "avif")]
+        Format::Avif => codec::avif::encode(
+            px,
+            &codec::avif::EncodeOptions {
+                quality: f32::from(quality),
+                bit_depth: config.image.avif_bit_depth,
+                ..Default::default()
+            },
+        ),
+        #[cfg(feature = "png")]
+        Format::Png => codec::png::encode(&Pixels::U8(px.clone()), &Default::default()),
+        other => Err(Error::EngineMissing {
+            engine: other.name(),
+            install: format!("enable the `{}` feature", other.name()),
+        }),
+    }
+}
+
+/// Decode a probe encode back to 8 bits for scoring.
+#[allow(unused_variables, unreachable_code)]
+fn decode_u8(format: Format, bytes: &[u8], config: &Config) -> Result<Frame<u8>> {
+    let image: codec::Image = match format {
+        #[cfg(feature = "jpeg")]
+        Format::Jpeg => codec::jpeg::decode(bytes, &config.limits)?,
+        #[cfg(feature = "webp")]
+        Format::WebP => codec::webp::decode(bytes, &config.limits)?,
+        #[cfg(feature = "avif")]
+        Format::Avif => codec::avif::decode(bytes, &config.limits)?,
+        other => {
+            return Err(Error::EngineMissing {
+                engine: other.name(),
+                install: format!("enable the `{}` feature", other.name()),
+            });
+        }
+    };
+    match image.pixels {
+        Pixels::U8(f) => Ok(f),
+        Pixels::U16(f) => {
+            let max = (1u32 << f.bit_depth()) - 1;
+            let data = f
+                .as_slice()
+                .iter()
+                .map(|&v| ((u32::from(v) * 255 + max / 2) / max).min(255) as u8)
+                .collect();
+            Frame::from_vec(f.width(), f.height(), f.layout(), data)
+                .map(|g| g.with_color(f.color().clone()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_quantise_keeps_exact_values_and_dithers_between() {
+        let exact: Vec<u16> = (0..64u16).map(|v| v * 4 * 257).collect();
+        let f = Frame::from_vec(8, 8, Layout::Gray, exact.clone())
+            .unwrap()
+            .with_bit_depth(16)
+            .unwrap();
+        for dither in [false, true] {
+            let q = quantise(&f, dither).unwrap();
+            let want: Vec<u8> = exact.iter().map(|v| (v / 257) as u8).collect();
+            assert_eq!(q.as_slice(), &want[..]);
+        }
+        // Halfway between 100 and 101: the dither gives about half of each.
+        let half = Frame::from_vec(8, 8, Layout::Gray, vec![100 * 257 + 128; 64])
+            .unwrap()
+            .with_bit_depth(16)
+            .unwrap();
+        let q = quantise(&half, true).unwrap();
+        let ones = q.as_slice().iter().filter(|&&v| v == 101).count();
+        assert!(q.as_slice().iter().all(|&v| v == 100 || v == 101));
+        assert_eq!(ones, 32);
+        // Alpha is rounded, never dithered.
+        let ga = Frame::from_vec(2, 1, Layout::GrayAlpha, vec![0, 100 * 257 + 200, 0, 7])
+            .unwrap()
+            .with_bit_depth(16)
+            .unwrap();
+        let q = quantise(&ga, true).unwrap();
+        assert_eq!(q.as_slice()[1], 101);
+        assert_eq!(q.as_slice()[3], 0);
+    }
+
+    #[test]
+    fn test_layout_matching() {
+        let rgb = Frame::from_vec(1, 1, Layout::Rgb, vec![255, 255, 255]).unwrap();
+        assert_eq!(
+            match_layout(rgb.clone(), Layout::Gray).unwrap().as_slice(),
+            &[255]
+        );
+        assert_eq!(
+            match_layout(rgb, Layout::Rgba).unwrap().as_slice(),
+            &[255, 255, 255, 255]
+        );
+        let g = Frame::from_vec(1, 1, Layout::GrayAlpha, vec![9, 50]).unwrap();
+        assert_eq!(gray_to_rgb(&g).unwrap().as_slice(), &[9, 9, 9, 50]);
+    }
+
+    #[test]
+    fn test_crop_frame() {
+        let f = Frame::from_vec(3, 2, Layout::Gray, vec![1u8, 2, 3, 4, 5, 6]).unwrap();
+        let c = crop_frame(
+            &f,
+            Crop {
+                x: 1,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.as_slice(), &[2, 3, 5, 6]);
+        assert!(
+            crop_frame(
+                &f,
+                Crop {
+                    x: 2,
+                    y: 0,
+                    width: 2,
+                    height: 1
+                }
+            )
+            .is_err()
+        );
+    }
+}

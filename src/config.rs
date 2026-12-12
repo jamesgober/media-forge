@@ -627,6 +627,8 @@ impl Config {
             "audio_channels" => l.audio_channels = parse_u32(key, v)?,
             "audio_sample_rate" => l.audio_sample_rate = parse_u32(key, v)?,
             "job_memory" => l.job_memory = parse_size(key, v)?,
+            "memory_total" => l.memory_total = parse_size(key, v)?,
+            "queue_jobs" => l.queue_jobs = parse_u32(key, v)?,
             "image_time_ms" => l.image_time_ms = parse_duration_ms(key, v)?,
             "video_time_ms" => l.video_time_ms = parse_duration_ms(key, v)?,
             "audio_time_ms" => l.audio_time_ms = parse_duration_ms(key, v)?,
@@ -799,6 +801,8 @@ impl Config {
             ("limits.image_edge", u64::from(l.image_edge)),
             ("limits.video_bytes", l.video_bytes),
             ("limits.job_memory", l.job_memory),
+            ("limits.memory_total", l.memory_total),
+            ("limits.queue_jobs", u64::from(l.queue_jobs)),
             ("limits.image_time_ms", l.image_time_ms),
             ("limits.video_time_ms", l.video_time_ms),
             ("limits.audio_time_ms", l.audio_time_ms),
@@ -806,6 +810,10 @@ impl Config {
             if value == 0 {
                 p.push(format!("{name} must be above 0"));
             }
+        }
+
+        if l.memory_total < l.job_memory {
+            p.push("limits.memory_total is below limits.job_memory".to_string());
         }
 
         for (name, preset) in &self.presets {

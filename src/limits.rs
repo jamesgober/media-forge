@@ -47,6 +47,13 @@ pub struct Limits {
     pub audio_sample_rate: u32,
     /// Memory budget for one job, in bytes. Default 1 GiB.
     pub job_memory: u64,
+    /// Memory budget for all jobs running under `Forge::submit` at once, in
+    /// bytes: a job starts only when its estimate fits beside the running
+    /// ones. Default 4 GiB.
+    pub memory_total: u64,
+    /// Jobs `Forge::submit` holds waiting at most; past that it answers
+    /// `Busy`. Default 64.
+    pub queue_jobs: u32,
     /// Wall-time limit for one image job, in milliseconds. Default 120 s.
     pub image_time_ms: u64,
     /// Wall-time limit for one video job, in milliseconds. Default 30 min.
@@ -76,6 +83,8 @@ impl Default for Limits {
             audio_channels: 8,
             audio_sample_rate: 192_000,
             job_memory: 1 << 30,
+            memory_total: 4 << 30,
+            queue_jobs: 64,
             image_time_ms: 120_000,
             video_time_ms: 1_800_000,
             audio_time_ms: 600_000,
