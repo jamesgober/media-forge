@@ -482,6 +482,7 @@ impl Ffmpeg {
     /// Run with arguments built by this crate and pass stdout to
     /// `on_chunk` as it arrives, contained under `limits`. `on_chunk`
     /// returns false to stop the process; the result is then `Ok(false)`.
+    #[cfg(feature = "hash")]
     pub(crate) fn read(
         &self,
         args: &[std::ffi::OsString],
@@ -672,12 +673,14 @@ pub(crate) fn run_streaming(
 }
 
 /// Largest piece of stdout handed to a reader at once.
+#[cfg(feature = "hash")]
 const CHUNK: usize = 64 * 1024;
 
 /// Spawn a contained process with stdin closed and pass its stdout to
 /// `on_chunk` in pieces as it arrives (the reader thread waits while the
 /// caller is busy, so memory stays bounded). `on_chunk` returns false to
 /// stop the process early: `Ok(false)`. `Ok(true)` when it ran to the end.
+#[cfg(feature = "hash")]
 pub(crate) fn run_reading(
     engine: &'static str,
     mut cmd: Command,

@@ -29,6 +29,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+#[cfg(feature = "hash")]
 pub mod audio;
 mod bytes;
 pub mod codec;
@@ -71,7 +72,7 @@ pub use config::Config;
 pub use error::{Error, Refusal, Result, StoreFailure};
 pub use font::Font;
 #[cfg(feature = "hash")]
-pub use forge::{Capabilities, Forge, ForgeBuilder, ImageJob, Ticket};
+pub use forge::{AudioJob, Capabilities, Forge, ForgeBuilder, ImageJob, Ticket, VideoJob};
 pub use frame::{Color, Frame, Layout};
 #[cfg(feature = "hash")]
 pub use ids::{Canonical, ContentId, DerivedName, OriginalKey, PIPELINE_VERSION, RecipeId};

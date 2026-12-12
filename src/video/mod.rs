@@ -30,11 +30,14 @@ pub use cmaf::Cmaf;
 pub use plan::{PlannedRendition, VideoCodec, plan_ladder};
 pub use search::{Metric, Quality};
 
+use crate::audio::{Gain, Loudness};
 use crate::config::Config;
 use crate::error::{Error, Refusal, Result};
 use crate::ffmpeg::{Ffmpeg, Probed};
+use crate::ids::{ContentId, OriginalKey};
 use crate::image::ImageOutput;
 use crate::limits::Limits;
+use crate::manifest::{MediaFile, MediaManifest, MediaOriginal, MediaRun, Role};
 use crate::probe::{Probe, probe_file};
 use crate::sniff::MediaKind;
 use crate::sys::ChildLimits;
@@ -64,6 +67,21 @@ pub struct VideoRendition {
     pub crf: u8,
     /// Its sampled quality at that CRF, when `video.per_title` searched it.
     pub quality: Option<Quality>,
+    /// BLAKE3 of the file.
+    pub content: ContentId,
+}
+
+/// The audio track's loudness and the gain applied to it (FR-39).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoAudio {
+    /// The source track's loudness, measured in stereo as delivered.
+    pub source: Loudness,
+    /// The gain applied, dB.
+    pub gain_db: f64,
+    /// Whether the gain reaches `audio.loudness_lufs`.
+    pub target_met: bool,
+    /// The loudness of the largest rendition's audio, measured again.
+    pub delivered: Loudness,
 }
 
 /// A sprite sheet of thumbnails and its WebVTT index.
@@ -110,6 +128,16 @@ pub struct VideoOutput {
     /// The renditions as CMAF with HLS and DASH manifests, in `cmaf/`, for
     /// clips longer than `video.cmaf_over_s`.
     pub cmaf: Option<Cmaf>,
+    /// The audio track's loudness normalization; `None` without audio.
+    pub audio: Option<VideoAudio>,
+    /// SHA-256 of the source file.
+    pub key: OriginalKey,
+    /// Size of the source file in bytes.
+    pub source_bytes: u64,
+    /// The source's duration in milliseconds.
+    pub duration_ms: u64,
+    /// The output folder every path is in.
+    pub dir: PathBuf,
 }
 
 /// Process a video with the default config: the ladder, written to
@@ -120,7 +148,16 @@ pub fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<Vid
 
 /// Process a video with a config.
 pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<VideoOutput> {
-    run(config, input, out_dir, None)
+    run(config, input, out_dir, &Job::default())
+}
+
+/// What a job asks for besides the config.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Job<'a> {
+    /// Burn this mark in.
+    pub(crate) mark: Option<&'a Watermark>,
+    /// Take the poster here instead of choosing a frame.
+    pub(crate) poster_at: Option<u64>,
 }
 
 /// Process a video with a config and burn `mark` into every rendition, the
@@ -134,15 +171,19 @@ pub fn process_watermarked(
     out_dir: &Path,
     mark: &Watermark,
 ) -> Result<VideoOutput> {
-    run(config, input, out_dir, Some(mark))
+    run(
+        config,
+        input,
+        out_dir,
+        &Job {
+            mark: Some(mark),
+            poster_at: None,
+        },
+    )
 }
 
-fn run(
-    config: &Config,
-    input: &Path,
-    out_dir: &Path,
-    mark: Option<&Watermark>,
-) -> Result<VideoOutput> {
+pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> Result<VideoOutput> {
+    let mark = job.mark;
     if mark.is_some() && !cfg!(feature = "png") {
         return Err(Error::unsupported(
             "watermark",
@@ -167,6 +208,9 @@ fn run(
     let probed = ffmpeg.probe(input, deadline.saturating_duration_since(Instant::now()))?;
     check_probed(&probed, limits)?;
     let source_has_audio = probed.audio().is_some();
+    let key = std::fs::File::open(input)
+        .and_then(OriginalKey::of_reader)
+        .map_err(|e| io("hash input", &e))?;
     let hdr = track.is_hdr() || probed.video().is_some_and(|v| v.is_hdr());
 
     let plan = plan_ladder(probe.display_size(), &config.video);
@@ -177,17 +221,42 @@ fn run(
     }
     let need_av1 = plan.iter().any(|r| r.codec == VideoCodec::Av1);
     let encoders = encode::Encoders::check(ffmpeg.capabilities()?, need_av1, hdr)?;
-    let options = encode::Options {
-        hdr_to_sdr: hdr,
-        audio_kbps: source_has_audio.then_some(config.audio.aac_kbps),
-        gop_frames: gop_frames(probed.video().map_or(0, |v| v.frame_rate_milli)),
-        ..encode::Options::default()
-    };
-    std::fs::create_dir_all(out_dir).map_err(|e| io("create output folder", &e))?;
+    if mark.is_some() {
+        ffmpeg.capabilities()?.require(&[], &["overlay"])?;
+    }
     let child = ChildLimits {
         file_bytes: Some(limits.video_bytes.saturating_mul(2)),
         ..ChildLimits::default()
     };
+    // FR-39: the audio track is brought to the same loudness target as
+    // audio files, measured as delivered (stereo).
+    let audio_limits = Limits {
+        audio_duration_ms: limits.audio_duration_ms.max(limits.video_duration_ms),
+        ..limits.clone()
+    };
+    let ceiling = f64::from(config.audio.true_peak_dbtp);
+    let audio_level = if source_has_audio {
+        caps_for_audio(&ffmpeg, config.audio.normalize)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let m = crate::audio::measure(&ffmpeg, input, 2, &audio_limits, left, &child, None)?;
+        let source = m.loudness();
+        let target = f64::from(config.audio.loudness_lufs);
+        let (gain, met) = crate::audio::gain(&source, target, ceiling, config.audio.normalize);
+        let limit = config.audio.normalize == Gain::Bake && source.true_peak_dbtp + gain > ceiling;
+        Some((source, gain, met, limit))
+    } else {
+        None
+    };
+    let options = encode::Options {
+        hdr_to_sdr: hdr,
+        audio_kbps: source_has_audio.then_some(config.audio.aac_kbps),
+        gop_frames: gop_frames(probed.video().map_or(0, |v| v.frame_rate_milli)),
+        audio_gain: audio_level
+            .filter(|l| l.1 != 0.0)
+            .map(|(_, gain, _, limit)| (gain, limit, ceiling)),
+        ..encode::Options::default()
+    };
+    std::fs::create_dir_all(out_dir).map_err(|e| io("create output folder", &e))?;
     let source_ms = probed.duration_ms.max(media.map_or(0, |m| m.duration_ms));
 
     let mut marks = Marks {
@@ -261,6 +330,41 @@ fn run(
         });
     }
 
+    let audio = match audio_level {
+        Some((source, gain_db, target_met, _)) => {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let m = crate::audio::measure(
+                &ffmpeg,
+                &renditions[0].path,
+                2,
+                &audio_limits,
+                left,
+                &child,
+                None,
+            )?;
+            let delivered = m.loudness();
+            let planned = source.integrated_lufs + gain_db;
+            if source.integrated_lufs.is_finite()
+                && (delivered.integrated_lufs - planned).abs() > crate::audio::CHECK_LU
+            {
+                return Err(Error::engine(
+                    "ffmpeg",
+                    format!(
+                        "rendition audio measured {:.1} LUFS, planned {planned:.1}",
+                        delivered.integrated_lufs
+                    ),
+                ));
+            }
+            Some(VideoAudio {
+                source,
+                gain_db,
+                target_met,
+                delivered,
+            })
+        }
+        None => None,
+    };
+
     let cmaf = if source_ms > u64::from(config.video.cmaf_over_s) * 1000 {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -287,7 +391,10 @@ fn run(
             Ok(d)
         }
     };
-    let poster_ms = frames::poster_time(&ffmpeg, input, source_ms, display, hdr, left()?)?;
+    let poster_ms = match job.poster_at {
+        Some(ms) => ms.min(source_ms.saturating_sub(1)),
+        None => frames::poster_time(&ffmpeg, input, source_ms, display, hdr, left()?)?,
+    };
     let poster = poster(
         config,
         &ffmpeg,
@@ -358,7 +465,98 @@ fn run(
         preview,
         sprite,
         cmaf,
+        audio,
+        key,
+        source_bytes: std::fs::metadata(input)
+            .map_err(|e| io("read input size", &e))?
+            .len(),
+        duration_ms: source_ms,
+        dir: out_dir.to_path_buf(),
     })
+}
+
+impl VideoOutput {
+    /// Every file this run wrote, with content ids, as a [`MediaManifest`]
+    /// with paths relative to [`VideoOutput::dir`]. Files without a stored
+    /// id (sprite, CMAF) are hashed now.
+    pub fn manifest(&self) -> Result<MediaManifest> {
+        let dir = &self.dir;
+        let mut files = Vec::new();
+        let video = |r: &VideoRendition, role| -> Result<MediaFile> {
+            Ok(MediaFile {
+                codec: Some(r.codec.name().to_string()),
+                width: r.width,
+                height: r.height,
+                duration_ms: r.duration_ms,
+                bit_rate: r.bit_rate,
+                score: r.quality.map(|q| q.score),
+                ..MediaFile::at(dir, &r.path, role, Some(r.content))?
+            })
+        };
+        for r in &self.renditions {
+            files.push(video(r, Role::Rendition)?);
+        }
+        if let Some(p) = &self.preview {
+            files.push(video(p, Role::Preview)?);
+        }
+        if let Some(poster) = &self.poster {
+            for r in &poster.renditions {
+                let path = dir.join("poster").join(r.file_name());
+                files.push(MediaFile {
+                    codec: Some(r.format.name().to_string()),
+                    width: r.width,
+                    height: r.height,
+                    score: r.score,
+                    ..MediaFile::at(dir, &path, Role::Poster, Some(r.content))?
+                });
+            }
+        }
+        if let Some(s) = &self.sprite {
+            files.push(MediaFile {
+                codec: Some("jpeg".to_string()),
+                width: s.width,
+                height: s.height,
+                ..MediaFile::at(dir, &s.path, Role::Sprite, None)?
+            });
+            files.push(MediaFile::at(dir, &s.vtt_path, Role::SpriteIndex, None)?);
+        }
+        if let Some(c) = &self.cmaf {
+            let mut names: Vec<PathBuf> = std::fs::read_dir(&c.dir)
+                .map_err(|e| io("list cmaf folder", &e))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_file())
+                .collect();
+            names.sort();
+            for p in names {
+                files.push(MediaFile::at(dir, &p, Role::Stream, None)?);
+            }
+        }
+        let (width, height) = self.probe.display_size();
+        let m = MediaManifest {
+            pipeline: crate::ids::PIPELINE_VERSION,
+            run: MediaRun::Video,
+            original: MediaOriginal {
+                key: self.key.clone(),
+                format: self.probe.format,
+                bytes: self.source_bytes,
+                duration_ms: self.duration_ms,
+                width,
+                height,
+            },
+            files,
+        };
+        m.validate()?;
+        Ok(m)
+    }
+}
+
+/// What the audio normalization needs from the build.
+fn caps_for_audio(ffmpeg: &Ffmpeg, mode: Gain) -> Result<()> {
+    let filters: &[&str] = match mode {
+        Gain::Tag => &["volume"],
+        Gain::Bake => &["volume", "aresample", "alimiter"],
+    };
+    ffmpeg.capabilities()?.require(&[], filters)
 }
 
 /// The name the poster's mark goes by in the image pipeline.
@@ -604,6 +802,9 @@ fn verify(
         duration_ms: p.duration_ms,
         crf: 0,
         quality: None,
+        content: std::fs::File::open(path)
+            .and_then(ContentId::of_reader)
+            .map_err(|e| io("hash output", &e))?,
     })
 }
 

@@ -4,10 +4,12 @@
 //! want worker threads.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::config::{Config, valid_preset};
+use crate::audio::{AudioClass, AudioOutput, Gain};
+use crate::config::{AudioConfig, Config, Rung, VideoConfig, valid_preset};
 use crate::error::{Error, Result};
 use crate::ids::{OriginalKey, RecipeId};
 use crate::image::{self, ImageOutput, Original, Rendition};
@@ -17,6 +19,7 @@ use crate::plan::{self, Plan, Request, Source};
 use crate::probe::Probe;
 use crate::sniff::{Format, check_declared};
 use crate::store::Store;
+use crate::video::VideoOutput;
 use crate::watermark::Watermark;
 
 /// Builder for [`Forge`].
@@ -217,6 +220,39 @@ impl Forge {
         }
     }
 
+    /// A video job on the file at `input`. Video is read from a path (it
+    /// can be gigabytes) and never stored by the forge; the host keeps the
+    /// output folder.
+    #[must_use]
+    pub fn video(&self, input: impl AsRef<Path>) -> VideoJob {
+        VideoJob {
+            forge: self.clone(),
+            input: input.as_ref().to_path_buf(),
+            config: self.inner.config.video.clone(),
+            preset: None,
+            mark: None,
+            poster_at: None,
+        }
+    }
+
+    /// An audio job on the file at `input`.
+    #[must_use]
+    pub fn audio(&self, input: impl AsRef<Path>) -> AudioJob {
+        AudioJob {
+            forge: self.clone(),
+            input: input.as_ref().to_path_buf(),
+            config: self.inner.config.audio.clone(),
+        }
+    }
+
+    /// The registered mark `name`, or `invalid_argument` naming it.
+    fn mark(&self, name: &str) -> Result<&Watermark> {
+        self.inner
+            .marks
+            .get(name)
+            .ok_or_else(|| Error::invalid("watermark", format!("{name:?} is not registered")))
+    }
+
     /// The renditions a job with `preset` would make, from the probe alone.
     /// Whether the image is a graphic is known only after decoding, so the
     /// run may choose lossless formats where this plan shows lossy ones.
@@ -390,6 +426,141 @@ impl Forge {
             store.put_manifest(original.key(), m.to_json()?.as_bytes())?;
         }
         Ok(out)
+    }
+}
+
+/// One video job: overrides of `config.video` for this run. Built by
+/// [`Forge::video`].
+#[derive(Debug, Clone)]
+pub struct VideoJob {
+    forge: Forge,
+    input: PathBuf,
+    config: VideoConfig,
+    preset: Option<String>,
+    mark: Option<String>,
+    poster_at: Option<u64>,
+}
+
+impl VideoJob {
+    /// A configured preset. For video a preset carries its watermark; its
+    /// image settings (widths, crops, formats) do not apply.
+    #[must_use]
+    pub fn preset(mut self, name: &str) -> Self {
+        self.preset = Some(name.to_string());
+        self
+    }
+
+    /// The largest delivered size, by long edge.
+    #[must_use]
+    pub fn max_size(mut self, width: u32, height: u32) -> Self {
+        self.config.max_width = width;
+        self.config.max_height = height;
+        self
+    }
+
+    /// The rungs, largest first, in place of `video.ladder`.
+    #[must_use]
+    pub fn ladder(mut self, rungs: &[Rung]) -> Self {
+        self.config.ladder = rungs.to_vec();
+        self
+    }
+
+    /// Take the poster at this time instead of choosing the best frame.
+    /// A time past the end takes the last frame.
+    #[must_use]
+    pub fn poster_at(mut self, ms: u64) -> Self {
+        self.poster_at = Some(ms);
+        self
+    }
+
+    /// No preview clip.
+    #[must_use]
+    pub fn no_preview(mut self) -> Self {
+        self.config.preview_s = 0;
+        self
+    }
+
+    /// Burn in the registered mark `name`, over any the preset names.
+    #[must_use]
+    pub fn watermark(mut self, name: &str) -> Self {
+        self.mark = Some(name.to_string());
+        self
+    }
+
+    /// Run the job, writing into `out_dir`. Refuses an unknown preset or
+    /// mark and a config the overrides made invalid before any work.
+    pub fn run(self, out_dir: impl AsRef<Path>) -> Result<VideoOutput> {
+        let f = &self.forge;
+        let mut config = f.inner.config.clone();
+        config.video = self.config;
+        config.validate()?;
+        let preset_mark = match &self.preset {
+            Some(p) => match config.presets.get(p) {
+                Some(p) => p.watermark.clone(),
+                None => return Err(Error::invalid("preset", format!("{p:?} is not configured"))),
+            },
+            None => None,
+        };
+        let mark = match self.mark.or(preset_mark) {
+            Some(name) => Some(f.mark(&name)?),
+            None => None,
+        };
+        crate::video::run(
+            &config,
+            &self.input,
+            out_dir.as_ref(),
+            &crate::video::Job {
+                mark,
+                poster_at: self.poster_at,
+            },
+        )
+    }
+}
+
+/// One audio job: overrides of `config.audio` for this run. Built by
+/// [`Forge::audio`].
+#[derive(Debug, Clone)]
+pub struct AudioJob {
+    forge: Forge,
+    input: PathBuf,
+    config: AudioConfig,
+}
+
+impl AudioJob {
+    /// Speech: the voice bit rate and Opus's speech mode, without detection.
+    #[must_use]
+    pub fn voice(mut self) -> Self {
+        self.config.class = Some(AudioClass::Voice);
+        self
+    }
+
+    /// Music, without detection.
+    #[must_use]
+    pub fn music(mut self) -> Self {
+        self.config.class = Some(AudioClass::Music);
+        self
+    }
+
+    /// How the loudness gain is applied.
+    #[must_use]
+    pub fn normalize(mut self, gain: Gain) -> Self {
+        self.config.normalize = gain;
+        self
+    }
+
+    /// No waveform JSON.
+    #[must_use]
+    pub fn no_waveform(mut self) -> Self {
+        self.config.waveform = false;
+        self
+    }
+
+    /// Run the job, writing into `out_dir`.
+    pub fn run(self, out_dir: impl AsRef<Path>) -> Result<AudioOutput> {
+        let mut config = self.forge.inner.config.clone();
+        config.audio = self.config;
+        config.validate()?;
+        crate::audio::process_with(&config, &self.input, out_dir.as_ref())
     }
 }
 

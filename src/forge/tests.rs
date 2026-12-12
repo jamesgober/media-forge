@@ -285,6 +285,120 @@ fn test_memory_admission_runs_jobs_one_at_a_time() {
 }
 
 #[test]
+fn test_video_and_audio_jobs_refuse_unknown_names_first() {
+    let mut c = config();
+    c.set_all([("presets.listing.watermark", "logo")]).unwrap();
+    let forge = Forge::builder(c).watermark("logo", logo()).build().unwrap();
+    let dir = std::env::temp_dir().join(format!("mf-forge-jobs-{}", std::process::id()));
+    let missing = dir.join("missing.mp4");
+    let code = |r: Result<crate::video::VideoOutput>| r.unwrap_err().code();
+    assert_eq!(
+        code(forge.video(&missing).preset("nope").run(&dir)),
+        "invalid_argument"
+    );
+    assert_eq!(
+        code(forge.video(&missing).watermark("nope").run(&dir)),
+        "invalid_argument"
+    );
+    // A ladder override is checked like the config.
+    assert!(matches!(
+        forge
+            .video(&missing)
+            .ladder(&[crate::config::Rung {
+                height: 0,
+                h264_kbps: 0
+            }])
+            .run(&dir),
+        Err(Error::Config(_))
+    ));
+    assert!(!dir.exists(), "nothing written before the checks");
+}
+
+fn ffmpeg_ok() -> bool {
+    let ok = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        assert!(
+            std::env::var_os("MEDIA_FORGE_REQUIRE_FFMPEG").is_none(),
+            "ffmpeg required"
+        );
+    }
+    ok
+}
+
+#[test]
+fn test_video_and_audio_jobs_run() {
+    if !ffmpeg_ok() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mf-forge-media-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.mp4");
+    let o = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000"])
+        .args(["-t", "2", "-c:v", "libx264", "-c:a", "aac"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let mut c = config();
+    c.set_all([
+        ("video.per_title", "false"),
+        ("video.av1_rungs", "0"),
+        ("video.sprite_every_s", "0"),
+        ("presets.listing.watermark", "logo"),
+    ])
+    .unwrap();
+    let forge = Forge::builder(c).watermark("logo", logo()).build().unwrap();
+    let out = forge
+        .video(&src)
+        .preset("listing")
+        .max_size(320, 180)
+        .ladder(&[crate::config::Rung {
+            height: 180,
+            h264_kbps: 800,
+        }])
+        .poster_at(700)
+        .no_preview()
+        .run(dir.join("video"))
+        .unwrap();
+    assert_eq!(out.poster_ms, 700);
+    assert!(out.preview.is_none());
+    assert_eq!(out.renditions.len(), 1);
+    assert!(out.audio.is_some_and(|a| a.target_met));
+    let m = out.manifest().unwrap();
+    assert_eq!(
+        m.files.len(),
+        1 + out.poster.as_ref().map_or(0, |p| p.renditions.len())
+    );
+
+    let wav = dir.join("talk.wav");
+    let o = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "sine=f=220:duration=3,volume=0.1"])
+        .arg(&wav)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let a = forge
+        .audio(&wav)
+        .voice()
+        .normalize(crate::audio::Gain::Bake)
+        .no_waveform()
+        .run(dir.join("audio"))
+        .unwrap();
+    assert_eq!(a.class, crate::audio::AudioClass::Voice);
+    assert!(a.waveform.is_none());
+    assert_eq!(a.manifest().unwrap().files.len(), a.renditions.len());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn test_capabilities() {
     let forge = Forge::new(config()).unwrap();
     let caps = forge.capabilities();

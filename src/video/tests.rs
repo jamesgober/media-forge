@@ -5,6 +5,7 @@ use super::frames::{fit, score};
 use super::sprite::{sprite_interval, tile, vtt};
 use super::*;
 use crate::config::{Rung, VideoConfig};
+use crate::manifest::Role;
 
 fn ladder(cfg: &VideoConfig, display: (u32, u32)) -> Vec<(u32, u32, &'static str, u32)> {
     plan_ladder(display, cfg)
@@ -356,6 +357,40 @@ fn test_process_rotated_hdr_clip() {
         for bad in [&b"DATE-TIME"[..], b"Lavf", b"51.5074"] {
             assert!(!b.windows(bad.len()).any(|w| w == bad), "{}", p.display());
         }
+    }
+    // FR-39: the audio track measured and brought to the target.
+    let a = out.audio.expect("audio");
+    assert!(a.target_met, "{a:?}");
+    let target = f64::from(config.audio.loudness_lufs);
+    assert!((a.delivered.integrated_lufs - target).abs() < 1.0, "{a:?}");
+    assert!((a.source.integrated_lufs + a.gain_db - target).abs() < 0.02);
+    // The manifest: every file once, ids that match the bytes, paths
+    // inside the folder, and it reads back the same.
+    assert_eq!(
+        out.key,
+        crate::OriginalKey::of(&std::fs::read(&src).unwrap())
+    );
+    let m = out.manifest().unwrap();
+    let back = crate::manifest::MediaManifest::from_json(m.to_json().unwrap().as_bytes()).unwrap();
+    assert_eq!(back, m);
+    assert_eq!(m.original.duration_ms, out.duration_ms);
+    assert_eq!((m.original.width, m.original.height), (360, 640));
+    let count = |role| m.files.iter().filter(|f| f.role == role).count();
+    assert_eq!(count(Role::Rendition), 3);
+    assert_eq!(count(Role::Preview), 1);
+    assert_eq!(
+        count(Role::Stream),
+        std::fs::read_dir(&cmaf.dir).unwrap().count()
+    );
+    for f in &m.files {
+        let bytes = std::fs::read(out_dir.join(&f.path)).unwrap();
+        assert_eq!(
+            f.content,
+            crate::ContentId::of(&bytes).to_hex(),
+            "{}",
+            f.path
+        );
+        assert_eq!(f.bytes, bytes.len() as u64);
     }
     // Per-title: every rendition searched and at its VMAF target (or
     // SSIMULACRA2 without libvmaf).

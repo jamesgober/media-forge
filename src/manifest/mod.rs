@@ -7,6 +7,7 @@
 //! malformed value is refused, never guessed at.
 
 mod json;
+mod media;
 
 use crate::error::{Error, Result};
 use crate::ids::{DerivedName, OriginalKey};
@@ -14,6 +15,9 @@ use crate::plan::Planned;
 use crate::sniff::Format;
 
 use json::Value;
+pub use media::{
+    MAX_FILES, MEDIA_MANIFEST_VERSION, MediaFile, MediaManifest, MediaOriginal, MediaRun, Role,
+};
 
 /// Version of the manifest's JSON shape.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -382,6 +386,17 @@ impl Fields {
                 .parse()
                 .map_err(|_| Error::corrupt("manifest: expected a whole number")),
             _ => Err(Error::corrupt("manifest: expected a number")),
+        }
+    }
+
+    fn opt_u64(&mut self, key: &str) -> Result<Option<u64>> {
+        match self.opt(key) {
+            None => Ok(None),
+            Some(Value::Number(n)) => n
+                .parse()
+                .map(Some)
+                .map_err(|_| Error::corrupt("manifest: expected a whole number")),
+            Some(_) => Err(Error::corrupt("manifest: expected a number")),
         }
     }
 

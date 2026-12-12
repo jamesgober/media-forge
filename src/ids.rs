@@ -30,6 +30,15 @@ impl OriginalKey {
         OriginalKey(hex(&crypt_io::hash::sha256(bytes)))
     }
 
+    /// The key of everything `r` reads (a file of any size, read in pieces).
+    pub fn of_reader(mut r: impl std::io::Read) -> std::io::Result<Self> {
+        let mut h = crypt_io::hash::Sha256Hasher::new();
+        read_all(&mut r, |b| {
+            h.update(b);
+        })?;
+        Ok(OriginalKey(hex(&h.finalize())))
+    }
+
     /// Accept a key given by a host, refusing anything that is not exactly 64
     /// lowercase hex characters.
     pub fn parse(text: &str) -> Result<Self> {
@@ -75,10 +84,56 @@ impl ContentId {
         ContentId(crypt_io::hash::blake3(bytes))
     }
 
+    /// The content id of everything `r` reads, in pieces.
+    pub fn of_reader(mut r: impl std::io::Read) -> std::io::Result<Self> {
+        let mut h = crypt_io::hash::Blake3Hasher::new();
+        read_all(&mut r, |b| {
+            h.update(b);
+        })?;
+        Ok(ContentId(h.finalize()))
+    }
+
+    /// Accept 64 lowercase hex characters.
+    pub fn parse(text: &str) -> Result<Self> {
+        let b = text.as_bytes();
+        if b.len() != 64
+            || !b
+                .iter()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+        {
+            return Err(StoreFailure::BadKey.into());
+        }
+        let nib = |c: u8| {
+            if c.is_ascii_digit() {
+                c - b'0'
+            } else {
+                c - b'a' + 10
+            }
+        };
+        let mut out = [0u8; 32];
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = nib(b[2 * i]) << 4 | nib(b[2 * i + 1]);
+        }
+        Ok(ContentId(out))
+    }
+
     /// Lowercase hex, 64 characters.
     #[must_use]
     pub fn to_hex(&self) -> String {
         hex(&self.0)
+    }
+}
+
+/// Feed `f` everything `r` reads, 256 KiB at a time.
+fn read_all(r: &mut impl std::io::Read, mut f: impl FnMut(&[u8])) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => f(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -289,6 +344,20 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_streamed_ids_match_whole_ids() {
+        let data: Vec<u8> = (0..700_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        assert_eq!(
+            OriginalKey::of_reader(&data[..]).unwrap(),
+            OriginalKey::of(&data)
+        );
+        let c = ContentId::of_reader(&data[..]).unwrap();
+        assert_eq!(c, ContentId::of(&data));
+        assert_eq!(ContentId::parse(&c.to_hex()).unwrap(), c);
+        assert!(ContentId::parse(&c.to_hex().to_uppercase()).is_err());
+        assert!(ContentId::parse(&c.to_hex()[1..]).is_err());
+    }
 
     #[test]
     fn test_original_key_sha256_and_parse() {

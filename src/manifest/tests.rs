@@ -138,3 +138,94 @@ fn test_hostile_input_never_panics() {
     }
     assert!(Manifest::from_json(&vec![b' '; json::MAX_BYTES + 1]).is_err());
 }
+
+fn media() -> MediaManifest {
+    let c = crate::ContentId::of(b"x").to_hex();
+    let file = |role, path: &str| MediaFile {
+        role,
+        path: path.to_string(),
+        content: c.clone(),
+        bytes: 1,
+        codec: None,
+        width: 0,
+        height: 0,
+        duration_ms: 0,
+        bit_rate: 0,
+        score: None,
+        lufs: None,
+    };
+    MediaManifest {
+        pipeline: 1,
+        run: MediaRun::Video,
+        original: MediaOriginal {
+            key: OriginalKey::of(b"clip"),
+            format: Format::Mp4,
+            bytes: 10,
+            duration_ms: 2_000,
+            width: 640,
+            height: 360,
+        },
+        files: vec![
+            MediaFile {
+                codec: Some("h264".into()),
+                width: 640,
+                height: 360,
+                duration_ms: 2_000,
+                bit_rate: 900_000,
+                score: Some(93.5),
+                ..file(Role::Rendition, "360p.h264.mp4")
+            },
+            file(Role::Stream, "cmaf/master.m3u8"),
+            MediaFile {
+                lufs: Some(-16.1),
+                ..file(Role::Audio, "audio.opus.webm")
+            },
+        ],
+    }
+}
+
+#[test]
+fn test_media_manifest_round_trip() {
+    let m = media();
+    let text = m.to_json().unwrap();
+    assert!(text.starts_with("{\n  \"media_manifest\": 1,"), "{text}");
+    assert_eq!(MediaManifest::from_json(text.as_bytes()).unwrap(), m);
+    let mut a = m.clone();
+    a.run = MediaRun::Audio;
+    a.files.clear();
+    assert_eq!(
+        MediaManifest::from_json(a.to_json().unwrap().as_bytes()).unwrap(),
+        a
+    );
+}
+
+#[test]
+fn test_media_manifest_is_strict() {
+    let text = media().to_json().unwrap();
+    for (from, to) in [
+        ("\"media_manifest\": 1", "\"media_manifest\": 2"),
+        ("\"run\": \"video\"", "\"run\": \"image\""),
+        ("\"role\": \"stream\"", "\"role\": \"other\""),
+        ("\"bytes\": 1,", "\"bytes\": 1, \"extra\": 1,"),
+        ("cmaf/master.m3u8", "../master.m3u8"),
+        ("cmaf/master.m3u8", "/etc/passwd"),
+        ("cmaf/master.m3u8", "cmaf\\\\master.m3u8"),
+        ("cmaf/master.m3u8", "C:/x"),
+        ("cmaf/master.m3u8", "cmaf//m"),
+        ("\"codec\": \"h264\"", "\"codec\": \"h 264\""),
+        ("\"width\": 640,", "\"width\": 99999999999,"),
+    ] {
+        assert!(text.contains(from), "{from}");
+        let bad = text.replacen(from, to, 1);
+        assert!(MediaManifest::from_json(bad.as_bytes()).is_err(), "{to}");
+    }
+    let mut m = media();
+    m.files[0].content = "nothex".into();
+    assert!(m.to_json().is_err());
+    m = media();
+    m.files[0].score = Some(f32::NAN);
+    assert!(m.to_json().is_err());
+    for n in (0..text.len()).step_by(7) {
+        assert!(MediaManifest::from_json(&text.as_bytes()[..n]).is_err());
+    }
+}

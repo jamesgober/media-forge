@@ -72,6 +72,20 @@
   (`bake`); voice or music bitrates (`audio.class`). The length limit is
   counted on the decoded samples (D-038). Attack tests for hostile
   lengths, channel counts, paths and tags, and the wall-time limit.
+- `Forge::video(path)` and `Forge::audio(path)` with `VideoJob` (preset
+  watermark, max size, ladder, poster time, no preview, watermark) and
+  `AudioJob` (voice or music, gain mode, no waveform); unknown names and
+  invalid overrides are refused before any work.
+- Audio in video renditions is normalized to `audio.loudness_lufs` like
+  audio files (FR-39) and measured again; `VideoOutput::audio`.
+- Media manifest: `VideoOutput::manifest()` and `AudioOutput::manifest()`
+  give a `MediaManifest` of every file with its role, relative path and
+  BLAKE3 content id; strict JSON reading refuses unsafe paths (D-039).
+  `OriginalKey::of_reader`, `ContentId::of_reader` and `ContentId::parse`
+  hash files of any size in pieces.
+- `docs/DEPLOYMENT.md`: the ffmpeg version, build flags and components
+  each pipeline needs, and what happens without libvmaf.
+- Video watermarks check that ffmpeg has the `overlay` filter first.
 - Per-title video quality (`video.per_title`, `video.vmaf_target`): each
   rendition's CRF searched on sampled segments, by VMAF when ffmpeg has
   libvmaf and by our SSIMULACRA2 otherwise, recorded on the rendition.

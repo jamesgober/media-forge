@@ -386,7 +386,7 @@ fn test_process_gain_mode() {
         assert!((i + 16.0).abs() < 1.0, "{} {i}", r.codec.name());
     }
     assert_eq!(out.renditions[0].codec, AudioCodec::Opus);
-    let master = out.master.unwrap();
+    let master = out.master.clone().unwrap();
     assert_eq!(
         (master.codec, master.sample_rate, master.channels),
         (AudioCodec::Flac, 44_100, 2)
@@ -394,7 +394,7 @@ fn test_process_gain_mode() {
     // The master keeps the source's level.
     let (i, _, _) = ebur128(&master.path);
     assert!((i - out.loudness.integrated_lufs).abs() < 0.3, "{i}");
-    let json = std::fs::read_to_string(out.waveform.unwrap()).unwrap();
+    let json = std::fs::read_to_string(out.waveform.as_ref().unwrap()).unwrap();
     assert!(json.starts_with("{\"version\":2,") && json.contains("\"length\":600,"));
     assert_eq!(
         names(&out_dir),
@@ -405,6 +405,26 @@ fn test_process_gain_mode() {
             "waveform.json"
         ]
     );
+    // The manifest lists the four files with ids of the bytes as kept
+    // (the Opus header gain included).
+    let m = out.manifest().unwrap();
+    let back = crate::manifest::MediaManifest::from_json(m.to_json().unwrap().as_bytes()).unwrap();
+    assert_eq!(back, m);
+    assert_eq!(m.files.len(), 4);
+    assert_eq!(
+        m.original.key,
+        crate::OriginalKey::of(&std::fs::read(&src).unwrap())
+    );
+    assert!((5_900..=6_100).contains(&m.original.duration_ms), "{m:?}");
+    for f in &m.files {
+        let bytes = std::fs::read(out_dir.join(&f.path)).unwrap();
+        assert_eq!(
+            f.content,
+            crate::ContentId::of(&bytes).to_hex(),
+            "{}",
+            f.path
+        );
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 

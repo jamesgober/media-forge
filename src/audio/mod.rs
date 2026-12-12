@@ -30,7 +30,9 @@ pub use loudness::{Loudness, Meter};
 use crate::config::Config;
 use crate::error::{Error, Refusal, Result};
 use crate::ffmpeg::{Ffmpeg, Probed, file_arg};
+use crate::ids::{ContentId, OriginalKey};
 use crate::limits::Limits;
+use crate::manifest::{MediaFile, MediaManifest, MediaOriginal, MediaRun, Role};
 use crate::probe::{Probe, probe_file};
 use crate::sniff::MediaKind;
 use crate::sys::ChildLimits;
@@ -39,7 +41,7 @@ use crate::sys::ChildLimits;
 pub const MAX_GAIN_DB: f64 = 60.0;
 
 /// How far an output's measured loudness may be from what was planned.
-const CHECK_LU: f64 = 1.0;
+pub(crate) const CHECK_LU: f64 = 1.0;
 
 /// An audio codec of an output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,8 @@ pub struct AudioRendition {
     /// Its loudness as decoded (header gain applied). `None` for the
     /// master, which is the source's samples.
     pub loudness: Option<Loudness>,
+    /// BLAKE3 of the file, as it was kept.
+    pub content: ContentId,
 }
 
 /// What an audio run produced.
@@ -122,6 +126,58 @@ pub struct AudioOutput {
     pub master: Option<AudioRendition>,
     /// The waveform JSON, when configured.
     pub waveform: Option<PathBuf>,
+    /// SHA-256 of the source file.
+    pub key: OriginalKey,
+    /// Size of the source file in bytes.
+    pub source_bytes: u64,
+    /// The source's duration in milliseconds, from its decoded samples.
+    pub duration_ms: u64,
+    /// The output folder every path is in.
+    pub dir: PathBuf,
+}
+
+impl AudioOutput {
+    /// Every file this run wrote, with content ids, as a [`MediaManifest`]
+    /// with paths relative to [`AudioOutput::dir`].
+    pub fn manifest(&self) -> Result<MediaManifest> {
+        let dir = &self.dir;
+        let mut files = Vec::new();
+        for (r, role) in self
+            .renditions
+            .iter()
+            .map(|r| (r, Role::Audio))
+            .chain(self.master.iter().map(|r| (r, Role::Master)))
+        {
+            files.push(MediaFile {
+                codec: Some(r.codec.name().to_string()),
+                duration_ms: r.duration_ms,
+                bit_rate: r.bit_rate,
+                lufs: r
+                    .loudness
+                    .map(|l| l.integrated_lufs as f32)
+                    .filter(|v| v.is_finite()),
+                ..MediaFile::at(dir, &r.path, role, Some(r.content))?
+            });
+        }
+        if let Some(w) = &self.waveform {
+            files.push(MediaFile::at(dir, w, Role::Waveform, None)?);
+        }
+        let m = MediaManifest {
+            pipeline: crate::ids::PIPELINE_VERSION,
+            run: MediaRun::Audio,
+            original: MediaOriginal {
+                key: self.key.clone(),
+                format: self.probe.format,
+                bytes: self.source_bytes,
+                duration_ms: self.duration_ms,
+                width: 0,
+                height: 0,
+            },
+            files,
+        };
+        m.validate()?;
+        Ok(m)
+    }
 }
 
 /// Process audio with the default config.
@@ -143,6 +199,9 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
     }
     let ffmpeg = Ffmpeg::find(config.video.ffmpeg.as_deref())?;
     let deadline = started + Duration::from_millis(limits.audio_time_ms);
+    let key = std::fs::File::open(input)
+        .and_then(OriginalKey::of_reader)
+        .map_err(|e| io("hash input", &e))?;
     let left = || {
         let d = deadline.saturating_duration_since(Instant::now());
         if d.is_zero() {
@@ -186,6 +245,7 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
         peaks.as_mut(),
     )?;
     let source = meter.loudness();
+    let frames = meter.frames();
     let class = a.class.unwrap_or(if meter.speech_like() {
         AudioClass::Voice
     } else {
@@ -251,8 +311,16 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
                 return Err(e);
             }
         };
+        // Hashed after the header gain is written, as kept.
+        let content = std::fs::File::open(&part)
+            .and_then(ContentId::of_reader)
+            .map_err(|e| io("hash output", &e))?;
         std::fs::rename(&part, &path).map_err(|e| io("rename output", &e))?;
-        let out = AudioRendition { path, ..out };
+        let out = AudioRendition {
+            path,
+            content,
+            ..out
+        };
         if codec == AudioCodec::Flac {
             master = Some(out);
         } else {
@@ -280,6 +348,12 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
         renditions,
         master,
         waveform,
+        key,
+        source_bytes: std::fs::metadata(input)
+            .map_err(|e| io("read input size", &e))?
+            .len(),
+        duration_ms: frames * 1000 / u64::from(loudness::RATE),
+        dir: out_dir.to_path_buf(),
     })
 }
 
@@ -299,7 +373,7 @@ pub fn loudness(samples: &[f32], rate: u32, channels: usize) -> Result<Loudness>
 }
 
 /// The gain to `target` and whether it gets there. Silence gets none.
-fn gain(source: &Loudness, target: f64, ceiling: f64, mode: Gain) -> (f64, bool) {
+pub(crate) fn gain(source: &Loudness, target: f64, ceiling: f64, mode: Gain) -> (f64, bool) {
     if !source.integrated_lufs.is_finite() {
         return (0.0, false);
     }
@@ -326,19 +400,26 @@ fn filter(
         // its header.
         (AudioCodec::Flac, _) | (AudioCodec::Opus, Gain::Tag) => None,
         (AudioCodec::Aac, Gain::Tag) => (gain_db != 0.0).then(|| format!("volume={gain_db:.2}dB")),
-        (_, Gain::Bake) => {
-            let volume = format!("volume={gain_db:.2}dB");
-            if source.true_peak_dbtp + gain_db <= ceiling {
-                return Some(volume);
-            }
-            // Limit at four times the rate, half a dB under the ceiling,
-            // so peaks between samples are caught too.
-            let limit = 10f64.powf((ceiling - 0.5) / 20.0).max(0.0625);
-            Some(format!(
-                "{volume},aresample=192000,alimiter=limit={limit:.5}:attack=5:release=50:level=0,aresample=48000"
-            ))
-        }
+        (_, Gain::Bake) => Some(gain_filter(
+            gain_db,
+            source.true_peak_dbtp + gain_db > ceiling,
+            ceiling,
+        )),
     }
+}
+
+/// The filter applying `gain_db`, with a limiter when `limit`: at four
+/// times the rate, half a dB under `ceiling`, so peaks between samples are
+/// caught too.
+pub(crate) fn gain_filter(gain_db: f64, limit: bool, ceiling: f64) -> String {
+    let volume = format!("volume={gain_db:.2}dB");
+    if !limit {
+        return volume;
+    }
+    let lin = 10f64.powf((ceiling - 0.5) / 20.0).max(0.0625);
+    format!(
+        "{volume},aresample=192000,alimiter=limit={lin:.5}:attack=5:release=50:level=0,aresample=48000"
+    )
 }
 
 fn encode_args(
@@ -391,7 +472,7 @@ fn encode_args(
 /// Decode `input`'s first audio track to `channels` at 48 kHz and measure
 /// it (and fill `peaks`). Refuses sound longer than the limit, counted
 /// from the samples themselves.
-fn measure(
+pub(crate) fn measure(
     ffmpeg: &Ffmpeg,
     input: &Path,
     channels: u32,
@@ -556,6 +637,7 @@ fn check_output(
         sample_rate: s.sample_rate,
         channels: s.channels,
         loudness: None,
+        content: ContentId::of(&[]),
     })
 }
 

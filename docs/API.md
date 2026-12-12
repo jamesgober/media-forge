@@ -331,8 +331,8 @@ let out = forge.video("upload.mov").preset("listing").watermark("logo").run("out
 
 | Item | Notes |
 |---|---|
-| `VideoJob` | `.preset`, `.max_size(w, h)`, `.ladder(&[Rung])`, `.poster_at(ms)`, `.no_preview()`, `.watermark(name)`, `.run(out_dir) -> Result<VideoOutput>` |
-| `VideoOutput` | **(in)** `probe`, `renditions` (`VideoRendition`: path, codec, width, height, short edge, bytes, bit rate, duration, CRF, `quality: Option<Quality>` with metric, score, target and whether it was met), `poster: Option<ImageOutput>` with `poster_ms`, `preview: Option<VideoRendition>`, `sprite: Option<Sprite>` (sheet and WebVTT paths, sizes, count, interval), `cmaf: Option<Cmaf>` (folder, `master.m3u8`, `manifest.mpd`, variants, segments; clips over `video.cmaf_over_s`); to come: content id, `manifest()` |
+| `VideoJob` **(in)** | `.preset`, `.max_size(w, h)`, `.ladder(&[Rung])`, `.poster_at(ms)`, `.no_preview()`, `.watermark(name)`, `.run(out_dir) -> Result<VideoOutput>`. For video a preset carries its watermark; `.watermark` overrides it. An unknown preset or mark, or overrides that make the config invalid, are refused before anything is read or written |
+| `VideoOutput` | **(in)** `probe`, `renditions` (`VideoRendition`: path, codec, width, height, short edge, bytes, bit rate, duration, CRF, `quality: Option<Quality>` with metric, score, target and whether it was met), `poster: Option<ImageOutput>` with `poster_ms`, `preview: Option<VideoRendition>`, `sprite: Option<Sprite>` (sheet and WebVTT paths, sizes, count, interval), `cmaf: Option<Cmaf>` (folder, `master.m3u8`, `manifest.mpd`, variants, segments; clips over `video.cmaf_over_s`), `audio: Option<VideoAudio>` (source loudness, gain, whether the target was met, the delivered loudness measured again), `key` (SHA-256 of the source), each rendition's `content` id, and `manifest() -> Result<MediaManifest>` |
 | `video::process_watermarked(&Config, input, out_dir, &Watermark)` **(in)** | burns the mark into every rendition, the preview and the poster; placed by the image rules (anchor, margin, width, opacity) at each output's size and composited by ffmpeg's overlay from a PNG our encoder writes; outputs narrower than the mark's `min_target_width` stay unmarked; needs `png` |
 | `video::plan_ladder((w, h), &VideoConfig)` **(in)** | the ladder for a source shown at `w` x `h`: rungs are short edges (portrait stays portrait), the top fits `max_width` x `max_height` by long edge, nothing is upscaled, a source between rungs gets a rendition of its own size; H.264 for every rung, AV1 for the top `av1_rungs` at 60% of the cap |
 
@@ -367,9 +367,9 @@ let out = forge.audio("reel.wav").voice().run("out/")?;
 
 | Item | Notes |
 |---|---|
-| `AudioJob` | `.voice()` / `.music()` (bitrate class), `.normalize(Gain::Tag \| Gain::Bake)`, `.no_waveform()`, `.run(out_dir) -> Result<AudioOutput>` |
+| `AudioJob` **(in)** | `.voice()` / `.music()` (bitrate class), `.normalize(Gain::Tag \| Gain::Bake)`, `.no_waveform()`, `.run(out_dir) -> Result<AudioOutput>` |
 | `audio::process_with(&Config, input, out_dir)` **(in)** | the same choices through `config.audio`: `class`, `normalize`, `waveform`, `aac`, `flac_master` |
-| `AudioOutput` **(in)** | `renditions` (`AudioRendition`: path, codec, bytes, bit rate, duration, sample rate, channels, measured `loudness`; Opus WebM first, then AAC M4A), `master` (the FLAC master, when configured), `loudness` (the source: integrated LUFS, range, true peak, sample peak), `class`, `gain_db`, `target_met`, `waveform` (path of the JSON); `manifest()` comes with the forge job |
+| `AudioOutput` **(in)** | `renditions` (`AudioRendition`: path, codec, bytes, bit rate, duration, sample rate, channels, measured `loudness`; Opus WebM first, then AAC M4A), `master` (the FLAC master, when configured), `loudness` (the source: integrated LUFS, range, true peak, sample peak), `class`, `gain_db`, `target_met`, `waveform` (path of the JSON), `key`, each rendition's `content` id (of the file as kept, Opus header gain included), `manifest() -> Result<MediaManifest>` |
 | `audio::loudness(&[f32], rate, channels) -> Result<Loudness>` **(in)** | BS.1770 measurement on its own (Tier 3): 8 to 384 kHz, 1 to 8 channels (5 and 6 as L R C Ls Rs and L R C LFE Ls Rs); `audio::Meter` streams |
 
 The source's first audio track (of an audio file or a video) is decoded by ffmpeg in its own contained process and streamed as 48 kHz float to our meter (BS.1770 gated loudness, EBU Tech 3342 range, 4x oversampled true peak) and waveform, in the channels delivered: mono stays mono, everything else is mixed to stereo. The length limit is enforced on the decoded samples as they arrive, so a header that understates the length changes nothing (D-038).
@@ -378,6 +378,27 @@ The source's first audio track (of an audio file or a video) is decoded by ffmpe
 - `Gain::Bake`: the full gain in the samples, with a limiter at four times the rate half a dB under the ceiling when the peaks need it.
 - Class: speech-like sound (one channel, or two nearly identical, with frequent pauses) gets `opus_voice_kbps` and Opus's speech mode; anything unclear is music.
 - The FLAC master keeps the source's samples, rate and channels. Tags, chapters and cover art are dropped from every output.
+
+### Audio in video (FR-39) **(in)**
+
+A video's audio track is measured the same way before any encode (stereo, as delivered) and the AAC track of every rendition gets the gain toward `audio.loudness_lufs`, by the same `audio.normalize` rule: `Tag` holds the gain under `audio.true_peak_dbtp`, `Bake` takes the full gain with the limiter. The largest rendition's audio is measured again and refused if it is more than 1 LU from the plan. The preview stays muted.
+
+### Media manifest **(in)**
+
+`VideoOutput::manifest()` and `AudioOutput::manifest()` list every file the run wrote: role (`rendition`, `preview`, `poster`, `sprite`, `sprite_index`, `stream`, `audio`, `master`, `waveform`), path relative to the output folder, BLAKE3 content id, size, and where known codec, size, duration, bit rate, quality score and loudness. `MediaManifest::to_json` writes one line per file; `from_json` is strict like the image manifest and also refuses absolute paths, `..`, backslashes and drive letters, so a host can resolve every path under its own folder. Content ids and the source key are computed by streaming (`OriginalKey::of_reader`, `ContentId::of_reader`), so a file of any size is never held in memory.
+
+```json
+{
+  "media_manifest": 1,
+  "pipeline": 1,
+  "run": "video",
+  "original": { "key": "9f2c...e1", "format": "mov", "bytes": 48213775, "duration_ms": 31500, "width": 1080, "height": 1920 },
+  "files": [
+    { "role": "rendition", "path": "1080p.h264.mp4", "content": "61a0...", "bytes": 9123044, "codec": "h264", "width": 1080, "height": 1920, "duration_ms": 31480, "bit_rate": 2318000, "score": 93.4 },
+    { "role": "stream", "path": "cmaf/master.m3u8", "content": "c0d1...", "bytes": 912 }
+  ]
+}
+```
 - Every lossy output is probed (one audio stream, codec, channels, duration within 300 ms) and decoded and measured again (within 1 LU of the plan) before it replaces its `.part` file.
 - `waveform.json`: the audiowaveform format, version 2: one merged channel, 8 bits, 100 pixels a second, neighbours merged past 20,000 pixels, with the gain applied.
 

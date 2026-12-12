@@ -55,6 +55,8 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 - [x] Video watermark; text watermarks and tiling for images.
 - [x] HDR to SDR; rotation; container metadata stripped.
 - [x] Fuzz the probe parsers; attack tests T9 to T11.
+- [x] `Forge::video` and `Forge::audio` jobs; media manifest with content ids (D-039); audio in video normalized (FR-39).
+- [x] Deployment requirements for ffmpeg (`docs/DEPLOYMENT.md`).
 
 ## v0.5.0 - Audio and service mode (feature complete)
 - [x] BS.1770 loudness, true peak; normalization as gain or baked.

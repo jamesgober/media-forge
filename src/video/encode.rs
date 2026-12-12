@@ -73,6 +73,9 @@ pub(crate) struct Options {
     /// Frames between keyframes, fixed (no scene-cut keyframes) so CMAF
     /// segments line up across renditions; 0 leaves it to the encoder.
     pub(crate) gop_frames: u32,
+    /// Loudness normalization of the audio: gain in dB, whether to limit,
+    /// and the true-peak ceiling.
+    pub(crate) audio_gain: Option<(f64, bool, f64)>,
 }
 
 impl Default for Options {
@@ -84,6 +87,7 @@ impl Default for Options {
             av1_crf: 32,
             window: None,
             gop_frames: 0,
+            audio_gain: None,
         }
     }
 }
@@ -201,7 +205,11 @@ pub(crate) fn rendition_args(
     push(&format!("{}k", u64::from(r.max_kbps) * 2));
     match o.audio_kbps {
         Some(k) => {
-            for s in ["-c:a", "aac", "-ac", "2", "-b:a"] {
+            if let Some((gain, limit, ceiling)) = o.audio_gain {
+                push("-af");
+                push(&crate::audio::gain_filter(gain, limit, ceiling));
+            }
+            for s in ["-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a"] {
                 push(s);
             }
             push(&format!("{k}k"));
