@@ -72,6 +72,22 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
 
+  # macos-latest above is aarch64, so the test job runs the NEON kernels
+  # there and the AVX2 kernels on the x86-64 runners (D-047).
+  miri:
+    name: Miri (resize and its kernels)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Plain loops and the kernel wrappers
+        run: cargo miri test --no-default-features --lib -- sys::simd testdata::simd resize::tests::test_every_kernel resize::tests::test_blocked
+        env:
+          MEDIA_FORGE_SIMD: "off"
+
   fuzz:
     name: Fuzz metadata and containers
     runs-on: ubuntu-latest
@@ -90,7 +106,7 @@ jobs:
       # The decode target is for local campaigns: rav1d 1.1 aborts on some
       # damaged AV1 data (contained by the isolation worker, D-035), so a
       # short run would fail on that known abort.
-      - name: Fuzz ICC, EXIF, fonts, the media containers and the service protocol for one minute each
+      - name: Fuzz ICC, EXIF, fonts, the media containers, the service protocol and the resize kernels for one minute each
         working-directory: fuzz
         run: |
           cargo fuzz run --target x86_64-unknown-linux-gnu icc -- -max_total_time=60 -rss_limit_mb=2048
@@ -98,6 +114,7 @@ jobs:
           cargo fuzz run --target x86_64-unknown-linux-gnu media -- -max_total_time=60 -rss_limit_mb=2048
           cargo fuzz run --target x86_64-unknown-linux-gnu font -- -max_total_time=60 -rss_limit_mb=2048
           cargo fuzz run --target x86_64-unknown-linux-gnu service -- -max_total_time=60 -rss_limit_mb=2048
+          cargo fuzz run --target x86_64-unknown-linux-gnu simd -- -max_total_time=60 -rss_limit_mb=2048
 
   security:
     name: Security (audit + deny)

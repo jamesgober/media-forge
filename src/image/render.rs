@@ -105,16 +105,15 @@ fn default_quality(format: Format) -> u8 {
     }
 }
 
-/// Build one planned rendition from the master. Everything that decides
-/// the bytes comes from the master and the plan entry alone (the search
-/// starts at a fixed quality per format, not at another width's result),
-/// so a deferred file built later is byte for byte what an eager run makes.
-pub(crate) fn render(
-    master: &Master,
-    planned: &Planned,
-    config: &Config,
-    marks: &BTreeMap<String, Watermark>,
-) -> Result<Built> {
+/// A planned rendition is built in two steps. Everything that decides the
+/// bytes comes from the master and the plan entry alone (the search starts
+/// at a fixed quality per format, not at another width's result), so a
+/// deferred file built later is byte for byte what an eager run makes.
+///
+/// This step cuts the master to the plan's crop and resizes it: the part
+/// that depends only on the crop and the size, so outputs that share them
+/// (one per format) share it.
+pub(crate) fn sized(master: &Master, planned: &Planned) -> Result<Frame<u16>> {
     let crop = scale_crop(planned.crop, master);
     let cut = if crop.x == 0
         && crop.y == 0
@@ -126,26 +125,38 @@ pub(crate) fn render(
         Some(crop_frame(&master.frame, crop)?)
     };
     let region = cut.as_ref().unwrap_or(&master.frame);
-    let mut frame = if (region.width(), region.height()) == (planned.width, planned.height) {
-        region.clone()
-    } else {
-        resize::resize(
-            region,
-            Transfer::Srgb,
-            planned.width,
-            planned.height,
-            Filter::Lanczos3,
-        )?
-    };
-    drop(cut);
-    if let Some(name) = &planned.watermark {
-        let mark = marks
-            .get(name)
-            .ok_or_else(|| Error::invalid("watermark", format!("unknown watermark {name:?}")))?;
-        frame = mark.apply(&frame)?;
+    if (region.width(), region.height()) == (planned.width, planned.height) {
+        return Ok(region.clone());
     }
-    let mut px = quantise(&frame, !planned.lossless)?;
-    drop(frame);
+    resize::resize(
+        region,
+        Transfer::Srgb,
+        planned.width,
+        planned.height,
+        Filter::Lanczos3,
+    )
+}
+
+/// The rest of a rendition from its [`sized`] frame: watermark, quantise,
+/// encode and search.
+pub(crate) fn finish(
+    sized: &Frame<u16>,
+    planned: &Planned,
+    config: &Config,
+    marks: &BTreeMap<String, Watermark>,
+) -> Result<Built> {
+    let marked;
+    let frame = match &planned.watermark {
+        Some(name) => {
+            let mark = marks.get(name).ok_or_else(|| {
+                Error::invalid("watermark", format!("unknown watermark {name:?}"))
+            })?;
+            marked = mark.apply(sized)?;
+            &marked
+        }
+        None => sized,
+    };
+    let mut px = quantise(frame, !planned.lossless)?;
     px = match (planned.format, px.layout()) {
         (Format::Jpeg, Layout::GrayAlpha | Layout::Rgba) => {
             return Err(Error::invalid(

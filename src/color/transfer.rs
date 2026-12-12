@@ -48,9 +48,10 @@ pub(crate) fn srgb_table(max: u32) -> Vec<f32> {
 }
 
 /// Points of the encoding table: linear light sampled every 1/65536.
-const ENCODE_POINTS: usize = 65_536;
+pub(crate) const ENCODE_POINTS: usize = 65_536;
 
-fn encode_table() -> &'static [f32] {
+/// The encoding table: `ENCODE_POINTS + 1` values.
+pub(crate) fn encode_table() -> &'static [f32] {
     static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
     TABLE.get_or_init(|| {
         (0..=ENCODE_POINTS)
@@ -62,7 +63,12 @@ fn encode_table() -> &'static [f32] {
 /// Linear light (clamped to 0..1) to the sRGB encoding, by interpolating a
 /// table: within 1e-6 of the formula, which is far below one 16-bit step.
 pub(crate) fn encode_srgb(v: f32) -> f32 {
-    let t = encode_table();
+    encode_srgb_in(encode_table(), v)
+}
+
+/// [`encode_srgb`] with the table passed in, for loops that fetch it once.
+#[inline]
+pub(crate) fn encode_srgb_in(t: &[f32], v: f32) -> f32 {
     let x = v.clamp(0.0, 1.0) * ENCODE_POINTS as f32;
     let i = (x as usize).min(ENCODE_POINTS - 1);
     let f = x - i as f32;

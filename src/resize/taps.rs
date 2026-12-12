@@ -103,6 +103,16 @@ impl Taps {
         &self.weights[i * self.stride..(i + 1) * self.stride]
     }
 
+    /// Every output's first source index.
+    pub(super) fn starts(&self) -> &[u32] {
+        &self.start
+    }
+
+    /// Every output's weights, each padded to [`Taps::stride`].
+    pub(super) fn all_padded(&self) -> &[f32] {
+        &self.weights
+    }
+
     /// Weights stored per output.
     pub(super) fn stride(&self) -> usize {
         self.stride

@@ -8,6 +8,7 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod seccomp;
+pub(crate) mod simd;
 #[cfg(all(unix, target_pointer_width = "64"))]
 mod unix;
 #[cfg(windows)]

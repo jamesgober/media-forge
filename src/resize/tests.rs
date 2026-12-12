@@ -249,17 +249,19 @@ fn test_blocked_loops_sum_exactly_as_one_at_a_time() {
         (1000, 7, Filter::CatmullRom),
         (9, 4, Filter::Box),
     ] {
-        for ch in 1..=4usize {
+        for (ch, level) in (1..=4usize).flat_map(|ch| {
+            [crate::sys::simd::Level::Scalar, crate::sys::simd::detect()].map(|l| (ch, l))
+        }) {
             let taps = taps::Taps::new(sw, dw, filter).unwrap();
             let src: Vec<f32> = (0..sw as usize * ch)
                 .map(|i| ((i * 7919) % 1000) as f32 / 999.0)
                 .collect();
             let mut fast = vec![0.0f32; dw as usize * ch];
             match ch {
-                1 => horizontal::<1>(&taps, &src, &mut fast),
-                2 => horizontal::<2>(&taps, &src, &mut fast),
-                3 => horizontal::<3>(&taps, &src, &mut fast),
-                _ => horizontal::<4>(&taps, &src, &mut fast),
+                1 => horizontal::<1>(&taps, &src, &mut fast, level),
+                2 => horizontal::<2>(&taps, &src, &mut fast, level),
+                3 => horizontal::<3>(&taps, &src, &mut fast, level),
+                _ => horizontal::<4>(&taps, &src, &mut fast, level),
             }
             for x in 0..dw as usize {
                 let start = taps.start(x) as usize;
@@ -271,7 +273,7 @@ fn test_blocked_loops_sum_exactly_as_one_at_a_time() {
                     assert_eq!(
                         fast[x * ch + c].to_bits(),
                         acc.to_bits(),
-                        "{sw}->{dw} {ch} {filter:?} x={x}"
+                        "{sw}->{dw} {ch} {filter:?} {level:?} x={x}"
                     );
                 }
             }
@@ -302,5 +304,59 @@ fn test_round_unit_matches_round() {
             sealed::round_unit(v, 255.0),
             (v.clamp(0.0, 1.0) * 255.0).round() as u32
         );
+    }
+}
+
+#[test]
+fn test_every_kernel_level_resizes_to_the_same_bytes() {
+    // Whole resizes through the vector kernels (D-047) and through the
+    // plain loops give identical frames: 8 and 16-bit, every layout, sizes
+    // that leave remainders for every block, up and down.
+    let fast = crate::sys::simd::detect();
+    let scalar = crate::sys::simd::Level::Scalar;
+    let mut x = 0x1234_5678u32;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x
+    };
+    let sizes = [
+        (37u32, 23u32, 10u32, 51u32),
+        (203, 97, 9, 7),
+        (64, 64, 33, 17),
+        (300, 41, 299, 40),
+        (5, 9, 40, 2),
+        (1000, 3, 7, 1),
+        (129, 65, 128, 64),
+    ];
+    // Under miri (which interprets every instruction) a few small cases.
+    let sizes = if cfg!(miri) { &sizes[4..5] } else { &sizes[..] };
+    for &(sw, sh, dw, dh) in sizes {
+        for layout in [Layout::Gray, Layout::GrayAlpha, Layout::Rgb, Layout::Rgba] {
+            let n = (sw * sh) as usize * layout.channels();
+            let d8: Vec<u8> = (0..n).map(|_| next() as u8).collect();
+            let d16: Vec<u16> = (0..n).map(|_| next() as u16).collect();
+            let f8 = Frame::from_vec(sw, sh, layout, d8).unwrap();
+            let f16 = Frame::from_vec(sw, sh, layout, d16).unwrap();
+            for filter in FILTERS {
+                for transfer in [Transfer::Srgb, Transfer::Linear] {
+                    let a = resize_at(fast, &f8, transfer, dw, dh, filter).unwrap();
+                    let b = resize_at(scalar, &f8, transfer, dw, dh, filter).unwrap();
+                    assert_eq!(
+                        a.as_slice(),
+                        b.as_slice(),
+                        "8-bit {layout:?} {sw}x{sh}->{dw}x{dh} {filter:?}"
+                    );
+                    let a = resize_at(fast, &f16, transfer, dw, dh, filter).unwrap();
+                    let b = resize_at(scalar, &f16, transfer, dw, dh, filter).unwrap();
+                    assert_eq!(
+                        a.as_slice(),
+                        b.as_slice(),
+                        "16-bit {layout:?} {sw}x{sh}->{dw}x{dh} {filter:?}"
+                    );
+                }
+            }
+        }
     }
 }

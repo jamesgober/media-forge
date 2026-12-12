@@ -32,3 +32,7 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
   size (D-032).
 - `-- --cascade <folder>`: each ladder width made from a larger rendition
   instead of the master; time, and SSIMULACRA2 against the direct result.
+- `-- --throughput <folder> [threads]`: images per hour with every thread
+  busy (default: one per logical core), for the non-encode stages (ours
+  and the spike's) and for the whole eager job with a JPEG ladder. Each
+  thread holds one 26 megapixel job, about a gigabyte at its peak.

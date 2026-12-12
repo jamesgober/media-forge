@@ -685,11 +685,11 @@ mod service {
 
     fn hello(addr: std::net::SocketAddr) -> (TcpStream, [u8; 32]) {
         let mut s = TcpStream::connect(addr).expect("connect");
-        let Message::Hello { version, nonce } = read_plain(&mut s) else {
+        let Message::Hello { version, public } = read_plain(&mut s) else {
             panic!("hello first")
         };
         assert_eq!(version, VERSION);
-        (s, nonce)
+        (s, public)
     }
 
     #[test]
@@ -709,11 +709,11 @@ mod service {
         assert!(closed(&mut s));
         // The wrong key, and a job sent instead of the handshake.
         let (mut s, sn) = hello(addr);
-        let cn = [7u8; 32];
+        let cn = protocol::Exchange::with_secret(Side::Client, [7; 32]).public();
         let bad = ServiceKey::new([1; 32]).auth_tag(&sn, &cn);
         s.write_all(&protocol::plain(&Message::Auth {
             version: VERSION,
-            nonce: cn,
+            public: cn,
             tag: bad,
         }))
         .expect("write");
@@ -733,14 +733,15 @@ mod service {
     /// An authenticated raw connection.
     fn authed(addr: std::net::SocketAddr) -> (TcpStream, protocol::Session) {
         let (mut s, sn) = hello(addr);
-        let cn = [9u8; 32];
+        let exchange = protocol::Exchange::new(Side::Client).expect("exchange");
+        let cn = exchange.public();
         s.write_all(&protocol::plain(&Message::Auth {
             version: VERSION,
-            nonce: cn,
+            public: cn,
             tag: key().auth_tag(&sn, &cn),
         }))
         .expect("write");
-        (s, key().session(&sn, &cn))
+        (s, exchange.finish(&key(), &sn).expect("session"))
     }
 
     #[test]
@@ -802,16 +803,17 @@ mod service {
         std::fs::write(&input, b"RIFF....WAVE").expect("input");
         let fake = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().expect("accept");
-            let sn = [5u8; 32];
+            let exchange = protocol::Exchange::new(Side::Server).expect("exchange");
+            let sn = exchange.public();
             s.write_all(&protocol::plain(&Message::Hello {
                 version: VERSION,
-                nonce: sn,
+                public: sn,
             }))
             .expect("hello");
-            let Message::Auth { nonce: cn, .. } = read_plain(&mut s) else {
+            let Message::Auth { public: cn, .. } = read_plain(&mut s) else {
                 panic!("auth")
             };
-            let mut session = key().session(&sn, &cn);
+            let mut session = exchange.finish(&key(), &cn).expect("session");
             // Skip the job header, then answer Ready and swallow the data.
             let mut h = [0u8; 4];
             s.read_exact(&mut h).expect("job");

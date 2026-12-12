@@ -6,19 +6,22 @@
 //! handshake those bytes are the body sealed with ChaCha20-Poly1305
 //! (crypt-io): a random 12-byte nonce, the ciphertext and a 16-byte tag,
 //! with the sender's side and the frame's sequence number as associated
-//! data (D-042). Each direction has its own key, derived from the shared
-//! key and both sides' nonces with keyed BLAKE3 (crypt-io `mac`), so a
-//! frame from another connection, a replayed or reordered frame, or a frame
-//! reflected back to its sender does not open, and nothing of a photo or a
-//! video crosses the network in the clear.
+//! data (D-042). Each direction has its own key, so a frame from another
+//! connection, a replayed or reordered frame, or a frame reflected back to
+//! its sender does not open, and nothing of a photo or a video crosses the
+//! network in the clear.
 //!
-//! Handshake: the server sends `Hello` (its nonce), the client answers
-//! `Auth` (its nonce and a keyed BLAKE3 tag over both nonces under the
-//! shared key). Both are plain frames of at most [`MAX_HELLO`] bytes that
-//! carry nothing secret; the server reads nothing else before the client
-//! has proved the key, and the client trusts nothing the server sends
-//! until its first sealed frame opens, which proves the server holds the
-//! key too. The nonces come from the OS random source.
+//! Handshake (D-048): each side makes a fresh X25519 key for this
+//! connection. The server sends `Hello` (its public key), the client
+//! answers `Auth` (its public key and a keyed BLAKE3 tag over both public
+//! keys under the shared key). Both are plain frames of at most
+//! [`MAX_HELLO`] bytes that carry nothing secret; the server reads nothing
+//! else before the client has proved the key, and the client trusts
+//! nothing the server sends until its first sealed frame opens, which
+//! proves the server holds the key too. The frame keys come from the
+//! X25519 result and the shared key together (crypt-io `kex`, HKDF-SHA256),
+//! so recorded traffic stays sealed even if the shared key leaks later:
+//! the X25519 secrets are gone once the connection's keys are made.
 
 use crate::config::{AudioClass, Gain, Rung};
 use crate::error::{Error, Result};
@@ -26,15 +29,16 @@ use crate::sniff::Format;
 
 use crate::processor::{AudioRequest, ImageRequest, VideoRequest};
 
-/// Protocol version; both sides must speak the same one.
-pub const VERSION: u16 = 1;
+/// Protocol version; both sides must speak the same one. Version 2 has
+/// the X25519 handshake.
+pub const VERSION: u16 = 2;
 /// Largest frame body.
 pub const MAX_BODY: usize = 1 << 20;
 /// Data is sent in pieces of at most this many bytes.
 pub const CHUNK: usize = 256 * 1024;
 /// Largest handshake frame body.
 pub const MAX_HELLO: usize = 96;
-/// Length of a handshake nonce and of the client's proof.
+/// Length of a handshake public key and of the client's proof.
 pub const NONCE_LEN: usize = 32;
 /// Bytes sealing adds to a body: the AEAD nonce (12) and tag (16).
 pub const SEAL_OVERHEAD: usize = 12 + 16;
@@ -65,20 +69,20 @@ impl Side {
 /// One protocol message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
-    /// Server, first, untagged: version and nonce.
+    /// Server, first, untagged: version and public key.
     Hello {
         /// Protocol version.
         version: u16,
-        /// The server's nonce.
-        nonce: [u8; 32],
+        /// The server's X25519 public key for this connection.
+        public: [u8; 32],
     },
-    /// Client, untagged: version, nonce and proof of the key.
+    /// Client, untagged: version, public key and proof of the key.
     Auth {
         /// Protocol version.
         version: u16,
-        /// The client's nonce.
-        nonce: [u8; 32],
-        /// Keyed BLAKE3 over both nonces.
+        /// The client's X25519 public key for this connection.
+        public: [u8; 32],
+        /// Keyed BLAKE3 over both public keys.
         tag: [u8; 32],
     },
     /// An image job; `size` bytes of the original follow as `Data`.
@@ -309,19 +313,19 @@ const READY: u8 = 35;
 pub fn encode(m: &Message) -> Vec<u8> {
     let mut w = W(Vec::new());
     match m {
-        Message::Hello { version, nonce } => {
+        Message::Hello { version, public } => {
             w.u8(HELLO);
             w.u16(*version);
-            w.raw(nonce);
+            w.raw(public);
         }
         Message::Auth {
             version,
-            nonce,
+            public,
             tag,
         } => {
             w.u8(AUTH);
             w.u16(*version);
-            w.raw(nonce);
+            w.raw(public);
             w.raw(tag);
         }
         Message::Image { request: r, size } => {
@@ -436,11 +440,11 @@ pub fn decode(body: &[u8]) -> Result<Message> {
     let m = match r.u8()? {
         HELLO => Message::Hello {
             version: r.u16()?,
-            nonce: r.arr()?,
+            public: r.arr()?,
         },
         AUTH => Message::Auth {
             version: r.u16()?,
-            nonce: r.arr()?,
+            public: r.arr()?,
             tag: r.arr()?,
         },
         IMAGE => {
@@ -564,10 +568,10 @@ impl ServiceKey {
         m.finalize()
     }
 
-    /// The client's proof of the key for this pair of nonces.
+    /// The client's proof of the key for this pair of public keys.
     #[must_use]
     pub fn auth_tag(&self, server: &[u8; 32], client: &[u8; 32]) -> [u8; 32] {
-        self.mac(&[b"media-forge service 1 auth", server, client])
+        self.mac(&[b"media-forge service 2 auth", server, client])
     }
 
     /// True when `tag` proves the key for this pair (constant time).
@@ -577,21 +581,93 @@ impl ServiceKey {
         constant_eq(&want, tag)
     }
 
-    /// The connection's frame keys, one per direction, from both nonces.
-    #[must_use]
-    pub fn session(&self, server: &[u8; 32], client: &[u8; 32]) -> Session {
-        Session {
-            from_client: self.mac(&[b"media-forge service 1 client key", server, client]),
-            from_server: self.mac(&[b"media-forge service 1 server key", server, client]),
-            sent: 0,
-            received: 0,
-        }
+    /// A session both sides would agree on, from fixed X25519 secrets: for
+    /// tests and fuzzing, which need frames that open without a network.
+    #[doc(hidden)]
+    pub fn fixed_session(&self, server: [u8; 32], client: [u8; 32]) -> Result<Session> {
+        let s = Exchange::with_secret(Side::Server, server);
+        let c = Exchange::with_secret(Side::Client, client);
+        let server_public = s.public();
+        c.finish(self, &server_public)
     }
 }
 
 impl Drop for ServiceKey {
     fn drop(&mut self) {
         crypt_io::wipe(&mut self.0);
+    }
+}
+
+/// Bound into the frame keys, so keys made for anything else never match.
+const KEX_CONTEXT: &[u8] = b"media-forge service 2";
+
+/// One side's half of the handshake: a fresh X25519 key for one
+/// connection. The client is crypt-io's initiator, the server its
+/// responder.
+pub struct Exchange {
+    handshake: crypt_io::kex::Handshake,
+    side: Side,
+}
+
+impl Exchange {
+    /// A fresh key from the OS random source, for `side`.
+    pub fn new(side: Side) -> Result<Self> {
+        let handshake = crypt_io::kex::Handshake::new(role(side))
+            .map_err(|e| Error::service(format!("random source: {e}")))?;
+        Ok(Self { handshake, side })
+    }
+
+    /// A fixed key, for tests and fuzzing.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_secret(side: Side, secret: [u8; 32]) -> Self {
+        let secret = crypt_io::kex::X25519SecretKey::from_bytes(&secret);
+        Self {
+            handshake: crypt_io::kex::Handshake::with_secret(role(side), secret),
+            side,
+        }
+    }
+
+    /// The public key to send.
+    #[must_use]
+    pub fn public(&self) -> [u8; 32] {
+        self.handshake.public_key().to_bytes()
+    }
+
+    /// The connection's frame keys from the peer's public key and the
+    /// shared key. A peer key that cannot be used (a low-order point, or
+    /// this side's own key sent back) is `refused.corrupt`.
+    pub fn finish(self, key: &ServiceKey, peer: &[u8; 32]) -> Result<Session> {
+        let peer = crypt_io::kex::X25519PublicKey::from_bytes(*peer);
+        let keys = self
+            .handshake
+            .finish(&peer, &key.0, KEX_CONTEXT)
+            .map_err(|_| Error::corrupt("service: handshake key"))?;
+        let (from_client, from_server) = match self.side {
+            Side::Client => (*keys.send_key(), *keys.receive_key()),
+            Side::Server => (*keys.receive_key(), *keys.send_key()),
+        };
+        Ok(Session {
+            from_client,
+            from_server,
+            sent: 0,
+            received: 0,
+        })
+    }
+}
+
+impl std::fmt::Debug for Exchange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Exchange")
+            .field("side", &self.side)
+            .finish_non_exhaustive()
+    }
+}
+
+fn role(side: Side) -> crypt_io::kex::Role {
+    match side {
+        Side::Client => crypt_io::kex::Role::Initiator,
+        Side::Server => crypt_io::kex::Role::Responder,
     }
 }
 

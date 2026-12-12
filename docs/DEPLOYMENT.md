@@ -106,10 +106,12 @@ Built with the `service` feature. One `Server` per media node wraps a
   (`ServiceKey::from_hex`). Generate one with `openssl rand -hex 32`.
   Never a password; rotate by restarting both sides with the new key.
 - **Network.** Frames are encrypted and authenticated (ChaCha20-Poly1305
-  from crypt-io, a key per connection and direction). There is no forward
-  secrecy yet, so still bind to a private address or a Unix socket, and
-  rotate the key when anyone who held it leaves. A peer without the key
-  gets a nonce and nothing else.
+  from crypt-io, a key per connection and direction from a fresh X25519
+  exchange and the shared key). A leaked key lets its holder connect but
+  not read traffic recorded before, so still bind to a private address or
+  a Unix socket, and rotate the key when anyone who held it leaves. A peer
+  without the key gets a public key and nothing else. Both sides must run
+  the same protocol version (2); upgrade them together.
 - **Security signals.** Register an `Observer` and pass every
   `security` event to the security bridge (`event.to_json()` is one
   line). Alert on `worker.sandbox.violation` at once; score the rest per
@@ -121,6 +123,14 @@ Built with the `service` feature. One `Server` per media node wraps a
   of their own under `work_dir` (the system temp folder by default) until
   the files are sent; plan for the largest upload plus its renditions per
   concurrent media job.
+
+## Processor features
+
+Resize uses AVX2 on x86-64 processors that have it and NEON on aarch64,
+picked when the process starts; anything else runs the plain loops. The
+output is the same bytes either way (D-047). Set `MEDIA_FORGE_SIMD=off`
+in the environment to force the plain loops, for example to rule the
+kernels out while chasing a fault.
 
 ## Isolation worker sandbox
 

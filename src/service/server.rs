@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::protocol::{self, Message, ServiceKey, Side, VERSION};
+use super::protocol::{self, Exchange, Message, ServiceKey, Side, VERSION};
 use super::{Conn, Stream, io};
 use crate::error::{Error, Result};
 use crate::forge::Forge;
@@ -308,23 +308,30 @@ fn serve_conn(ctx: &Ctx, stream: Stream) -> Result<()> {
         side: Side::Server,
         session: None,
     };
-    let server_nonce = protocol::nonce()?;
+    let exchange = Exchange::new(Side::Server)?;
+    let server_public = exchange.public();
     c.send(&Message::Hello {
         version: VERSION,
-        nonce: server_nonce,
+        public: server_public,
     })?;
-    let client_nonce = match c.recv() {
+    let client_public = match c.recv() {
         Ok(Message::Auth {
             version,
-            nonce,
+            public,
             tag,
-        }) if version == VERSION && ctx.key.check_auth(&server_nonce, &nonce, &tag) => nonce,
+        }) if version == VERSION && ctx.key.check_auth(&server_public, &public, &tag) => public,
         _ => {
             security(SecurityEvent::AuthFailed { peer });
             return Ok(());
         }
     };
-    c.session = Some(ctx.key.session(&server_nonce, &client_nonce));
+    // A client that proved the key but sent a public key that cannot be
+    // used is refused the same way.
+    let Ok(session) = exchange.finish(&ctx.key, &client_public) else {
+        security(SecurityEvent::AuthFailed { peer });
+        return Ok(());
+    };
+    c.session = Some(session);
     c.stream
         .set_timeout(ctx.idle_timeout)
         .map_err(|e| io("timeout", &e))?;

@@ -50,6 +50,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "simd"
+path = "fuzz_targets/simd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "font"
 path = "fuzz_targets/font.rs"
 test = false

@@ -453,12 +453,23 @@ mod tests;
 /// key must open only with that key, side and sequence number.
 #[cfg(feature = "service")]
 pub fn fuzz_service(data: &[u8]) {
-    use crate::service::protocol::{MAX_FRAME, ServiceKey, Side, body_len, decode, encode};
+    use crate::service::protocol::{
+        MAX_FRAME, ServiceKey, Session, Side, body_len, decode, encode,
+    };
+    use std::sync::OnceLock;
+    // The X25519 work is done once; each case starts from a copy.
+    static SESSION: OnceLock<Session> = OnceLock::new();
+    static FORGED: OnceLock<Session> = OnceLock::new();
+    let fixed =
+        |key: u8, s: u8, c: u8| match ServiceKey::new([key; 32]).fixed_session([s; 32], [c; 32]) {
+            Ok(session) => session,
+            Err(e) => panic!("fixed session: {e}"),
+        };
     if let Ok(m) = decode(data) {
         assert_eq!(encode(&m), data, "one byte form per message");
-        let key = ServiceKey::new([0x11; 32]);
-        let mut a = key.session(&[1; 32], &[2; 32]);
-        let mut b = key.session(&[1; 32], &[2; 32]);
+        let session = SESSION.get_or_init(|| fixed(0x11, 1, 2));
+        let mut a = session.clone();
+        let mut b = session.clone();
         if let Ok(frame) = a.seal(Side::Client, &m) {
             let n = body_len(frame[..4].try_into().unwrap_or_default(), MAX_FRAME).unwrap_or(0);
             assert_eq!(frame.len(), 4 + n, "one length, then the sealed body");
@@ -473,7 +484,7 @@ pub fn fuzz_service(data: &[u8]) {
         if let Ok(n) = body_len(head, MAX_FRAME)
             && data.len() >= 4 + n
         {
-            let mut s = ServiceKey::new([0x5a; 32]).session(&[6; 32], &[7; 32]);
+            let mut s = FORGED.get_or_init(|| fixed(0x5a, 6, 7)).clone();
             assert!(
                 s.open(Side::Client, &data[4..4 + n]).is_err(),
                 "forged frame opened"

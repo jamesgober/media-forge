@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::protocol::{self, Message, ServiceKey, Side, VERSION};
+use super::protocol::{Exchange, Message, ServiceKey, Side, VERSION};
 use super::server::MAX_MANIFEST;
 use super::{Conn, Stream, io};
 use crate::error::{Error, Result};
@@ -108,8 +108,8 @@ impl Client {
             side: Side::Client,
             session: None,
         };
-        let server_nonce = match c.recv()? {
-            Message::Hello { version, nonce } if version == VERSION => nonce,
+        let server_public = match c.recv()? {
+            Message::Hello { version, public } if version == VERSION => public,
             Message::Hello { version, .. } => {
                 return Err(Error::service(format!(
                     "server speaks protocol {version}, this client {VERSION}"
@@ -122,13 +122,14 @@ impl Client {
             } => return Err(Error::remote(&code, &detail, retry_after_ms)),
             _ => return Err(Error::service("server did not say hello")),
         };
-        let client_nonce = protocol::nonce()?;
+        let exchange = Exchange::new(Side::Client)?;
+        let client_public = exchange.public();
         c.send(&Message::Auth {
             version: VERSION,
-            nonce: client_nonce,
-            tag: self.key.auth_tag(&server_nonce, &client_nonce),
+            public: client_public,
+            tag: self.key.auth_tag(&server_public, &client_public),
         })?;
-        c.session = Some(self.key.session(&server_nonce, &client_nonce));
+        c.session = Some(exchange.finish(&self.key, &server_public)?);
         c.stream
             .set_timeout(self.timeout)
             .map_err(|e| io("timeout", &e))?;

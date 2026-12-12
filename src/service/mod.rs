@@ -5,10 +5,11 @@
 //! constructing one or the other.
 //!
 //! Every frame after the handshake is encrypted and authenticated with
-//! ChaCha20-Poly1305 under a key per connection and direction, derived from
-//! the shared [`ServiceKey`] and both sides' nonces (D-040, D-042), all
-//! through crypt-io. There is no forward secrecy yet: keep the link on a
-//! private network and rotate the key.
+//! ChaCha20-Poly1305 under a key per connection and direction (D-042). The
+//! keys come from a fresh X25519 exchange per connection together with the
+//! shared [`ServiceKey`] (D-048), all through crypt-io: the shared key
+//! proves who may connect, and a leaked shared key does not open traffic
+//! recorded before the leak.
 //!
 //! ```no_run
 //! use media_forge::service::{Client, Server, ServiceKey};

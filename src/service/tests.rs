@@ -12,11 +12,11 @@ fn every_message() -> Vec<Message> {
     vec![
         Message::Hello {
             version: VERSION,
-            nonce: [1; 32],
+            public: [1; 32],
         },
         Message::Auth {
             version: VERSION,
-            nonce: [2; 32],
+            public: [2; 32],
             tag: [3; 32],
         },
         Message::Image {
@@ -120,7 +120,8 @@ fn test_decode_is_strict() {
         }
         let key = ServiceKey::new([0x22; 32]);
         let frame = key
-            .session(&[3; 32], &[4; 32])
+            .fixed_session([3; 32], [4; 32])
+            .unwrap()
             .seal(Side::Client, &m)
             .unwrap();
         crate::testdata::harness::fuzz_service(&frame);
@@ -177,8 +178,8 @@ fn test_frames_are_bound_to_session_side_and_order() {
     assert!(!key.check_auth(&s, &[3; 32], &key.auth_tag(&s, &c)));
     assert!(!ServiceKey::new([8; 32]).check_auth(&s, &c, &key.auth_tag(&s, &c)));
 
-    let mut client = key.session(&s, &c);
-    let mut server = key.session(&s, &c);
+    let mut client = key.fixed_session(s, c).unwrap();
+    let mut server = key.fixed_session(s, c).unwrap();
     let f1 = client.seal(Side::Client, &Message::Capabilities).unwrap();
     let f2 = client.seal(Side::Client, &Message::Done).unwrap();
     let (b1, b2) = (sealed(&f1), sealed(&f2));
@@ -192,18 +193,24 @@ fn test_frames_are_bound_to_session_side_and_order() {
     assert!(server.clone().open(Side::Client, b1).is_err());
     assert_eq!(server.open(Side::Client, b2).unwrap(), Message::Done);
     // Reflected back as if the server sent it.
-    let mut c2 = key.session(&s, &c);
+    let mut c2 = key.fixed_session(s, c).unwrap();
     assert!(c2.open(Side::Server, b1).is_err());
     // Another connection's session, a changed byte, a cut frame.
-    let mut other = key.session(&s, &[9; 32]);
+    let mut other = key.fixed_session(s, [9; 32]).unwrap();
     assert!(other.open(Side::Client, b1).is_err());
     for i in 0..b1.len() {
         let mut changed = b1.to_vec();
         changed[i] ^= 1;
-        assert!(key.session(&s, &c).open(Side::Client, &changed).is_err());
+        assert!(
+            key.fixed_session(s, c)
+                .unwrap()
+                .open(Side::Client, &changed)
+                .is_err()
+        );
     }
     assert!(
-        key.session(&s, &c)
+        key.fixed_session(s, c)
+            .unwrap()
             .open(Side::Client, &b1[..b1.len() - 1])
             .is_err()
     );
@@ -457,18 +464,20 @@ fn test_bad_frame_after_auth_drops_the_connection() {
         side: Side::Client,
         session: None,
     };
-    let Message::Hello { nonce: sn, .. } = c.recv().unwrap() else {
+    let Message::Hello { public: sn, .. } = c.recv().unwrap() else {
         panic!("hello")
     };
-    let cn = [4; 32];
+    let cn = Exchange::with_secret(Side::Client, [4; 32]).public();
     c.send(&Message::Auth {
         version: VERSION,
-        nonce: cn,
+        public: cn,
         tag: key().auth_tag(&sn, &cn),
     })
     .unwrap();
-    // A frame tagged under another session.
-    let mut other = key().session(&sn, &[5; 32]);
+    // A frame sealed under another session: another client secret.
+    let mut other = Exchange::with_secret(Side::Client, [5; 32])
+        .finish(&key(), &sn)
+        .unwrap();
     s.write_all(&other.seal(Side::Client, &Message::Capabilities).unwrap())
         .unwrap();
     let mut b = [0u8; 1];
@@ -544,4 +553,65 @@ fn test_audio_job_over_the_service_writes_checked_files() {
     );
     server.stop().unwrap();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn test_exchange_gives_both_sides_the_same_keys() {
+    let key = ServiceKey::new([0x31; 32]);
+    let server = Exchange::new(Side::Server).unwrap();
+    let client = Exchange::new(Side::Client).unwrap();
+    let (sp, cp) = (server.public(), client.public());
+    assert_ne!(sp, cp);
+    let mut s = server.finish(&key, &cp).unwrap();
+    let mut c = client.finish(&key, &sp).unwrap();
+    let f = c.seal(Side::Client, &Message::Capabilities).unwrap();
+    assert_eq!(
+        s.open(Side::Client, sealed(&f)).unwrap(),
+        Message::Capabilities
+    );
+    let f = s.seal(Side::Server, &Message::Done).unwrap();
+    assert_eq!(c.open(Side::Server, sealed(&f)).unwrap(), Message::Done);
+}
+
+#[test]
+fn test_exchange_keys_depend_on_the_shared_key_and_each_connection() {
+    let key = ServiceKey::new([0x31; 32]);
+    let mut a = key.fixed_session([1; 32], [2; 32]).unwrap();
+    let f = a.seal(Side::Client, &Message::Capabilities).unwrap();
+    // Another shared key, or another X25519 key on either side, does not
+    // open it: knowing the shared key is not enough without this
+    // connection's X25519 secrets.
+    for mut other in [
+        ServiceKey::new([0x32; 32])
+            .fixed_session([1; 32], [2; 32])
+            .unwrap(),
+        key.fixed_session([1; 32], [3; 32]).unwrap(),
+        key.fixed_session([4; 32], [2; 32]).unwrap(),
+    ] {
+        assert!(other.open(Side::Client, sealed(&f)).is_err());
+    }
+    // Fresh keys each time: two exchanges never give the same session.
+    let s1 = Exchange::new(Side::Server).unwrap().public();
+    let s2 = Exchange::new(Side::Server).unwrap().public();
+    assert_ne!(s1, s2);
+}
+
+#[test]
+fn test_unusable_public_keys_are_refused() {
+    let key = ServiceKey::new([0x31; 32]);
+    // The zero point and another low-order point give no shared secret.
+    let mut order8 = [0u8; 32];
+    order8[0] = 1;
+    for bad in [[0u8; 32], order8] {
+        assert!(
+            Exchange::new(Side::Server)
+                .unwrap()
+                .finish(&key, &bad)
+                .is_err()
+        );
+    }
+    // A side's own key sent back.
+    let e = Exchange::new(Side::Server).unwrap();
+    let own = e.public();
+    assert!(e.finish(&key, &own).is_err());
 }

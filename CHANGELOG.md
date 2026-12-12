@@ -77,7 +77,10 @@
   connection cap, a cap on concurrent video and audio jobs, handshake and
   idle timeouts. The client proves the shared key with keyed BLAKE3
   (D-040); every later frame is encrypted with ChaCha20-Poly1305 under a
-  key per connection and direction, bound to side and sequence (D-042).
+  key per connection and direction, bound to side and sequence (D-042),
+  from a fresh X25519 exchange per connection and the shared key, so
+  recorded traffic stays sealed if the key leaks later (D-048, protocol
+  version 2).
   Jobs are refused by size before their data is sent; every file returned
   is checked against the manifest. `service::protocol` is sans IO and
   fuzzed (target `service`).
@@ -263,7 +266,10 @@
   the video size limits, not only tracks whose handler says video.
 - The video source's ffprobe run counts against `limits.video_time_ms`.
 - Resize and the conversion to 16-bit sRGB are faster with the same
-  output bytes: about 1.6x on the image stages before encoding
+  output bytes: about 2.3x on the image stages before encoding, with AVX2
+  and NEON kernels picked at run time and identical to the plain loops
+  bit for bit (D-047; `MEDIA_FORGE_SIMD=off` forces the plain loops). An
+  eager job resizes each width once for all its formats
   (`docs/PERFORMANCE.md`).
 
 ---

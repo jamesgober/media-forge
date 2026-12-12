@@ -16,6 +16,7 @@ mod taps;
 use crate::color::transfer;
 use crate::error::{Error, Result};
 use crate::frame::{Frame, Sample};
+use crate::sys::simd::{self, Level};
 
 use taps::Taps;
 
@@ -134,6 +135,8 @@ pub struct Resampler {
     next_in: u32,
     next_out: u32,
     out: Vec<f32>,
+    /// Which kernels run (D-047); every level gives the same bits.
+    level: Level,
 }
 
 impl Resampler {
@@ -165,7 +168,14 @@ impl Resampler {
             next_in: 0,
             next_out: 0,
             out,
+            level: simd::level(),
         })
+    }
+
+    /// The same resampler with the kernels of `level`.
+    pub(crate) fn with_level(mut self, level: Level) -> Self {
+        self.level = level;
+        self
     }
 
     /// Feed the next source row (`src.0 * channels` samples). `emit` is
@@ -190,10 +200,10 @@ impl Resampler {
             let slot = r as usize % self.slots;
             let dst = &mut self.ring[slot * width..(slot + 1) * width];
             match self.channels {
-                1 => horizontal::<1>(&self.h, row, dst),
-                2 => horizontal::<2>(&self.h, row, dst),
-                3 => horizontal::<3>(&self.h, row, dst),
-                _ => horizontal::<4>(&self.h, row, dst),
+                1 => horizontal::<1>(&self.h, row, dst, self.level),
+                2 => horizontal::<2>(&self.h, row, dst, self.level),
+                3 => horizontal::<3>(&self.h, row, dst, self.level),
+                _ => horizontal::<4>(&self.h, row, dst, self.level),
             }
         }
         while self.next_out < self.dst.1 && self.v.end(self.next_out as usize) <= r + 1 {
@@ -220,6 +230,9 @@ impl Resampler {
                 &self.ring[slot * width..(slot + 1) * width]
             })
             .collect();
+        if simd::vertical(self.level, weights, &rows, &mut self.out) {
+            return;
+        }
         // A block of the row is summed over every tap in registers, in tap
         // order from zero, as a whole-row pass per tap would.
         const BLOCK: usize = 32;
@@ -245,11 +258,17 @@ fn alloc(n: Option<usize>) -> Result<Vec<f32>> {
     Ok(v)
 }
 
-fn horizontal<const C: usize>(taps: &Taps, src: &[f32], dst: &mut [f32]) {
-    let pixels = src.as_chunks::<C>().0;
-    let out = dst.as_chunks_mut::<C>().0;
+fn horizontal<const C: usize>(taps: &Taps, src: &[f32], dst: &mut [f32], level: Level) {
     let stride = taps.stride();
     let mut x = 0;
+    if C == 4
+        && let Some(done) =
+            simd::horizontal4(level, taps.starts(), taps.all_padded(), stride, src, dst)
+    {
+        x = done;
+    }
+    let pixels = src.as_chunks::<C>().0;
+    let out = dst.as_chunks_mut::<C>().0;
     // Four outputs at once, each summing its own taps in order, so their
     // chains of multiply-adds overlap. Past `count` the weights are zero
     // and add exactly 0.0, so the sums equal the one-at-a-time loop's.
@@ -293,6 +312,8 @@ pub(crate) mod sealed {
         fn to_f32(self) -> f32;
         fn to_index(self) -> usize;
         fn from_unit(v: f32, max: f32) -> Self;
+        /// A code from [`round_unit`], which is at most the type's maximum.
+        fn from_code(c: u32) -> Self;
     }
     /// `x.round()` for `x` in 0 to 65535, without the library call that
     /// `round` is on baseline x86-64: the fraction `x - trunc(x)` is exact
@@ -313,6 +334,9 @@ pub(crate) mod sealed {
         fn from_unit(v: f32, max: f32) -> Self {
             round_unit(v, max) as u8
         }
+        fn from_code(c: u32) -> Self {
+            c as u8
+        }
     }
     impl Sealed for u16 {
         fn to_f32(self) -> f32 {
@@ -323,6 +347,9 @@ pub(crate) mod sealed {
         }
         fn from_unit(v: f32, max: f32) -> Self {
             round_unit(v, max) as u16
+        }
+        fn from_code(c: u32) -> Self {
+            c as u16
         }
     }
 }
@@ -341,6 +368,18 @@ pub(crate) mod sealed {
 /// # Ok::<(), media_forge::Error>(())
 /// ```
 pub fn resize<T: Resizable>(
+    src: &Frame<T>,
+    transfer: Transfer,
+    width: u32,
+    height: u32,
+    filter: Filter,
+) -> Result<Frame<T>> {
+    resize_at(simd::level(), src, transfer, width, height, filter)
+}
+
+/// [`resize`] with the kernels of `level`.
+pub(crate) fn resize_at<T: Resizable>(
+    level: Level,
     src: &Frame<T>,
     transfer: Transfer,
     width: u32,
@@ -369,7 +408,10 @@ pub fn resize<T: Resizable>(
     // 4-wide multiply-add; the arithmetic per channel, and so the output,
     // is the same.
     let lanes = if ch == 3 { 4 } else { ch };
-    let mut r = Resampler::new((src.width(), src.height()), (width, height), lanes, filter)?;
+    let mut r = Resampler::new((src.width(), src.height()), (width, height), lanes, filter)?
+        .with_level(level);
+    let encode = transfer::encode_table();
+    let mut codes = vec![0u32; width as usize * lanes];
     let mut out = Frame::<T>::new(width, height, layout)?
         .with_bit_depth(src.bit_depth())?
         .with_color(src.color().clone());
@@ -415,9 +457,17 @@ pub fn resize<T: Resizable>(
             let pixels = o.chunks_exact(lanes).zip(dst.chunks_exact_mut(ch));
             if !alpha && srgb {
                 // Dividing by an alpha of exactly 1 changes nothing.
-                for (px, d) in pixels {
-                    for c in 0..ch {
-                        d[c] = T::from_unit(transfer::encode_srgb(px[c]), max);
+                if simd::encode_srgb(level, encode, max, o, &mut codes) {
+                    for (px, d) in codes.chunks_exact(lanes).zip(dst.chunks_exact_mut(ch)) {
+                        for c in 0..ch {
+                            d[c] = T::from_code(px[c]);
+                        }
+                    }
+                } else {
+                    for (px, d) in pixels {
+                        for c in 0..ch {
+                            d[c] = T::from_unit(transfer::encode_srgb_in(encode, px[c]), max);
+                        }
                     }
                 }
                 return Ok(());

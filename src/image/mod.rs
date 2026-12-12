@@ -289,6 +289,9 @@ pub(crate) fn run(
     let mut renditions = Vec::new();
     let mut deferred = Vec::new();
     let mut entries = Vec::new();
+    // Outputs of one crop and size (one per format) are next to each other
+    // in the plan; the resized frame is made once for them.
+    let mut last: Option<(crate::plan::Crop, u32, u32, crate::frame::Frame<u16>)> = None;
     for p in &plan.outputs {
         let mut entry = Entry::planned(p, key, template)?;
         if p.deferred {
@@ -301,7 +304,19 @@ pub(crate) fn run(
                 name: p.name(key)?,
             });
         } else {
-            let r = build(&m, p, key, config, marks)?;
+            let fresh =
+                !matches!(&last, Some((c, w, h, _)) if (*c, *w, *h) == (p.crop, p.width, p.height));
+            if fresh {
+                // The previous frame goes before the next is made, so only
+                // one is held at a time.
+                drop(last.take());
+                last = Some((p.crop, p.width, p.height, render::sized(&m, p)?));
+            }
+            let sized = last
+                .as_ref()
+                .map(|l| &l.3)
+                .ok_or_else(|| Error::invalid("image", "rendition frame"))?;
+            let r = finish_build(sized, p, key, config, marks)?;
             entry.built = Some(manifest::Built {
                 content: r.content.to_hex(),
                 bytes: r.bytes.len() as u64,
@@ -372,7 +387,18 @@ fn build(
     config: &Config,
     marks: &BTreeMap<String, Watermark>,
 ) -> Result<Rendition> {
-    let b = render::render(m, p, config, marks)?;
+    finish_build(&render::sized(m, p)?, p, key, config, marks)
+}
+
+/// A rendition from its resized frame (see [`render::sized`]).
+fn finish_build(
+    sized: &crate::frame::Frame<u16>,
+    p: &Planned,
+    key: &OriginalKey,
+    config: &Config,
+    marks: &BTreeMap<String, Watermark>,
+) -> Result<Rendition> {
+    let b = render::finish(sized, p, config, marks)?;
     Ok(Rendition {
         name: p.name(key)?,
         content: ContentId::of(&b.bytes),
@@ -504,4 +530,16 @@ pub struct Stages {
 pub fn bench_stages(bytes: &[u8], config: &Config) -> Result<Stages> {
     let original = Original::new(bytes, &config.limits)?;
     render::stages(&original, config)
+}
+
+/// The whole eager job under `config` (decode, every rendition encoded and
+/// searched to its target), for throughput measurements. Benchmarks only.
+#[doc(hidden)]
+pub fn bench_process(bytes: &[u8], config: &Config) -> Result<ImageOutput> {
+    let original = Original::new(bytes, &config.limits)?;
+    let request = Request {
+        eager: true,
+        ..Request::default()
+    };
+    run(config, &BTreeMap::new(), &original, &request)
 }

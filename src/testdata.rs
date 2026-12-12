@@ -10,6 +10,8 @@ pub mod fuzz;
 #[doc(hidden)]
 pub mod harness;
 #[doc(hidden)]
+pub mod simd;
+#[doc(hidden)]
 pub mod video;
 
 /// CRC-32 (IEEE), as PNG chunks use.

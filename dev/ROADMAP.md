@@ -64,17 +64,17 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 - [ ] Symphonia decode adapter, in process, for deployments without ffmpeg (P2).
 - [x] Opus and AAC through ffmpeg; FLAC master; waveform peaks.
 - [x] Service protocol, server and client; `Processor` trait; observer hooks.
-  - Keyed BLAKE3 frame tags (D-040).
+  - Keyed BLAKE3 frame tags (D-040); ChaCha20-Poly1305 frames (D-042); X25519 forward secrecy (D-048).
 - [x] Perceptual hash; Linux seccomp, Windows mitigation policies.
   - Worker sandbox (D-041); macOS sandbox profile stays P2.
 - [x] Attack test T14; protocol fuzzing.
 
 ## v0.6.0 - Optimisation
 - [ ] Full comparison against libvips, sharp, ImageMagick and ffmpeg presets at equal perceptual quality; `docs/PERFORMANCE.md`.
-  - Harness `bench-compare/`; spike pipeline and SSIMULACRA2 measured; resize 1.6x faster with the same bytes (D-044).
+  - Harness `bench-compare/`; spike pipeline and SSIMULACRA2 measured; resize faster with the same bytes (D-044, D-047); non-encode stages 2.4x the spike, target restated (D-047).
   - libvips, sharp, ImageMagick, real uploads, video footage and the reference box still to come.
 - [ ] Shrink-on-load and SIMD decisions (O-6) made from measurements.
-  - Shrink-on-load: not at 0.6 (D-045). Worker reuse: no (D-046). SIMD: measured, open.
+  - Shrink-on-load: not at 0.6 (D-045). Worker reuse: no (D-046). SIMD: kernels in `src/sys` (D-047).
 
 ## v0.7.0 - Hardening
 - [ ] Extended fuzz campaigns; 24 h soak; macOS sandbox depth; review of every threat test.

@@ -24,6 +24,12 @@ fn main() {
         cascade(&corpus(&dir, 12));
         return;
     }
+    if args.get(1).is_some_and(|a| a == "--throughput") {
+        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let threads = args.get(3).and_then(|t| t.parse().ok());
+        throughput(&corpus(&dir, 12), threads);
+        return;
+    }
     if args.get(1).is_some_and(|a| a == "--metric") {
         let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
         metric_by_size(&corpus(&dir, 6));
@@ -511,6 +517,30 @@ fn resize_only() {
             std::hint::black_box(out);
         }
         println!("{name}: {:.1} ms", best.as_secs_f64() * 1000.0);
+        // The filter alone, on rows already in linear light, four lanes.
+        let line = vec![0.25f32; f.width() as usize * 4];
+        let mut best = Duration::MAX;
+        for _ in 0..10 {
+            let t = Instant::now();
+            let mut r = media_forge::resize::Resampler::new(
+                (f.width(), f.height()),
+                (w, h),
+                4,
+                Filter::Lanczos3,
+            )
+            .expect("resampler");
+            let mut sink = 0.0f32;
+            for _ in 0..f.height() {
+                r.push_row(&line, |_, o| {
+                    sink += o[0];
+                    Ok(())
+                })
+                .expect("row");
+            }
+            best = best.min(t.elapsed());
+            std::hint::black_box(sink);
+        }
+        println!("  filter alone: {:.1} ms", best.as_secs_f64() * 1000.0);
     }
 }
 
@@ -589,4 +619,67 @@ Ladder from the master, mean per file: direct {:.1} ms, cascaded {:.1} ms.",
         direct_ms / n,
         cascade_ms / n
     );
+}
+
+/// Images per hour with every core busy, one image per thread at a time,
+/// as a service sees them: the non-encode stages (ours and the spike's)
+/// and the whole eager job with a JPEG-only ladder.
+fn throughput(files: &[PathBuf], threads: Option<usize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let threads =
+        threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let data: Vec<Vec<u8>> = files
+        .iter()
+        .map(|p| std::fs::read(p).expect("read"))
+        .collect();
+    const REPEAT: usize = 4;
+    let jobs = data.len() * REPEAT;
+    let run = |work: &(dyn Fn(&[u8]) + Sync)| {
+        let next = AtomicUsize::new(0);
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= jobs {
+                            break;
+                        }
+                        work(&data[i % data.len()]);
+                    }
+                });
+            }
+        });
+        t.elapsed()
+    };
+    let per_hour = |d: Duration| jobs as f64 / d.as_secs_f64() * 3600.0;
+    let config = Config::default();
+    let ours = run(&|b| {
+        std::hint::black_box(media_forge::image::bench_stages(b, &config).expect("stages"));
+    });
+    let spike = run(&|b| {
+        std::hint::black_box(spike_stages(b));
+    });
+    let mut jpeg = Config::default();
+    jpeg.image.formats = vec![media_forge::Format::Jpeg];
+    let full = run(&|b| {
+        std::hint::black_box(media_forge::image::bench_process(b, &jpeg).expect("process"));
+    });
+    println!(
+        "## Throughput, {threads} threads, {jobs} images ({} files, {REPEAT} times each)
+",
+        data.len()
+    );
+    println!("| work | wall s | images per hour |");
+    println!("|---|---|---|");
+    for (name, d) in [
+        ("non-encode stages, media-forge", ours),
+        ("non-encode stages, spike", spike),
+        (
+            "whole eager job, JPEG ladder of 7 widths searched to target",
+            full,
+        ),
+    ] {
+        println!("| {name} | {:.1} | {:.0} |", d.as_secs_f64(), per_hour(d));
+    }
 }
