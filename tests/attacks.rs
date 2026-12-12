@@ -505,4 +505,125 @@ mod video {
         no_partial_files(&out);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    fn ffprobe_duration_s(path: &Path) -> f64 {
+        let o = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().parse().unwrap()
+    }
+
+    #[test]
+    fn t9_audio_length_and_layout_are_checked_from_the_sound() {
+        if !ffmpeg_ok() {
+            return;
+        }
+        let dir = scratch("t9a");
+        // A FLAC whose header counts one second, followed by the frames of
+        // a six-second file (their timestamps start again at zero): ffprobe
+        // believes the header; the samples are counted as they decode.
+        let short = dir.join("short.flac");
+        let long = dir.join("long.flac");
+        make_clip(&short, "sine=duration=1", &[]);
+        make_clip(&long, "sine=duration=6", &[]);
+        let long = std::fs::read(&long).unwrap();
+        // Skip "fLaC" and the metadata blocks to the first frame.
+        let mut at = 4;
+        loop {
+            let last = long[at] & 0x80 != 0;
+            at += 4 + u32::from_be_bytes([0, long[at + 1], long[at + 2], long[at + 3]]) as usize;
+            if last {
+                break;
+            }
+        }
+        let mut bytes = std::fs::read(&short).unwrap();
+        bytes.extend_from_slice(&long[at..]);
+        let liar = dir.join("liar.flac");
+        std::fs::write(&liar, bytes).unwrap();
+        assert!(ffprobe_duration_s(&liar) < 2.0);
+        let mut c = Config::default();
+        c.limits.audio_duration_ms = 3_000;
+        let out = dir.join("o1");
+        let e = media_forge::audio::process_with(&c, &liar, &out).unwrap_err();
+        assert_eq!(e.code(), "refused.duration", "{e}");
+        assert!(e.to_string().contains("3000 ms"), "{e}");
+        no_partial_files(&out);
+        // More channels than the limit.
+        let wide = dir.join("wide.wav");
+        make_clip(&wide, "sine=duration=1", &["-ac", "6"]);
+        let mut c = Config::default();
+        c.limits.audio_channels = 2;
+        let e = media_forge::audio::process_with(&c, &wide, &dir.join("o2")).unwrap_err();
+        assert_eq!(e.code(), "refused.corrupt", "{e}");
+        assert!(!dir.join("o2").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t10_audio_paths_and_tags_never_become_arguments() {
+        if !ffmpeg_ok() {
+            return;
+        }
+        let dir = scratch("t10a");
+        let hostile = dir.join("a b;$(touch pwned)&'%PATH%'[in]");
+        std::fs::create_dir_all(&hostile).unwrap();
+        let input = hostile.join("-i concat;x.flac");
+        make_clip(
+            &input,
+            "sine=duration=2",
+            &[
+                "-metadata",
+                "title=x';volume=0[out];$(touch pwned)",
+                "-metadata",
+                "artist=-y -f lavfi -i anullsrc",
+            ],
+        );
+        let out = hostile.join("out -y");
+        let mut c = Config::default();
+        c.audio.flac_master = true;
+        let r = media_forge::audio::process_with(&c, &input, &out).expect("process");
+        let master = r.master.expect("master");
+        for path in r.renditions.iter().map(|x| &x.path).chain([&master.path]) {
+            let b = std::fs::read(path).unwrap();
+            for bad in [&b"volume=0"[..], b"pwned", b"anullsrc"] {
+                assert!(
+                    !b.windows(bad.len()).any(|w| w == bad),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+        assert!(!Path::new("pwned").exists() && !hostile.join("pwned").exists());
+        no_partial_files(&out);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t11_audio_runs_are_stopped_at_the_time_limit() {
+        if !ffmpeg_ok() {
+            return;
+        }
+        let dir = scratch("t11a");
+        let src = dir.join("long.wav");
+        make_clip(&src, "anoisesrc=duration=120:color=pink", &["-ac", "2"]);
+        let mut c = Config::default();
+        c.limits.audio_time_ms = 400;
+        let out = dir.join("o");
+        let t = Instant::now();
+        let e = media_forge::audio::process_with(&c, &src, &out).unwrap_err();
+        assert_eq!(e.code(), "engine.failed", "{e}");
+        assert!(e.to_string().contains("time"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        no_partial_files(&out);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

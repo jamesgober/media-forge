@@ -76,7 +76,7 @@ let audio = media_forge::audio::process("reel.wav", "out/")?;
 | `image::process` **(in)** | `fn process(&[u8]) -> Result<ImageOutput>` | `Config::default()`, every width in `image.widths`, deferred files built too |
 | `image::convert` **(in)** | `fn convert(&[u8], Format) -> Result<Rendition>` | one output, capped at `image.max_width` x `image.max_height`; alpha turns JPEG into PNG, a graphic asked for as AVIF comes back as lossless WebP |
 | `video::process` **(in)** | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<VideoOutput>` | default ladder as `<rung>p.<codec>.mp4`, poster, preview and sprite; `video::process_with(&Config, ..)` takes a config |
-| `audio::process` | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<AudioOutput>` | default formats, loudness, waveform |
+| `audio::process` **(in)** | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<AudioOutput>` | Opus and AAC normalized to -16 LUFS, waveform; `audio::process_with(&Config, ..)` takes a config |
 
 `Probe` **(in)** fields: `format`, `kind`, `width`, `height`, `orientation`, `bit_depth`, `has_alpha`, `cmyk`, `frames`, `has_icc`, `nclx`, `exif` (parsed, bounded), `has_gain_map`, `media`; methods `display_size()` (after orientation) and `has_gps()`.
 
@@ -287,7 +287,7 @@ c.validate()?;   // every problem at once, as Error::Config(Vec<String>)
 | `image` | `formats`, `max_width`, `max_height`, `master_max_edge`, `widths`, `deferred` (`avif:1920, avif:2560`), `output_color` (`srgb`, `keep-wide`), `avif_bit_depth` (8, 10); 0.3 adds `path_template` |
 | `quality` | `target_large`, `target_small`, `small_max_width`, `max_probes`, `tolerance` |
 | `video` | `max_width`, `max_height`, `ladder` (`1080@5000, 720@2800`), `av1_rungs`, `cmaf_over_s`, `preview_s`, `sprite_every_s`, `ffmpeg`, `per_title` (default on), `vmaf_target` (default 93) |
-| `audio` | `opus_music_kbps`, `opus_voice_kbps`, `aac_kbps`, `loudness_lufs`, `true_peak_dbtp`, `flac_master`, `waveform` |
+| `audio` | `opus_music_kbps`, `opus_voice_kbps`, `aac_kbps`, `loudness_lufs`, `true_peak_dbtp`, `flac_master`, `waveform`, `normalize` (`tag`, `bake`), `class` (`auto`, `music`, `voice`), `aac` (default on) |
 | `limits` | every `Limits` field, `memory_total` and `queue_jobs` (for `submit`) included; sizes take `KiB`/`MiB`/`GiB`, durations `ms`/`s`/`min`/`h` |
 | `metadata` | `keep` (`copyright`, `artist`), `extract` (`capture_time`, `gps`) |
 | `presets.<name>` | `widths`, `aspect` (`4:3`), `size` (`1200x630`), `formats`, `quality`, `watermark`; `none` clears a field |
@@ -368,8 +368,18 @@ let out = forge.audio("reel.wav").voice().run("out/")?;
 | Item | Notes |
 |---|---|
 | `AudioJob` | `.voice()` / `.music()` (bitrate class), `.normalize(Gain::Tag \| Gain::Bake)`, `.no_waveform()`, `.run(out_dir) -> Result<AudioOutput>` |
-| `AudioOutput` | `renditions` (Opus WebM, AAC M4A, optional FLAC), `loudness` (integrated LUFS, true peak, range), `gain_db`, `waveform` (peaks), `manifest()` |
-| `audio::loudness(&[f32], rate, channels)` | BS.1770 measurement on its own (Tier 3) |
+| `audio::process_with(&Config, input, out_dir)` **(in)** | the same choices through `config.audio`: `class`, `normalize`, `waveform`, `aac`, `flac_master` |
+| `AudioOutput` **(in)** | `renditions` (`AudioRendition`: path, codec, bytes, bit rate, duration, sample rate, channels, measured `loudness`; Opus WebM first, then AAC M4A), `master` (the FLAC master, when configured), `loudness` (the source: integrated LUFS, range, true peak, sample peak), `class`, `gain_db`, `target_met`, `waveform` (path of the JSON); `manifest()` comes with the forge job |
+| `audio::loudness(&[f32], rate, channels) -> Result<Loudness>` **(in)** | BS.1770 measurement on its own (Tier 3): 8 to 384 kHz, 1 to 8 channels (5 and 6 as L R C Ls Rs and L R C LFE Ls Rs); `audio::Meter` streams |
+
+The source's first audio track (of an audio file or a video) is decoded by ffmpeg in its own contained process and streamed as 48 kHz float to our meter (BS.1770 gated loudness, EBU Tech 3342 range, 4x oversampled true peak) and waveform, in the channels delivered: mono stays mono, everything else is mixed to stereo. The length limit is enforced on the decoded samples as they arrive, so a header that understates the length changes nothing (D-038).
+
+- `Gain::Tag` (default): a linear gain only. Opus carries it in its header's output gain, which every Opus decoder applies; AAC has no field players apply, so the same gain goes into its samples. The gain is held under `audio.true_peak_dbtp`, so a quiet source with loud peaks may stay under the target (`target_met` false).
+- `Gain::Bake`: the full gain in the samples, with a limiter at four times the rate half a dB under the ceiling when the peaks need it.
+- Class: speech-like sound (one channel, or two nearly identical, with frequent pauses) gets `opus_voice_kbps` and Opus's speech mode; anything unclear is music.
+- The FLAC master keeps the source's samples, rate and channels. Tags, chapters and cover art are dropped from every output.
+- Every lossy output is probed (one audio stream, codec, channels, duration within 300 ms) and decoded and measured again (within 1 LU of the plan) before it replaces its `.part` file.
+- `waveform.json`: the audiowaveform format, version 2: one merged channel, 8 bits, 100 pixels a second, neighbours merged past 20,000 pixels, with the gain applied.
 
 ---
 

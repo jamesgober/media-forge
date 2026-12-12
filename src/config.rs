@@ -188,6 +188,31 @@ pub struct Rung {
     pub h264_kbps: u32,
 }
 
+/// How audio is brought to the loudness target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Gain {
+    /// A linear gain only, never compression, stored where the format
+    /// has a place for it: the Opus header's output gain, which every
+    /// Opus decoder applies. AAC has none that players apply, so there the
+    /// same linear gain goes into the samples. Held under the true-peak
+    /// ceiling, so a quiet source with loud peaks may stay under the
+    /// target. The default.
+    #[default]
+    Tag,
+    /// The full gain applied to the samples, with a limiter holding the
+    /// true peak under the ceiling.
+    Bake,
+}
+
+/// What the sound is, for the Opus bitrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioClass {
+    /// Music and everything else (`audio.opus_music_kbps`).
+    Music,
+    /// Speech (`audio.opus_voice_kbps`).
+    Voice,
+}
+
 /// Audio outputs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioConfig {
@@ -205,6 +230,12 @@ pub struct AudioConfig {
     pub flac_master: bool,
     /// Produce waveform peaks. Default true.
     pub waveform: bool,
+    /// Gain stored as a tag or baked in with a limiter. Default tag.
+    pub normalize: Gain,
+    /// Music or voice; `None` decides from the sound (default).
+    pub class: Option<AudioClass>,
+    /// Also make the AAC-LC fallback. Default true.
+    pub aac: bool,
 }
 
 /// Which decoders run in a separate, limited process.
@@ -312,6 +343,9 @@ impl Default for AudioConfig {
             true_peak_dbtp: -1.0,
             flac_master: false,
             waveform: true,
+            normalize: Gain::Tag,
+            class: None,
+            aac: true,
         }
     }
 }
@@ -555,6 +589,22 @@ impl Config {
             "audio.true_peak_dbtp" => self.audio.true_peak_dbtp = parse_f32(key, v)?,
             "audio.flac_master" => self.audio.flac_master = parse_bool(key, v)?,
             "audio.waveform" => self.audio.waveform = parse_bool(key, v)?,
+            "audio.aac" => self.audio.aac = parse_bool(key, v)?,
+            "audio.normalize" => {
+                self.audio.normalize = match v.trim() {
+                    "tag" => Gain::Tag,
+                    "bake" => Gain::Bake,
+                    _ => return Err(bad(key, v, "expected tag or bake")),
+                }
+            }
+            "audio.class" => {
+                self.audio.class = match v.trim() {
+                    "auto" => None,
+                    "music" => Some(AudioClass::Music),
+                    "voice" => Some(AudioClass::Voice),
+                    _ => return Err(bad(key, v, "expected auto, music or voice")),
+                }
+            }
             "metadata.keep" => {
                 let mut copyright = false;
                 let mut artist = false;

@@ -479,6 +479,22 @@ impl Ffmpeg {
         run_limited("ffmpeg", cmd, &[], max_out, timeout, limits)
     }
 
+    /// Run with arguments built by this crate and pass stdout to
+    /// `on_chunk` as it arrives, contained under `limits`. `on_chunk`
+    /// returns false to stop the process; the result is then `Ok(false)`.
+    pub(crate) fn read(
+        &self,
+        args: &[std::ffi::OsString],
+        timeout: Duration,
+        limits: &ChildLimits,
+        on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<bool> {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(["-hide_banner", "-nostats", "-nostdin", "-loglevel", "error"]);
+        cmd.args(args);
+        run_reading("ffmpeg", cmd, timeout, limits, on_chunk)
+    }
+
     /// Run with arguments built by this crate, feeding `input` on stdin and
     /// returning stdout, which must not exceed `max_out` bytes.
     #[allow(dead_code)] // used by the HEIC and video paths
@@ -653,6 +669,113 @@ pub(crate) fn run_streaming(
         ));
     }
     Ok(())
+}
+
+/// Largest piece of stdout handed to a reader at once.
+const CHUNK: usize = 64 * 1024;
+
+/// Spawn a contained process with stdin closed and pass its stdout to
+/// `on_chunk` in pieces as it arrives (the reader thread waits while the
+/// caller is busy, so memory stays bounded). `on_chunk` returns false to
+/// stop the process early: `Ok(false)`. `Ok(true)` when it ran to the end.
+pub(crate) fn run_reading(
+    engine: &'static str,
+    mut cmd: Command,
+    timeout: Duration,
+    limits: &ChildLimits,
+    on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<bool> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut child, contained) = spawn_contained(engine, &mut cmd, limits)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+    let reader = std::thread::Builder::new()
+        .name(format!("media-forge-{engine}-out"))
+        .spawn(move || {
+            let Some(mut out) = stdout else { return };
+            loop {
+                let mut buf = vec![0u8; CHUNK];
+                match out.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if tx.send(buf).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    let errs = std::thread::Builder::new()
+        .name(format!("media-forge-{engine}-err"))
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr {
+                let _ = (&mut r).take(STDERR_CAP as u64).read_to_end(&mut buf);
+                let _ = err_tx.send(buf);
+                let _ = std::io::copy(&mut r, &mut std::io::sink());
+            } else {
+                let _ = err_tx.send(buf);
+            }
+        });
+    let stop = |child: &mut std::process::Child, contained: &Contained| {
+        contained.kill();
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    if let Err(e) = reader.and(errs) {
+        stop(&mut child, &contained);
+        return Err(Error::engine(engine, format!("pipe thread: {e}")));
+    }
+    let deadline = Instant::now() + timeout;
+    let mut open = true;
+    let status = loop {
+        if open {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(chunk) => {
+                    if !on_chunk(&chunk) {
+                        stop(&mut child, &contained);
+                        return Ok(false);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => open = false,
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if Instant::now() >= deadline {
+            stop(&mut child, &contained);
+            return Err(Error::engine(engine, "timed out and was stopped"));
+        }
+        // Read everything already written before looking at the exit.
+        if open {
+            continue;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                stop(&mut child, &contained);
+                return Err(Error::engine(engine, format!("wait: {e}")));
+            }
+        }
+    };
+    drop(contained);
+    let err = err_rx.recv_timeout(GRACE).unwrap_or_default();
+    if !status.success() {
+        let text = String::from_utf8_lossy(&err);
+        let last = text.lines().last().unwrap_or("").trim().to_string();
+        return Err(Error::engine(
+            engine,
+            format!("exited with {status}: {last}"),
+        ));
+    }
+    Ok(true)
 }
 
 /// Spawn, feed, collect and reap one process under `limits`.

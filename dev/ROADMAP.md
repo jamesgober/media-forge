@@ -46,10 +46,8 @@ Exit: dealer photos from any phone or camera produce the full delivery set, scor
 
 ## v0.4.0 - Video
 Exit: phone and drone video produce a verified ladder, poster, preview and sprite, with HDR handled and watermarks burned in.
-- [ ] Own MP4/MOV/WebM header probe; ffprobe through the sandboxed launcher; limits.
-  - Done: own probe for MP4, MOV, 3GP, M4A, WebM and Matroska, with the video limits. Next: ffprobe for what only the bitstream says.
-- [ ] Typed ffmpeg driver, progress, timeouts; capability check.
-  - Done: containment (job objects, process groups), capabilities, ffprobe, progress, time limits. Next: the typed encode arguments with the pipeline.
+- [x] Own MP4/MOV/WebM header probe; ffprobe through the sandboxed launcher; limits.
+- [x] Typed ffmpeg driver, progress, timeouts; capability check.
 - [x] Ladder planner, MP4 fast start, CMAF with HLS and DASH.
   - Done: planner (D-036), MP4 fast start with output checks, CMAF with HLS and DASH (D-037).
 - [x] Per-title search (VMAF or sampled SSIMULACRA2).
@@ -59,8 +57,10 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 - [x] Fuzz the probe parsers; attack tests T9 to T11.
 
 ## v0.5.0 - Audio and service mode (feature complete)
-- [ ] Symphonia decode adapter; BS.1770 loudness, true peak; normalization as gain or baked.
-- [ ] Opus and AAC through ffmpeg; FLAC master; waveform peaks.
+- [x] BS.1770 loudness, true peak; normalization as gain or baked.
+  - Decode through ffmpeg in its contained process (D-038).
+- [ ] Symphonia decode adapter, in process, for deployments without ffmpeg (P2).
+- [x] Opus and AAC through ffmpeg; FLAC master; waveform peaks.
 - [ ] Service protocol, server and client; `Processor` trait; observer hooks.
 - [ ] Perceptual hash; Linux seccomp, Windows mitigation policies.
 - [ ] Attack test T14; protocol fuzzing.

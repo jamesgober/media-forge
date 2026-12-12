@@ -62,6 +62,16 @@
 - Video stills: the poster (the best of 8 frames by our own contrast and
   detail score, through the image pipeline), a muted preview clip from
   around it, and a sprite sheet with its WebVTT index.
+- Audio: `audio::process` and `audio::process_with` make Opus in WebM and
+  AAC-LC in M4A normalized to `audio.loudness_lufs`, an optional FLAC
+  master and audiowaveform JSON. Our BS.1770 meter (`audio::loudness`,
+  `audio::Meter`: gated loudness, EBU loudness range, 4x true peak, any
+  rate, up to 8 channels) measures the source as ffmpeg decodes it in a
+  contained process, and every output again. Gain as the Opus header
+  gain (`audio.normalize = tag`, default) or baked in with a limiter
+  (`bake`); voice or music bitrates (`audio.class`). The length limit is
+  counted on the decoded samples (D-038). Attack tests for hostile
+  lengths, channel counts, paths and tags, and the wall-time limit.
 - Per-title video quality (`video.per_title`, `video.vmaf_target`): each
   rendition's CRF searched on sampled segments, by VMAF when ffmpeg has
   libvmaf and by our SSIMULACRA2 otherwise, recorded on the rendition.
