@@ -44,10 +44,21 @@
   alpha planes, the clean aperture, 8, 10 and 12-bit, and the container's
   colour description over the bitstream's. A Y'CbCr to RGB converter of our
   own (BT.601, BT.709, BT.2020, identity; limited and full range; bilinear
-  chroma at the signalled position) serves AVIF now and HEIC next.
+  chroma at the signalled position) serves AVIF and HEIC.
 - JPEG XL decoding through jxl-rs: 8 and 16-bit, alpha, grey, embedded
   colour profiles, first frame of animations; tested against files made by
   libjxl.
+- HEIC decoding: our HEIF parser reads the container in safe Rust and sends
+  only the HEVC tiles, as one Annex B stream, to ffmpeg running as a
+  separate program. Grids (iPhone photos), 8, 10 and 12-bit, alpha planes,
+  crop, orientation, ICC and nclx colour; without nclx the colour comes from
+  the HEVC VUI, which we read ourselves. `heic::decode_with` takes a
+  configured ffmpeg.
+- `ffmpeg::Ffmpeg`: the driver for ffmpeg as a separate program. Arguments
+  are built from typed values only, with no shell; input on stdin, output on
+  stdout capped at the expected size, a wall time limit that stops the
+  process, and bounded stderr for error messages. CI installs ffmpeg on all
+  three systems and the HEIC tests fail there rather than skip.
 - Every third-party engine (zune-jpeg, mozjpeg, image-webp, libwebp, rav1d,
   rav1e, jxl-rs) runs on its own thread with a 16 MiB stack, so no codec
   depends on the caller's stack size, and an engine panic becomes an

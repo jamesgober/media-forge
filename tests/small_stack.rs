@@ -1,7 +1,8 @@
 //! Every codec entry point works from a caller thread with a small stack.
 //! Engines run on a thread of their own with a stack the library chooses;
 //! a 1 MiB Windows main thread once overflowed inside rav1d and aborted the
-//! process.
+//! process. HEIC runs this test in its unit tests, where a HEIC file can be
+//! built.
 #![cfg(all(
     feature = "jpeg",
     feature = "png",

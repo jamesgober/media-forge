@@ -32,6 +32,21 @@ jobs:
       # The avif-asm feature (part of --all-features) builds rav1e's x86_64
       # assembly, which needs NASM.
       - uses: ilammy/setup-nasm@v1
+      # HEIC tiles decode through ffmpeg, a separate program found at run
+      # time; with this variable set, the HEIC tests fail instead of
+      # skipping when it is missing.
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+      - name: Require ffmpeg in tests
+        shell: bash
+        run: echo "MEDIA_FORGE_REQUIRE_FFMPEG=1" >> "$GITHUB_ENV"
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy (default features)

@@ -5,10 +5,16 @@
 //! orientation still to apply. Decoders never apply orientation themselves,
 //! so every format goes through the same orientation step.
 
+#[cfg(any(feature = "avif", feature = "heic"))]
+mod assemble;
 #[cfg(feature = "avif")]
 mod av1;
 #[cfg(feature = "avif")]
 pub mod avif;
+#[cfg(feature = "heic")]
+pub mod heic;
+#[cfg(feature = "heic")]
+mod hevc;
 #[cfg(feature = "jpeg")]
 pub mod jpeg;
 #[cfg(feature = "jxl")]

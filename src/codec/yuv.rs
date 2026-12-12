@@ -42,6 +42,7 @@ pub(crate) enum ChromaPosition {
     /// MPEG-2 style).
     Vertical,
     /// On the top-left luma sample.
+    #[cfg_attr(not(feature = "avif"), allow(dead_code))]
     Colocated,
 }
 

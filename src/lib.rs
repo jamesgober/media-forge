@@ -34,6 +34,7 @@ pub mod codec;
 pub mod config;
 pub mod container;
 mod error;
+pub mod ffmpeg;
 pub mod frame;
 #[cfg(feature = "hash")]
 mod ids;

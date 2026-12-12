@@ -1,15 +1,14 @@
 //! AVIF: our HEIF container parser and rav1d decode; ravif (rav1e) encodes.
 
-use std::sync::Arc;
-
 use ravif::{BitDepth, Encoder, Img, RGB8, RGBA8};
 
+use super::Image;
+use super::assemble::{Canvas, attach_alpha, finish, with_icc};
 use super::av1;
 use super::yuv::{Rgb, Yuv};
-use super::{Image, Pixels};
-use crate::container::heif::{ColorInfo, Crop, Heif, ImageItem, ItemCodec};
+use crate::container::heif::{ColorInfo, Heif, ImageItem, ItemCodec};
 use crate::error::{Error, Refusal, Result};
-use crate::frame::{Color, Frame, Layout, Sample};
+use crate::frame::{Frame, Layout};
 use crate::limits::{Limits, estimate_image_memory};
 use crate::probe::probe_with;
 use crate::sniff::Format;
@@ -54,18 +53,10 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
         }
     };
     if let Some(alpha_id) = item.alpha {
-        rgb = attach_alpha(&heif, alpha_id, rgb, limits)?;
+        let obu = heif.item_data(alpha_id, limits.image_bytes)?;
+        rgb = attach_alpha(rgb, &av1::decode(&obu, limits)?)?;
     }
-    if let Some(c) = item.crop {
-        rgb = match rgb {
-            Rgb::U8(f) => Rgb::U8(crop(&f, c)?),
-            Rgb::U16(f) => Rgb::U16(crop(&f, c)?),
-        };
-    }
-    let pixels = match rgb {
-        Rgb::U8(f) => Pixels::U8(f),
-        Rgb::U16(f) => Pixels::U16(f),
-    };
+    let pixels = finish(rgb, item.crop)?;
     Ok(Image {
         pixels,
         orientation: item.orientation,
@@ -92,27 +83,12 @@ fn decode_yuv(heif: &Heif<'_>, id: u32, item: &ImageItem, limits: &Limits) -> Re
     Ok(yuv)
 }
 
-fn with_icc(rgb: Rgb, item: &ImageItem, limits: &Limits) -> Result<Rgb> {
-    let Some(ColorInfo::Icc(icc)) = &item.color else {
-        return Ok(rgb);
-    };
-    limits.check_metadata("icc", icc.len())?;
-    let color = Color {
-        cicp: None,
-        icc: Some(Arc::from(icc.as_slice())),
-    };
-    Ok(match rgb {
-        Rgb::U8(f) => Rgb::U8(f.with_color(color)),
-        Rgb::U16(f) => Rgb::U16(f.with_color(color)),
-    })
-}
-
 fn decode_item(heif: &Heif<'_>, id: u32, item: &ImageItem, limits: &Limits) -> Result<Rgb> {
     let yuv = decode_yuv(heif, id, item, limits)?;
     if (yuv.width, yuv.height) != (item.width, item.height) {
         return Err(Error::corrupt("avif: coded size differs from ispe"));
     }
-    with_icc(yuv.to_rgb()?, item, limits)
+    with_icc(yuv.to_rgb()?, item.color.as_ref(), limits)
 }
 
 fn decode_grid(heif: &Heif<'_>, item: &ImageItem, limits: &Limits) -> Result<Rgb> {
@@ -120,138 +96,15 @@ fn decode_grid(heif: &Heif<'_>, item: &ImageItem, limits: &Limits) -> Result<Rgb
         .grid
         .as_ref()
         .ok_or_else(|| Error::corrupt("avif: grid without layout"))?;
-    let mut out: Option<Rgb> = None;
+    let mut canvas = Canvas::new(grid.width, grid.height);
     for (k, &tile_id) in grid.tiles.iter().enumerate() {
         let col = k as u32 % grid.columns;
         let row = k as u32 / grid.columns;
         let yuv = decode_yuv(heif, tile_id, item, limits)?;
         let (tw, th) = (yuv.width, yuv.height);
-        let tile = yuv.to_rgb()?;
-        let (x0, y0) = (col * tw, row * th);
-        out = Some(match (out, tile) {
-            (None, Rgb::U8(t)) => {
-                let mut f = Frame::<u8>::new(grid.width, grid.height, t.layout())?
-                    .with_color(t.color().clone());
-                place(&mut f, &t, x0, y0)?;
-                Rgb::U8(f)
-            }
-            (None, Rgb::U16(t)) => {
-                let mut f = Frame::<u16>::new(grid.width, grid.height, t.layout())?
-                    .with_bit_depth(t.bit_depth())?
-                    .with_color(t.color().clone());
-                place(&mut f, &t, x0, y0)?;
-                Rgb::U16(f)
-            }
-            (Some(Rgb::U8(mut f)), Rgb::U8(t)) => {
-                place(&mut f, &t, x0, y0)?;
-                Rgb::U8(f)
-            }
-            (Some(Rgb::U16(mut f)), Rgb::U16(t)) => {
-                place(&mut f, &t, x0, y0)?;
-                Rgb::U16(f)
-            }
-            _ => return Err(Error::corrupt("avif: grid tiles differ in depth")),
-        });
+        canvas.put(yuv.to_rgb()?, col * tw, row * th)?;
     }
-    let out = out.ok_or_else(|| Error::corrupt("avif: empty grid"))?;
-    with_icc(out, item, limits)
-}
-
-/// Copy `tile` into `dst` at (x0, y0), clipped to `dst`.
-fn place<T: Sample>(dst: &mut Frame<T>, tile: &Frame<T>, x0: u32, y0: u32) -> Result<()> {
-    if tile.layout() != dst.layout() {
-        return Err(Error::corrupt("avif: grid tiles differ in layout"));
-    }
-    let ch = dst.layout().channels();
-    let w = tile.width().min(dst.width().saturating_sub(x0)) as usize;
-    for y in 0..tile.height() {
-        let Some(drow) = dst.row_mut(y0 + y) else {
-            break;
-        };
-        let srow = tile.row(y).ok_or_else(|| Error::corrupt("avif tile row"))?;
-        let at = x0 as usize * ch;
-        drow[at..at + w * ch].copy_from_slice(&srow[..w * ch]);
-    }
-    Ok(())
-}
-
-/// Cut the clean aperture out of a frame.
-fn crop<T: Sample>(f: &Frame<T>, c: Crop) -> Result<Frame<T>> {
-    let fits = u64::from(c.x) + u64::from(c.width) <= u64::from(f.width())
-        && u64::from(c.y) + u64::from(c.height) <= u64::from(f.height());
-    if !fits || c.width == 0 || c.height == 0 {
-        return Err(Error::corrupt("avif: clean aperture outside the image"));
-    }
-    let ch = f.layout().channels();
-    let mut out = Frame::<T>::new(c.width, c.height, f.layout())?
-        .with_bit_depth(f.bit_depth())?
-        .with_color(f.color().clone());
-    for (y, row) in out.rows_mut().enumerate() {
-        let src = f
-            .row(c.y + y as u32)
-            .ok_or_else(|| Error::corrupt("avif crop row"))?;
-        let at = c.x as usize * ch;
-        row.copy_from_slice(&src[at..at + c.width as usize * ch]);
-    }
-    Ok(out)
-}
-
-/// Decode the alpha item and add it as a fourth (or second) channel.
-fn attach_alpha(heif: &Heif<'_>, id: u32, rgb: Rgb, limits: &Limits) -> Result<Rgb> {
-    let obu = heif.item_data(id, limits.image_bytes)?;
-    let a = av1::decode(&obu, limits)?;
-    let (w, h) = match &rgb {
-        Rgb::U8(f) => (f.width(), f.height()),
-        Rgb::U16(f) => (f.width(), f.height()),
-    };
-    if (a.width, a.height) != (w, h) {
-        return Err(Error::corrupt("avif: alpha size differs from the image"));
-    }
-    let max = f32::from(((1u32 << a.bit_depth) - 1) as u16);
-    let s = f32::from(1u16 << (a.bit_depth - 8));
-    let norm = |v: u16| -> f32 {
-        let v = f32::from(v);
-        let n = if a.full_range {
-            v / max
-        } else {
-            (v - 16.0 * s) / (219.0 * s)
-        };
-        n.clamp(0.0, 1.0)
-    };
-    Ok(match rgb {
-        Rgb::U8(f) => {
-            let alpha: Vec<u8> =
-                a.y.iter()
-                    .map(|&v| (norm(v) * 255.0).round() as u8)
-                    .collect();
-            Rgb::U8(add_alpha(f, &alpha)?)
-        }
-        Rgb::U16(f) => {
-            let top = f32::from(((1u32 << f.bit_depth()) - 1) as u16);
-            let alpha: Vec<u16> =
-                a.y.iter()
-                    .map(|&v| (norm(v) * top).round() as u16)
-                    .collect();
-            Rgb::U16(add_alpha(f, &alpha)?)
-        }
-    })
-}
-
-fn add_alpha<T: Sample>(f: Frame<T>, alpha: &[T]) -> Result<Frame<T>> {
-    let layout = f.layout();
-    let ch = layout.channels();
-    let (w, h, depth, color) = (f.width(), f.height(), f.bit_depth(), f.color().clone());
-    let src = f.into_vec();
-    let mut data = Vec::new();
-    data.try_reserve_exact(src.len() + alpha.len())
-        .map_err(|_| Error::invalid("avif alpha", "out of memory"))?;
-    for (px, &a) in src.chunks_exact(ch).zip(alpha) {
-        data.extend_from_slice(px);
-        data.push(a);
-    }
-    Ok(Frame::from_vec(w, h, layout.with_alpha(), data)?
-        .with_bit_depth(depth)?
-        .with_color(color))
+    with_icc(canvas.finish()?, item.color.as_ref(), limits)
 }
 
 /// Encoder settings.
@@ -345,6 +198,9 @@ pub fn encode(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::Pixels;
+    use crate::codec::assemble::crop;
+    use crate::container::heif::Crop;
 
     fn pattern(w: u32, h: u32, layout: Layout) -> Frame<u8> {
         let ch = layout.channels();

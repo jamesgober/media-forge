@@ -945,6 +945,7 @@ A version is done when every item in its roadmap row is implemented, tested (uni
 | D-025 | 2026-12-12 | `avif-asm` enables rav1e's assembly only; rav1d runs without assembly | rav1d 1.1's published crate cannot build its arm assembly (`asm-offsets.h` is missing from the package), which broke `--all-features` on macOS; decode speed is measured in 0.6, where scoring AVIF from rav1e's reconstruction may remove most decodes |
 | D-026 | 2026-12-12 | `cargo deny` ignores RUSTSEC-2024-0436 (`paste` unmaintained) and allows NCSA for `libfuzzer-sys` only | `paste` is a build-time macro of both AV1 engines, with no code in the binary; `libfuzzer-sys` appears only in rav1e's `cfg(fuzzing)` builds |
 | D-027 | 2026-12-12 | Every third-party engine (AV1 first, then JPEG, WebP, JPEG XL) runs on its own scoped thread with a 16 MiB stack reservation | rav1d needs about 1 MiB of stack in release and 2 MiB in debug; called on a 1 MiB Windows main thread it overflowed and aborted the process. A dedicated thread makes the stack ours, costs a thread spawn per image, and turns an engine panic into an error |
+| D-028 | 2026-12-12 | HEIC grids go to ffmpeg as one Annex B stream (parameter sets before each tile) and come back as raw planar YUV, converted by our own converter | one process per image instead of one per tile (iPhone photos have 48 tiles); the same Y'CbCr code and tests as AVIF; the HEVC VUI is read in safe Rust so colour never depends on ffmpeg's defaults |
 
 ---
 

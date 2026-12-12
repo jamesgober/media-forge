@@ -265,7 +265,12 @@ impl<'a> Heif<'a> {
             .filter(|r| &r.kind == b"auxl" && r.to.contains(&id))
         {
             let urn = self.aux_type(r.from);
-            if urn.windows(5).any(|w| w == b"alpha") {
+            // MPEG-B's CICP alpha URN, or HEVC's auxiliary id 1 (alpha).
+            let hevc_alpha = urn
+                .split(|b| *b == 0)
+                .next()
+                .is_some_and(|u| u == b"urn:mpeg:hevc:2015:auxid:1");
+            if hevc_alpha || urn.windows(5).any(|w| w == b"alpha") {
                 item.alpha = Some(r.from);
             } else if urn.windows(7).any(|w| w == b"gainmap")
                 || urn.windows(8).any(|w| w == b"hdrgainm")
@@ -349,7 +354,7 @@ impl<'a> Heif<'a> {
         Ok(out)
     }
 
-    fn image_item(&self, id: u32) -> Result<ImageItem> {
+    pub(crate) fn image_item(&self, id: u32) -> Result<ImageItem> {
         let it = self
             .items
             .iter()
@@ -974,6 +979,32 @@ mod tests {
         let f = file(b"avif", 1, &items, &[(*b"auxl", 2, vec![1])]);
         let p = Heif::parse(&f, &Limits::new()).unwrap().primary().unwrap();
         assert_eq!(p.alpha, Some(2));
+    }
+
+    #[test]
+    fn test_hevc_alpha_aux_found() {
+        for (urn, alpha) in [
+            (&b"urn:mpeg:hevc:2015:auxid:1 "[..], true),
+            (&b"urn:mpeg:hevc:2015:auxid:2 "[..], false),
+        ] {
+            let items = vec![
+                ItemSpec {
+                    id: 1,
+                    kind: *b"hvc1",
+                    data: vec![1],
+                    props: vec![ispe(8, 8)],
+                },
+                ItemSpec {
+                    id: 2,
+                    kind: *b"hvc1",
+                    data: vec![2],
+                    props: vec![ispe(8, 8), make_full_box(b"auxC", 0, 0, urn)],
+                },
+            ];
+            let f = file(b"heic", 1, &items, &[(*b"auxl", 2, vec![1])]);
+            let p = Heif::parse(&f, &Limits::new()).unwrap().primary().unwrap();
+            assert_eq!(p.alpha.is_some(), alpha, "{urn:?}");
+        }
     }
 
     #[test]
