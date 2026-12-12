@@ -1,4 +1,5 @@
-//! Video: probe, plan the ladder, encode each rendition, verify it.
+//! Video: probe, plan the ladder, encode each rendition, verify it; then
+//! the poster, a preview clip and a sprite sheet with its WebVTT index.
 //!
 //! The source is checked twice before any encode: our own container probe
 //! (sizes, duration, tracks, frame rate against the limits) and ffprobe
@@ -16,7 +17,9 @@
 //! ```
 
 mod encode;
+mod frames;
 pub mod plan;
+mod sprite;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,6 +29,7 @@ pub use plan::{PlannedRendition, VideoCodec, plan_ladder};
 use crate::config::Config;
 use crate::error::{Error, Refusal, Result};
 use crate::ffmpeg::{Ffmpeg, Probed};
+use crate::image::ImageOutput;
 use crate::limits::Limits;
 use crate::probe::{Probe, probe_file};
 use crate::sniff::MediaKind;
@@ -53,14 +57,47 @@ pub struct VideoRendition {
     pub duration_ms: u64,
 }
 
+/// A sprite sheet of thumbnails and its WebVTT index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Sprite {
+    /// The sheet, a JPEG.
+    pub path: PathBuf,
+    /// The WebVTT file mapping each interval to its thumbnail.
+    pub vtt_path: PathBuf,
+    /// Sheet width in pixels.
+    pub width: u32,
+    /// Sheet height in pixels.
+    pub height: u32,
+    /// Thumbnail width.
+    pub thumb_width: u32,
+    /// Thumbnail height.
+    pub thumb_height: u32,
+    /// Number of thumbnails.
+    pub count: u32,
+    /// Milliseconds between thumbnails.
+    pub interval_ms: u64,
+}
+
 /// What a video run produced.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct VideoOutput {
     /// The source's headers.
     pub probe: Probe,
     /// The renditions, largest first, H.264 before AV1 at each size.
     pub renditions: Vec<VideoRendition>,
+    /// The poster through the image pipeline, its files also written to
+    /// `out_dir/poster/`. `None` in a build without PNG.
+    pub poster: Option<ImageOutput>,
+    /// Where in the clip the poster was taken.
+    pub poster_ms: u64,
+    /// A short muted clip from around the poster frame, `preview.mp4`.
+    /// `None` when `video.preview_s` is 0 or the clip is under twice that.
+    pub preview: Option<VideoRendition>,
+    /// Thumbnails every `video.sprite_every_s`, `sprite.jpg` and
+    /// `sprite.vtt`. `None` when that is 0 or in a build without JPEG.
+    pub sprite: Option<Sprite>,
 }
 
 /// Process a video with the default config: the ladder, written to
@@ -136,7 +173,174 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Vid
         std::fs::rename(&part, &path).map_err(|e| io("rename rendition", &e))?;
         renditions.push(VideoRendition { path, ..out });
     }
-    Ok(VideoOutput { probe, renditions })
+
+    let display = probe.display_size();
+    let left = || {
+        let d = deadline.saturating_duration_since(Instant::now());
+        if d.is_zero() {
+            Err(Error::engine("ffmpeg", "the video time limit ran out"))
+        } else {
+            Ok(d)
+        }
+    };
+    let poster_ms = frames::poster_time(&ffmpeg, input, source_ms, display, hdr, left()?)?;
+    let poster = poster(
+        config,
+        &ffmpeg,
+        input,
+        poster_ms,
+        &plan[0],
+        hdr,
+        out_dir,
+        left()?,
+    )?;
+
+    let preview_ms = u64::from(config.video.preview_s) * 1000;
+    let preview = if preview_ms > 0 && source_ms >= 2 * preview_ms {
+        let small = plan
+            .iter()
+            .filter(|r| r.codec == VideoCodec::H264)
+            .find(|r| r.short_edge <= PREVIEW_EDGE)
+            .or_else(|| plan.iter().rfind(|r| r.codec == VideoCodec::H264))
+            .copied()
+            .unwrap_or(plan[0]);
+        let start = poster_ms.min(source_ms - preview_ms);
+        let o = encode::Options {
+            hdr_to_sdr: hdr,
+            audio_kbps: None,
+            window: Some((start, preview_ms)),
+            ..encode::Options::default()
+        };
+        let small = PlannedRendition {
+            codec: VideoCodec::H264,
+            ..small
+        };
+        let part = out_dir.join(".preview.mp4.part");
+        let path = out_dir.join("preview.mp4");
+        let args = encode::rendition_args(input, &part, &small, &o, &encoders);
+        let run = ffmpeg
+            .run_job(&args, left()?, &child, &mut |_| {})
+            .and_then(|()| verify(&ffmpeg, &part, &small, preview_ms, false, limits));
+        let out = run.inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })?;
+        std::fs::rename(&part, &path).map_err(|e| io("rename preview", &e))?;
+        Some(VideoRendition { path, ..out })
+    } else {
+        None
+    };
+
+    let sprite = sprite(
+        config,
+        &ffmpeg,
+        input,
+        source_ms,
+        display,
+        hdr,
+        out_dir,
+        left()?,
+    )?;
+    Ok(VideoOutput {
+        probe,
+        renditions,
+        poster,
+        poster_ms,
+        preview,
+        sprite,
+    })
+}
+
+/// Short edge of the preview clip, at most.
+const PREVIEW_EDGE: u32 = 480;
+
+/// The poster frame at the top rendition's size through the image pipeline.
+#[allow(clippy::too_many_arguments)]
+fn poster(
+    config: &Config,
+    ffmpeg: &Ffmpeg,
+    input: &Path,
+    at_ms: u64,
+    top: &PlannedRendition,
+    hdr: bool,
+    out_dir: &Path,
+    timeout: Duration,
+) -> Result<Option<ImageOutput>> {
+    if !cfg!(feature = "png") {
+        return Ok(None);
+    }
+    let png = frames::poster_png(ffmpeg, input, at_ms, (top.width, top.height), hdr, timeout)?;
+    let original = crate::image::Original::new(&png, &config.limits)?;
+    let request = crate::plan::Request {
+        eager: true,
+        ..crate::plan::Request::default()
+    };
+    let out = crate::image::run(
+        config,
+        &std::collections::BTreeMap::new(),
+        &original,
+        &request,
+    )?;
+    let dir = out_dir.join("poster");
+    std::fs::create_dir_all(&dir).map_err(|e| io("create poster folder", &e))?;
+    for r in &out.renditions {
+        std::fs::write(dir.join(r.file_name()), &r.bytes).map_err(|e| io("write poster", &e))?;
+    }
+    Ok(Some(out))
+}
+
+/// The sprite sheet, encoded by our JPEG encoder, and its WebVTT index.
+#[allow(clippy::too_many_arguments)]
+fn sprite(
+    config: &Config,
+    ffmpeg: &Ffmpeg,
+    input: &Path,
+    source_ms: u64,
+    display: (u32, u32),
+    hdr: bool,
+    out_dir: &Path,
+    timeout: Duration,
+) -> Result<Option<Sprite>> {
+    #[cfg(feature = "jpeg")]
+    {
+        if config.video.sprite_every_s == 0 || source_ms == 0 {
+            return Ok(None);
+        }
+        let every = sprite::sprite_interval(source_ms, config.video.sprite_every_s);
+        let Some(sheet) = sprite::sprite(ffmpeg, input, source_ms, every, display, hdr, timeout)?
+        else {
+            return Ok(None);
+        };
+        let frame = crate::frame::Frame::from_vec(
+            sheet.width,
+            sheet.height,
+            crate::frame::Layout::Rgb,
+            sheet.rgb.clone(),
+        )?;
+        let jpeg =
+            crate::codec::jpeg::encode(&frame, &crate::codec::jpeg::EncodeOptions::default())?;
+        let path = out_dir.join("sprite.jpg");
+        let vtt_path = out_dir.join("sprite.vtt");
+        std::fs::write(&path, jpeg).map_err(|e| io("write sprite", &e))?;
+        std::fs::write(&vtt_path, sprite::vtt(&sheet, "sprite.jpg", source_ms))
+            .map_err(|e| io("write sprite index", &e))?;
+        Ok(Some(Sprite {
+            path,
+            vtt_path,
+            width: sheet.width,
+            height: sheet.height,
+            thumb_width: sheet.thumb.0,
+            thumb_height: sheet.thumb.1,
+            count: sheet.count,
+            interval_ms: sheet.every_ms,
+        }))
+    }
+    #[cfg(not(feature = "jpeg"))]
+    {
+        let _ = (
+            config, ffmpeg, input, source_ms, display, hdr, out_dir, timeout,
+        );
+        Ok(None)
+    }
 }
 
 /// ffprobe's view of the source against the same limits as the container

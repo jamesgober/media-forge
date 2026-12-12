@@ -59,6 +59,8 @@ pub(crate) struct Options {
     pub(crate) h264_crf: u8,
     /// Constant rate factor for AV1 (SVT-AV1 and libaom scale, 0 to 63).
     pub(crate) av1_crf: u8,
+    /// Encode only this part of the source: start and length in ms.
+    pub(crate) window: Option<(u64, u64)>,
 }
 
 impl Default for Options {
@@ -68,6 +70,7 @@ impl Default for Options {
             audio_kbps: Some(128),
             h264_crf: 21,
             av1_crf: 32,
+            window: None,
         }
     }
 }
@@ -87,9 +90,17 @@ pub(crate) fn rendition_args(
     push("-y");
     push("-protocol_whitelist");
     push("file");
+    if let Some((start, _)) = o.window {
+        push("-ss");
+        push(&seconds(start));
+    }
     push("-i");
     a.push(file_arg(input));
     let mut push = |s: &str| a.push(OsString::from(s));
+    if let Some((_, len)) = o.window {
+        push("-t");
+        push(&seconds(len));
+    }
     for s in ["-map", "0:v:0", "-map", "0:a:0?"] {
         push(s);
     }
@@ -177,14 +188,24 @@ pub(crate) fn rendition_args(
 
 /// The video filter graph, from numbers only.
 pub(crate) fn video_filter(width: u32, height: u32, hdr_to_sdr: bool) -> String {
+    frame_filter(width, height, hdr_to_sdr, "yuv420p")
+}
+
+/// Scale (and tone-map) to `pix_fmt`, a fixed word from this crate.
+pub(crate) fn frame_filter(width: u32, height: u32, hdr_to_sdr: bool, pix_fmt: &str) -> String {
     let scale = format!("scale={width}:{height}:flags=lanczos,setsar=1");
     if hdr_to_sdr {
         // To linear light, tone-map in float, back to BT.709 limited range.
         format!(
             "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
-             tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,{scale},format=yuv420p"
+             tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,{scale},format={pix_fmt}"
         )
     } else {
-        format!("{scale},format=yuv420p")
+        format!("{scale},format={pix_fmt}")
     }
+}
+
+/// Milliseconds as ffmpeg seconds: `12.345`.
+pub(crate) fn seconds(ms: u64) -> String {
+    format!("{}.{:03}", ms / 1000, ms % 1000)
 }

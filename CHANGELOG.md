@@ -59,6 +59,9 @@
   applied, HDR tone-mapped to SDR, metadata dropped, each output probed and
   checked against its plan. `video::plan_ladder` plans by short edge with
   no upscaling (D-036).
+- Video stills: the poster (the best of 8 frames by our own contrast and
+  detail score, through the image pipeline), a muted preview clip from
+  around it, and a sprite sheet with its WebVTT index.
 - Attack tests for the threat model (`tests/attacks.rs`): decompression
   and frame bombs, polyglots, type confusion, metadata leaks, store
   tampering, path traversal through ids.

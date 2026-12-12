@@ -1,6 +1,8 @@
 use std::process::Command;
 
-use super::encode::{Av1Encoder, Encoders, Options, rendition_args, video_filter};
+use super::encode::{Av1Encoder, Encoders, Options, rendition_args, seconds, video_filter};
+use super::frames::{fit, score};
+use super::sprite::{sprite_interval, tile, vtt};
 use super::*;
 use crate::config::{Rung, VideoConfig};
 
@@ -114,6 +116,60 @@ fn test_arguments_are_typed_and_strip_metadata() {
     );
 }
 
+#[test]
+fn test_poster_scoring_prefers_detail_and_refuses_flat_frames() {
+    let (w, h) = (32u32, 18u32);
+    let solid = |v: u8| vec![v; (w * h * 3) as usize];
+    assert_eq!(score(&solid(0), w, h), 0, "black");
+    assert_eq!(score(&solid(128), w, h), 0, "flat grey");
+    assert_eq!(score(&solid(255), w, h), 0, "white");
+    let pattern = |cell: u32| -> Vec<u8> {
+        (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let v = if (x / cell + y / cell).is_multiple_of(2) {
+                    40
+                } else {
+                    210
+                };
+                [v, v, v]
+            })
+            .collect()
+    };
+    let fine = score(&pattern(1), w, h);
+    let coarse = score(&pattern(8), w, h);
+    assert!(fine > coarse && coarse > 0, "{fine} {coarse}");
+    assert_eq!(score(&[1, 2, 3], w, h), 0, "short buffer");
+}
+
+#[test]
+fn test_sprite_tiling_and_index() {
+    assert_eq!(fit((1920, 1080), 160), (160, 90));
+    assert_eq!(fit((1080, 1920), 160), (90, 160));
+    assert_eq!(fit((100, 50), 160), (100, 50), "never larger");
+    assert_eq!(sprite_interval(60_000, 5), 5_000);
+    assert_eq!(sprite_interval(3_600_000 * 2, 5), 12_000, "at most 600");
+    assert_eq!(seconds(12_345), "12.345");
+    // 12 thumbnails of 2x2: two rows of ten, the last row partly empty.
+    let raw: Vec<u8> = (0..12u8).flat_map(|i| [i; 12]).collect();
+    let sheet = tile(&raw, (2, 2), 12, 5_000);
+    assert_eq!((sheet.width, sheet.height), (20, 4));
+    let px = |x: usize, y: usize| sheet.rgb[(y * 20 + x) * 3];
+    assert_eq!(
+        (px(0, 0), px(19, 1), px(0, 2), px(3, 3), px(5, 3)),
+        (0, 9, 10, 11, 0)
+    );
+    let index = vtt(&sheet, "sprite.jpg", 57_500);
+    assert!(
+        index.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nsprite.jpg#xywh=0,0,2,2\n")
+    );
+    assert!(
+        index.contains("00:00:55.000 --> 00:00:57.500\nsprite.jpg#xywh=2,2,2,2\n"),
+        "{index}"
+    );
+    assert_eq!(index.matches("-->").count(), 12);
+}
+
 fn ffmpeg_ok() -> bool {
     let ok = Command::new("ffmpeg")
         .arg("-version")
@@ -181,6 +237,11 @@ fn test_process_rotated_hdr_clip() {
     config.video.max_width = 640;
     config.video.max_height = 360;
     config.video.av1_rungs = 1;
+    config.video.preview_s = 1;
+    config.video.sprite_every_s = 1;
+    // The poster's image ladder, kept small: debug builds encode slowly.
+    config.image.formats = vec![crate::Format::Jpeg, crate::Format::WebP];
+    config.image.widths = vec![180, 360];
     config.video.ladder = vec![
         Rung {
             height: 360,
@@ -218,6 +279,45 @@ fn test_process_rotated_hdr_clip() {
         assert!(!bytes.windows(4).any(|w| w == b"\xA9xyz"));
         assert!(!bytes.windows(7).any(|w| w == b"51.5074"));
     }
+    // The poster: a frame from inside the clip through the image pipeline,
+    // portrait, written beside the renditions.
+    assert!(out.poster_ms < 2_000);
+    #[cfg(all(feature = "png", feature = "jpeg", feature = "webp"))]
+    {
+        let poster = out.poster.as_ref().expect("poster");
+        assert!(!poster.renditions.is_empty());
+        let largest = poster.renditions.iter().map(|r| r.width).max().unwrap();
+        assert_eq!(largest, 360);
+        for r in &poster.renditions {
+            assert!(r.height > r.width);
+            assert!(out_dir.join("poster").join(r.file_name()).exists());
+        }
+    }
+    #[cfg(not(feature = "png"))]
+    assert!(out.poster.is_none());
+    // The preview: 1 s, muted, the largest H.264 size up to 480.
+    let preview = out.preview.as_ref().expect("preview");
+    assert_eq!((preview.width, preview.height), (360, 640));
+    assert!(
+        (800..=1_300).contains(&preview.duration_ms),
+        "{}",
+        preview.duration_ms
+    );
+    let p = ff.probe(&preview.path, Duration::from_secs(30)).unwrap();
+    assert!(p.audio().is_none());
+    // The sprite: one portrait thumbnail a second, and its index.
+    #[cfg(feature = "jpeg")]
+    {
+        let sprite = out.sprite.as_ref().expect("sprite");
+        assert_eq!((sprite.thumb_width, sprite.thumb_height), (90, 160));
+        assert!((2..=3).contains(&sprite.count), "{}", sprite.count);
+        let jpeg = std::fs::read(&sprite.path).unwrap();
+        assert_eq!(&jpeg[..2], [0xFF, 0xD8]);
+        let index = std::fs::read_to_string(&sprite.vtt_path).unwrap();
+        assert!(index.contains("sprite.jpg#xywh=90,0,90,160"), "{index}");
+    }
+    #[cfg(not(feature = "jpeg"))]
+    assert!(out.sprite.is_none());
     // No partial files left.
     let names: Vec<_> = std::fs::read_dir(&out_dir)
         .unwrap()

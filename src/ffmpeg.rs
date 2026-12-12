@@ -446,6 +446,22 @@ impl Ffmpeg {
         &self.version
     }
 
+    /// Run with arguments built by this crate and return stdout, at most
+    /// `max_out` bytes, contained under `limits`. Nothing is fed on stdin.
+    #[cfg_attr(not(feature = "hash"), allow(dead_code))]
+    pub(crate) fn capture(
+        &self,
+        args: &[std::ffi::OsString],
+        max_out: usize,
+        timeout: Duration,
+        limits: &ChildLimits,
+    ) -> Result<Vec<u8>> {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(["-hide_banner", "-nostats", "-nostdin", "-loglevel", "error"]);
+        cmd.args(args);
+        run_limited("ffmpeg", cmd, &[], max_out, timeout, limits)
+    }
+
     /// Run with arguments built by this crate, feeding `input` on stdin and
     /// returning stdout, which must not exceed `max_out` bytes.
     #[allow(dead_code)] // used by the HEIC and video paths
