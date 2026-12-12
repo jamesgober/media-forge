@@ -30,8 +30,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod bytes;
+pub mod config;
 pub mod container;
 mod error;
+pub mod frame;
 #[cfg(feature = "hash")]
 mod ids;
 mod limits;
@@ -45,7 +47,9 @@ mod sys;
 #[doc(hidden)]
 pub mod testdata;
 
+pub use config::Config;
 pub use error::{Error, Refusal, Result, StoreFailure};
+pub use frame::{Color, Frame, Layout};
 #[cfg(feature = "hash")]
 pub use ids::{Canonical, ContentId, DerivedName, OriginalKey, PIPELINE_VERSION, RecipeId};
 pub use limits::{Limits, estimate_image_memory};

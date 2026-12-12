@@ -11,6 +11,7 @@
 
 use std::fmt;
 
+use crate::config::valid_preset;
 use crate::error::{Result, StoreFailure};
 
 /// The SHA-256 of an original's bytes, as 64 lowercase hex characters.
@@ -222,15 +223,6 @@ impl fmt::Display for DerivedName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.original, self.file)
     }
-}
-
-/// True for 1 to 32 characters of `a-z`, `0-9`, `_`.
-pub(crate) fn valid_preset(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 32
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn valid_file(file: &str) -> bool {

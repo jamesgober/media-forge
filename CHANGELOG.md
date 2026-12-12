@@ -27,6 +27,11 @@
 - `Store` and `LocalStore`: crash-safe writes, originals verified on every
   read, derived names never reused for other bytes, atomic manifest replace,
   scrub; crash tests with `outage`.
+- `Frame<T>` pixel buffers (`u8`, `u16`, `f32`) with `Layout`, `Color` and
+  `Cicp`; allocation failure is a refusal, never an abort.
+- `Config`: typed, with the plan's defaults, a string-key `set` and
+  `set_all`, and `validate` that reports every problem at once.
+- `Error::InvalidArgument` for values the caller passed wrongly.
 
 ### Changed
 

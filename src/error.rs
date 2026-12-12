@@ -61,6 +61,14 @@ pub enum Error {
     Store(StoreFailure),
     /// The configuration is invalid. Every problem is listed.
     Config(Vec<String>),
+    /// A value the caller passed is invalid (for example a pixel buffer whose
+    /// length does not match its dimensions). A bug in the calling code.
+    InvalidArgument {
+        /// What was invalid, for example `"frame"`.
+        what: &'static str,
+        /// What is wrong with it.
+        detail: String,
+    },
 }
 
 /// Why an input was refused.
@@ -203,6 +211,7 @@ impl Error {
             Error::Isolation { .. } => "worker.failed",
             Error::Store(s) => s.code(),
             Error::Config(_) => "config.invalid",
+            Error::InvalidArgument { .. } => "invalid_argument",
         }
     }
 
@@ -225,6 +234,13 @@ impl Error {
         Error::Engine {
             engine,
             message: message.to_string(),
+        }
+    }
+
+    pub(crate) fn invalid(what: &'static str, detail: impl Into<String>) -> Self {
+        Error::InvalidArgument {
+            what,
+            detail: detail.into(),
         }
     }
 
@@ -309,6 +325,7 @@ impl fmt::Display for Error {
             Error::Config(problems) => {
                 write!(f, "invalid configuration: {}", problems.join("; "))
             }
+            Error::InvalidArgument { what, detail } => write!(f, "invalid {what}: {detail}"),
         }
     }
 }
@@ -466,6 +483,7 @@ mod tests {
             Error::Store(StoreFailure::BadKey),
             Error::Store(StoreFailure::NotFound { key: "k".into() }),
             Error::Config(vec!["x".into()]),
+            Error::invalid("frame", "x"),
         ];
         let mut codes: Vec<&str> = all.iter().map(Error::code).collect();
         let n = codes.len();
