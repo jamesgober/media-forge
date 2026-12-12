@@ -18,6 +18,10 @@
   a point (the filter state here is f64). 8 and 16-bit frames, grey, and
   alpha scored on a dark and a light background. Single-threaded it is
   about 1.8 times faster than the reference.
+- `quality::search`: finds the lowest encoder quality whose score meets the
+  target in at most `quality.max_probes` encodes: a bracketed secant search
+  that steps by the measured slope while only one side is known, never
+  repeats a probe, and flags the best miss when the target is out of reach.
 - `placeholder`: ThumbHash (our encoder, byte-identical to the reference
   implementation, which is used only as a test oracle) and the dominant
   colour (k-means in Oklab on a 64 px thumbnail, alpha-weighted,

@@ -33,7 +33,7 @@ Exit: dealer photos from any phone or camera produce the full delivery set, scor
 - [ ] Encoders: AVIF (ravif), WebP (libwebp), JPEG (mozjpeg-rs), PNG (ours); graphic detection and lossless path.
   - Done: WebP, JPEG, PNG, AVIF. Next: graphic detection.
 - [ ] SSIMULACRA2 (ours, matched to the reference) and quality search.
-  - Done: SSIMULACRA2 (D-032). Next: quality search.
+  - Done: SSIMULACRA2 (D-032), quality search. Next: wire into the pipeline with the neighbouring size's quality as the first probe; content-based first guess (edge energy, noise) measured against that on the corpus.
 - [ ] Image watermark (anchor, margin, opacity, scale).
 - [x] ThumbHash, dominant colour.
 - [ ] Format plan, deferred renditions, manifest, reprocess.
