@@ -62,6 +62,11 @@
 - Video stills: the poster (the best of 8 frames by our own contrast and
   detail score, through the image pipeline), a muted preview clip from
   around it, and a sprite sheet with its WebVTT index.
+- CMAF with HLS and DASH for clips over `video.cmaf_over_s`: the
+  renditions repackaged into shared fragmented MP4 segments with both
+  manifests, no wall-clock times, checked before they are kept (D-037).
+  Renditions now have a keyframe every 2 seconds and an exact display
+  aspect.
 - `video::process_watermarked`: a `Watermark` burned into every rendition,
   the preview and the poster, placed by the same rules as on images.
 - The `media` fuzz target (MP4, MOV, Matroska and WebM probes, with a

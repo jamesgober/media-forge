@@ -16,6 +16,7 @@
 //! # Ok::<(), media_forge::Error>(())
 //! ```
 
+mod cmaf;
 mod encode;
 mod frames;
 pub mod plan;
@@ -24,6 +25,7 @@ mod sprite;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub use cmaf::Cmaf;
 pub use plan::{PlannedRendition, VideoCodec, plan_ladder};
 
 use crate::config::Config;
@@ -99,6 +101,9 @@ pub struct VideoOutput {
     /// Thumbnails every `video.sprite_every_s`, `sprite.jpg` and
     /// `sprite.vtt`. `None` when that is 0 or in a build without JPEG.
     pub sprite: Option<Sprite>,
+    /// The renditions as CMAF with HLS and DASH manifests, in `cmaf/`, for
+    /// clips longer than `video.cmaf_over_s`.
+    pub cmaf: Option<Cmaf>,
 }
 
 /// Process a video with the default config: the ladder, written to
@@ -169,6 +174,7 @@ fn run(
     let options = encode::Options {
         hdr_to_sdr: hdr,
         audio_kbps: source_has_audio.then_some(config.audio.aac_kbps),
+        gop_frames: gop_frames(probed.video().map_or(0, |v| v.frame_rate_milli)),
         ..encode::Options::default()
     };
     std::fs::create_dir_all(out_dir).map_err(|e| io("create output folder", &e))?;
@@ -207,6 +213,23 @@ fn run(
         std::fs::rename(&part, &path).map_err(|e| io("rename rendition", &e))?;
         renditions.push(VideoRendition { path, ..out });
     }
+
+    let cmaf = if source_ms > u64::from(config.video.cmaf_over_s) * 1000 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::engine("ffmpeg", "the video time limit ran out"));
+        }
+        Some(cmaf::package(
+            &ffmpeg,
+            &renditions,
+            source_has_audio,
+            source_ms,
+            out_dir,
+            left,
+        )?)
+    } else {
+        None
+    };
 
     let display = probe.display_size();
     let left = || {
@@ -283,6 +306,7 @@ fn run(
         poster_ms,
         preview,
         sprite,
+        cmaf,
     })
 }
 
@@ -530,7 +554,18 @@ fn verify(
     })
 }
 
-fn io(what: &str, e: &std::io::Error) -> Error {
+/// Frames in `cmaf::KEY_S` seconds at the source's rate (30 fps when
+/// unknown).
+fn gop_frames(frame_rate_milli: u32) -> u32 {
+    let milli = if frame_rate_milli == 0 {
+        30_000
+    } else {
+        frame_rate_milli
+    };
+    ((u64::from(milli) * u64::from(cmaf::KEY_S) + 500) / 1000).clamp(1, 1_000) as u32
+}
+
+pub(crate) fn io(what: &str, e: &std::io::Error) -> Error {
     Error::Store(crate::error::StoreFailure::Io {
         kind: e.kind(),
         detail: format!("{what}: {e}"),

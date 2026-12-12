@@ -37,6 +37,10 @@ pub struct PlannedRendition {
     pub codec: VideoCodec,
     /// Bit rate cap in kbit/s.
     pub max_kbps: u32,
+    /// Sample aspect ratio that makes this rendition's display aspect
+    /// exactly the top rendition's (1:1 for the top, 1280:1281 for 854 x 480
+    /// under 1920 x 1080), so every size can share one CMAF adaptation set.
+    pub sar: (u32, u32),
 }
 
 /// AV1 gets this share of the H.264 cap (per mille): about 60% for the same
@@ -99,6 +103,7 @@ pub fn plan_ladder(display: (u32, u32), config: &VideoConfig) -> Vec<PlannedRend
             short_edge: s,
             codec: VideoCodec::H264,
             max_kbps: kbps,
+            sar: (1, 1),
         });
         if (i as u32) < config.av1_rungs {
             out.push(PlannedRendition {
@@ -107,10 +112,37 @@ pub fn plan_ladder(display: (u32, u32), config: &VideoConfig) -> Vec<PlannedRend
                 short_edge: s,
                 codec: VideoCodec::Av1,
                 max_kbps: (u64::from(kbps) * u64::from(AV1_SHARE) / 1000).max(1) as u32,
+                sar: (1, 1),
             });
         }
     }
+    if let Some(top) = out.first().copied() {
+        for r in &mut out {
+            r.sar = sample_aspect(top.width, top.height, r.width, r.height);
+        }
+    }
     out
+}
+
+/// The sample aspect ratio that shows `w` x `h` at `top_w` : `top_h`.
+fn sample_aspect(top_w: u32, top_h: u32, w: u32, h: u32) -> (u32, u32) {
+    let (mut a, mut b) = (
+        u64::from(top_w) * u64::from(h),
+        u64::from(top_h) * u64::from(w),
+    );
+    if a == 0 || b == 0 {
+        return (1, 1);
+    }
+    let (mut x, mut y) = (a, b);
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    a /= x;
+    b /= x;
+    match (u32::try_from(a), u32::try_from(b)) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => (1, 1),
+    }
 }
 
 fn even(v: u32) -> u32 {

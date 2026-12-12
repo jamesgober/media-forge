@@ -428,7 +428,24 @@ impl Ffmpeg {
         limits: &ChildLimits,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<()> {
+        self.run_job_in(None, args, timeout, limits, on_progress)
+    }
+
+    /// [`Ffmpeg::run_job`] with `dir` as the working directory: a muxer that
+    /// writes files beside its output (DASH and HLS segments) writes them
+    /// there and nowhere else.
+    pub(crate) fn run_job_in(
+        &self,
+        dir: Option<&Path>,
+        args: &[std::ffi::OsString],
+        timeout: Duration,
+        limits: &ChildLimits,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<()> {
         let mut cmd = Command::new(&self.program);
+        if let Some(d) = dir {
+            cmd.current_dir(d);
+        }
         cmd.args(["-hide_banner", "-nostats", "-loglevel", "error", "-nostdin"]);
         cmd.args(["-progress", "pipe:1"]);
         cmd.args(args);

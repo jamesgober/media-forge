@@ -28,6 +28,14 @@ fn test_default_ladder_for_4k_landscape_and_portrait() {
             (640, 360, "h264", 600),
         ]
     );
+    // Every size shows at exactly the top's aspect.
+    let sars: Vec<_> = plan_ladder((3840, 2160), &cfg)
+        .iter()
+        .map(|r| r.sar)
+        .collect();
+    assert_eq!(sars[0], (1, 1));
+    assert_eq!(sars[4], (1280, 1281), "854 x 480");
+    assert_eq!(sars[5], (1, 1), "640 x 360");
     // A portrait phone clip stays portrait, rung by short edge.
     let p = ladder(&cfg, (1080, 1920));
     assert_eq!(p[0], (1080, 1920, "h264", 5000));
@@ -117,10 +125,10 @@ fn test_arguments_are_typed_and_strip_metadata() {
     );
     let s: Vec<String> = s.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     assert!(s.iter().any(|a| a == "libaom-av1") && s.iter().any(|a| a == "-an"));
-    assert!(video_filter(640, 360, true).starts_with("zscale=t=linear"));
+    assert!(video_filter(640, 360, (1, 1), true).starts_with("zscale=t=linear"));
     assert_eq!(
-        video_filter(640, 360, false),
-        "scale=640:360:flags=lanczos,setsar=1,format=yuv420p"
+        video_filter(854, 480, (1280, 1281), false),
+        "scale=854:480:flags=lanczos,setsar=r=1280/1281:max=100000,format=yuv420p"
     );
 }
 
@@ -247,6 +255,7 @@ fn test_process_rotated_hdr_clip() {
     config.video.av1_rungs = 1;
     config.video.preview_s = 1;
     config.video.sprite_every_s = 1;
+    config.video.cmaf_over_s = 1;
     // The poster's image ladder, kept small: debug builds encode slowly.
     config.image.formats = vec![crate::Format::Jpeg, crate::Format::WebP];
     config.image.widths = vec![180, 360];
@@ -326,6 +335,27 @@ fn test_process_rotated_hdr_clip() {
     }
     #[cfg(not(feature = "jpeg"))]
     assert!(out.sprite.is_none());
+    // CMAF: every rendition, the audio, both manifests, no wall-clock time,
+    // nothing written outside its folder.
+    assert!(!Path::new("master.m3u8").exists() && !Path::new("init-0.m4s").exists());
+    let cmaf = out.cmaf.as_ref().expect("cmaf");
+    assert_eq!(cmaf.variants, 3);
+    assert!(cmaf.segments >= 4, "{}", cmaf.segments);
+    let master = std::fs::read_to_string(&cmaf.hls).unwrap();
+    assert_eq!(master.matches("#EXT-X-STREAM-INF:").count(), 3);
+    assert!(
+        master.contains("avc1.") && master.contains("av01."),
+        "{master}"
+    );
+    let mpd = std::fs::read_to_string(&cmaf.dash).unwrap();
+    assert_eq!(mpd.matches("<Representation ").count(), 4);
+    for e in std::fs::read_dir(&cmaf.dir).unwrap() {
+        let p = e.unwrap().path();
+        let b = std::fs::read(&p).unwrap();
+        for bad in [&b"DATE-TIME"[..], b"Lavf", b"51.5074"] {
+            assert!(!b.windows(bad.len()).any(|w| w == bad), "{}", p.display());
+        }
+    }
     // No partial files left.
     let names: Vec<_> = std::fs::read_dir(&out_dir)
         .unwrap()
@@ -458,4 +488,63 @@ fn test_process_watermarked_burns_the_mark_in() {
         .collect();
     assert!(names.iter().all(|n| !n.starts_with(".mark")), "{names:?}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn test_cmaf_playlists_are_tidied_and_checked() {
+    use super::cmaf::tidy_playlist;
+    let text = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:4\n\
+        #EXT-X-MAP:URI=\"init-0.m4s\"\n#EXTINF:4.000000,\n\
+        #EXT-X-PROGRAM-DATE-TIME:2026-12-12T14:50:45.000-0500\nseg-0-00001.m4s\n\
+        #EXTINF:1.500000,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-12T14:50:49.000-0500\n\
+        seg-0-00002.m4s\n#EXT-X-ENDLIST\n";
+    let (tidy, files, ms) = tidy_playlist(text).unwrap();
+    assert!(
+        !tidy.contains("DATE-TIME") && !tidy.contains("2026"),
+        "{tidy}"
+    );
+    assert!(tidy.contains("#EXT-X-VERSION:6\n#EXT-X-PLAYLIST-TYPE:VOD\n"));
+    assert_eq!(files, ["init-0.m4s", "seg-0-00001.m4s", "seg-0-00002.m4s"]);
+    assert_eq!(ms, 5_500);
+    for bad in [
+        text.replace("seg-0-00002.m4s", "../../etc/passwd"),
+        text.replace("seg-0-00002.m4s", "http://x/seg.m4s"),
+        text.replace("#EXT-X-ENDLIST\n", ""),
+        text.replace("1.500000", "nan"),
+    ] {
+        assert!(tidy_playlist(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn test_cmaf_groups_by_codec_and_keyframes_are_fixed() {
+    let inputs = [
+        (Path::new("a.mp4"), VideoCodec::H264),
+        (Path::new("b.mp4"), VideoCodec::Av1),
+        (Path::new("c.mp4"), VideoCodec::H264),
+    ];
+    let s: Vec<String> = super::cmaf::package_args(&inputs, true, Path::new("m/manifest.mpd"))
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let at = s.iter().position(|a| a == "-adaptation_sets").unwrap();
+    assert_eq!(s[at + 1], "id=0,streams=0,2 id=1,streams=1 id=2,streams=3");
+    assert_eq!(s.last().unwrap(), "file:m/manifest.mpd");
+    assert_eq!(s.iter().filter(|a| *a == "-protocol_whitelist").count(), 3);
+    assert_eq!(super::gop_frames(29_970), 60);
+    assert_eq!(super::gop_frames(25_000), 50);
+    assert_eq!(super::gop_frames(0), 60);
+    let r = plan_ladder((1920, 1080), &VideoConfig::default())[0];
+    let o = Options {
+        gop_frames: 60,
+        ..Options::default()
+    };
+    let enc = Encoders { av1: None };
+    let s: Vec<String> = rendition_args(Path::new("i"), Path::new("o"), &r, &o, &enc, None)
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(s.windows(2).any(|w| w[0] == "-g" && w[1] == "60"));
+    assert!(s.windows(2).any(|w| w[0] == "-sc_threshold" && w[1] == "0"));
+    assert!(s.iter().any(|a| a == "expr:gte(t,n_forced*2)"));
 }

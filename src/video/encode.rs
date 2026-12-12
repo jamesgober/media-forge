@@ -70,6 +70,9 @@ pub(crate) struct Options {
     pub(crate) av1_crf: u8,
     /// Encode only this part of the source: start and length in ms.
     pub(crate) window: Option<(u64, u64)>,
+    /// Frames between keyframes, fixed (no scene-cut keyframes) so CMAF
+    /// segments line up across renditions; 0 leaves it to the encoder.
+    pub(crate) gop_frames: u32,
 }
 
 impl Default for Options {
@@ -80,6 +83,7 @@ impl Default for Options {
             h264_crf: 21,
             av1_crf: 32,
             window: None,
+            gop_frames: 0,
         }
     }
 }
@@ -117,7 +121,7 @@ pub(crate) fn rendition_args(
         push("-t");
         push(&seconds(len));
     }
-    let video = video_filter(r.width, r.height, o.hdr_to_sdr);
+    let video = video_filter(r.width, r.height, r.sar, o.hdr_to_sdr);
     match mark {
         Some(m) => {
             push("-filter_complex");
@@ -179,6 +183,18 @@ pub(crate) fn rendition_args(
             }
         },
     }
+    if o.gop_frames > 0 {
+        let g = o.gop_frames.to_string();
+        for s in ["-g", &g, "-keyint_min", &g] {
+            push(s);
+        }
+        if r.codec == VideoCodec::H264 {
+            push("-sc_threshold");
+            push("0");
+        }
+        push("-force_key_frames");
+        push(&format!("expr:gte(t,n_forced*{})", super::cmaf::KEY_S));
+    }
     push("-maxrate");
     push(&format!("{}k", r.max_kbps));
     push("-bufsize");
@@ -217,13 +233,22 @@ pub(crate) fn rendition_args(
 }
 
 /// The video filter graph, from numbers only.
-pub(crate) fn video_filter(width: u32, height: u32, hdr_to_sdr: bool) -> String {
-    frame_filter(width, height, hdr_to_sdr, "yuv420p")
+pub(crate) fn video_filter(width: u32, height: u32, sar: (u32, u32), hdr_to_sdr: bool) -> String {
+    filter(width, height, sar, hdr_to_sdr, "yuv420p")
 }
 
-/// Scale (and tone-map) to `pix_fmt`, a fixed word from this crate.
+/// Scale (and tone-map) to `pix_fmt`, a fixed word from this crate, with
+/// square pixels.
 pub(crate) fn frame_filter(width: u32, height: u32, hdr_to_sdr: bool, pix_fmt: &str) -> String {
-    let scale = format!("scale={width}:{height}:flags=lanczos,setsar=1");
+    filter(width, height, (1, 1), hdr_to_sdr, pix_fmt)
+}
+
+fn filter(width: u32, height: u32, sar: (u32, u32), hdr_to_sdr: bool, pix_fmt: &str) -> String {
+    // `max` keeps the ratio exact; the default rounds 1280/1281 to 1.
+    let scale = format!(
+        "scale={width}:{height}:flags=lanczos,setsar=r={}/{}:max=100000",
+        sar.0, sar.1
+    );
     if hdr_to_sdr {
         // To linear light, tone-map in float, back to BT.709 limited range.
         format!(
