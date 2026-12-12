@@ -25,7 +25,6 @@ keywords = ["image", "video", "avif", "media", "resize"]
 categories = ["multimedia::images", "multimedia::video", "multimedia::audio", "multimedia::encoding"]
 
 # Links
-homepage      = "https://github.com/jamesgober/media-forge"
 repository    = "https://github.com/jamesgober/media-forge"
 documentation = "https://docs.rs/media-forge"
 

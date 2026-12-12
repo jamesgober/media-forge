@@ -137,8 +137,10 @@ impl Stream {
             .get(k * n..(k + 1) * n)
             .ok_or_else(|| Error::corrupt("heic: missing picture"))?;
         let samples: Vec<u16> = if self.bytes_per_sample() == 2 {
-            raw.chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| u16::from_le_bytes(*p))
                 .collect()
         } else {
             raw.iter().map(|&b| u16::from(b)).collect()
@@ -439,7 +441,7 @@ mod tests {
         assert!(mean_error(&g, 64, 60) < 3.0);
         for y in 0..60 {
             let row = g.row(y).unwrap();
-            for px in row[64 * 3..].chunks_exact(3) {
+            for px in row[64 * 3..].as_chunks::<3>().0 {
                 assert!(
                     px[0].abs_diff(200) <= 4 && px[1].abs_diff(120) <= 4 && px[2].abs_diff(60) <= 4,
                     "right tile {px:?}"

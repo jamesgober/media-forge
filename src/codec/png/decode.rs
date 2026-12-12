@@ -154,7 +154,9 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
                     ));
                 }
                 palette = body
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|c| [c[0], c[1], c[2], 255])
                     .collect();
             }
@@ -590,9 +592,11 @@ fn unpack(row: &[u8], bits: u8, count: usize, out: &mut Vec<u16>) {
     out.clear();
     match bits {
         16 => out.extend(
-            row.chunks_exact(2)
+            row.as_chunks::<2>()
+                .0
+                .iter()
                 .take(count)
-                .map(|c| u16::from_be_bytes([c[0], c[1]])),
+                .map(|c| u16::from_be_bytes(*c)),
         ),
         8 => out.extend(row.iter().take(count).map(|&b| u16::from(b))),
         _ => {

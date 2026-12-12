@@ -170,14 +170,18 @@ pub fn encode(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
         let encoded = match frame.layout() {
             Layout::Rgb => {
                 let px: Vec<RGB8> = s
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|p| RGB8::new(p[0], p[1], p[2]))
                     .collect();
                 enc.encode_rgb(Img::new(&px[..], w, h))
             }
             Layout::Rgba => {
                 let px: Vec<RGBA8> = s
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|p| RGBA8::new(p[0], p[1], p[2], p[3]))
                     .collect();
                 enc.encode_rgba(Img::new(&px[..], w, h))

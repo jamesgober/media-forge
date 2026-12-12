@@ -386,8 +386,10 @@ mod tests {
     #[test]
     fn test_encode_round_trips_16_bit() {
         let data: Vec<u16> = noise(9 * 5 * 8, 3)
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         let f = Frame::from_vec(9, 5, Layout::Rgba, data).unwrap();
         assert_eq!(round_trip(&Pixels::U16(f.clone())), Pixels::U16(f));
@@ -422,7 +424,9 @@ mod tests {
         let Pixels::U8(b) = back else { panic!() };
         let want: Vec<u8> = f
             .as_slice()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| p[..3].to_vec())
             .collect();
         assert_eq!(b.as_slice(), &want[..]);
