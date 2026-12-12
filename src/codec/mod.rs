@@ -5,6 +5,8 @@
 //! orientation still to apply. Decoders never apply orientation themselves,
 //! so every format goes through the same orientation step.
 
+#[cfg(feature = "jpeg")]
+pub mod jpeg;
 #[cfg(feature = "png")]
 pub mod png;
 
