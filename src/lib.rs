@@ -31,7 +31,7 @@
 
 mod bytes;
 pub mod codec;
-mod color;
+pub mod color;
 pub mod config;
 pub mod container;
 mod error;

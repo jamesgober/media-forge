@@ -18,6 +18,13 @@
   a point (the filter state here is f64). 8 and 16-bit frames, grey, and
   alpha scored on a dark and a light background. Single-threaded it is
   about 1.8 times faster than the reference.
+- `color`: our ICC v2/v4 parser (colorants, `curv` and `para` tone curves,
+  descriptions; every offset checked) and conversion to 16-bit sRGB from
+  matrix/TRC profiles and CICP codes (BT.709, BT.601, BT.2020, Display P3,
+  DCI-P3 through Bradford), relative colorimetric with clipping. sRGB
+  profiles are recognised and passed through. Agrees with moxcms (used only
+  as a test oracle) within 0.1 % of white in linear light. LUT-only and
+  CMYK profiles, and PQ or HLG stills, are refused with a clear error.
 - `quality::is_graphic` (with `graphic_stats`): logos, screenshots and flat
   art are told from photos by distinct colours, exactly equal neighbours and
   hard-edged alpha on a bounded sample; `plan::Source::from_frame` uses it

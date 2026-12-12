@@ -356,7 +356,7 @@ let out = forge.audio("reel.wav").voice().run("out/")?;
 | `codec::{ImageDecoder, ImageEncoder}` | | traits for third-party adapters |
 | `resize::{Resampler, resize, Filter, Transfer, fit_within}` | yes | streaming, separable, linear light, premultiplied alpha; Lanczos3 (default), Mitchell, Catmull-Rom, box |
 | `quality::{ssimulacra2, search, Search, Found, is_graphic, graphic_stats}` | yes | ours: f64 filter state (D-032); 8 and 16-bit, grey, alpha on two backgrounds; about 0.6 s for 2560 x 1440 on one core |
-| `color::{Profile, Transform}` | | ICC v2/v4 matrix-TRC, CICP |
+| `color::{Profile, Curve, Space, to_srgb16}` | yes | ICC v2/v4 matrix/TRC and CICP to 16-bit sRGB; LUT and CMYK profiles refused with a clear error; PQ and HLG stills refused until tone mapping lands |
 | `placeholder::{thumbhash, dominant_color, hex_color, base64, perceptual_hash}` | yes (perceptual hash in 0.5) | ThumbHash byte-identical to the reference encoder; dominant colour by k-means in Oklab on a 64 px thumbnail |
 
 ---

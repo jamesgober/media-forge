@@ -28,6 +28,7 @@ Exit: dealer photos from any phone or camera produce the full delivery set, scor
   - Done: JPEG, PNG, WebP, HEIF container, AVIF (rav1d: grids, alpha, crop, 10/12-bit), JPEG XL, HEIC (HEVC tiles through ffmpeg).
 - [ ] EXIF and HEIF orientation; metadata policy with an independent leak test.
 - [ ] Colour: ICC matrix/TRC parser and transforms, nclx, CMYK JPEG, gain-map photos to SDR base.
+  - Done: ICC parser and matrix/TRC transforms, CICP (nclx) primaries and transfers, `color::to_srgb16`. CMYK JPEG decodes with the plain CMYK transform (profile-accurate CMYK needs a LUT engine: the P2 `color-lcms` adapter); HEIC and AVIF decoders return the SDR base image, so gain-map photos are covered. Next: wire into the pipeline; ordered dither when going to 8 bits.
 - [ ] Streaming linear-light resampler, crop, focal point, presets.
   - Done: resampler (streaming rows, linear light, premultiplied alpha, four filters). Next: crop, focal point, presets.
 - [ ] Encoders: AVIF (ravif), WebP (libwebp), JPEG (mozjpeg-rs), PNG (ours); graphic detection and lossless path.
