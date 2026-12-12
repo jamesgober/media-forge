@@ -292,7 +292,8 @@ mod tests {
                 JEQ_K => pc += 1 + usize::from(if a == i.k { i.jt } else { i.jf }),
                 JSET_K => pc += 1 + usize::from(if a & i.k != 0 { i.jt } else { i.jf }),
                 RET_K => return i.k,
-                _ => unreachable!(),
+                // Not an instruction this filter uses: a value no test expects.
+                _ => return u32::MAX,
             }
         }
     }
