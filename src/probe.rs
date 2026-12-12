@@ -253,6 +253,14 @@ fn probe_png(b: &[u8], limits: &Limits, p: &mut Probe) -> Result<()> {
 }
 
 fn probe_webp(b: &[u8], limits: &Limits, p: &mut Probe) -> Result<()> {
+    // The file ends where the RIFF size says; bytes after it are not chunks.
+    let riff_end = b
+        .get(4..8)
+        .and_then(|s| s.try_into().ok())
+        .map_or(b.len(), |s| {
+            (u32::from_le_bytes(s) as usize).saturating_add(8)
+        });
+    let b = &b[..riff_end.min(b.len())];
     let mut r = Reader::new(b, "webp chunks");
     r.skip(12)?;
     let mut frames = 0u64;
@@ -576,6 +584,8 @@ mod tests {
         v.extend_from_slice(&10u32.to_le_bytes());
         v.extend_from_slice(&[0x10, 0, 0, 0]);
         v.extend_from_slice(&[0xFF, 0x03, 0x00, 0x57, 0x02, 0x00]); // 1024 x 600
+        let size = (v.len() - 8) as u32;
+        v[4..8].copy_from_slice(&size.to_le_bytes());
         let p = probe(&v).unwrap();
         assert_eq!((p.width, p.height), (1024, 600));
         assert!(p.has_alpha);

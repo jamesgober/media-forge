@@ -64,6 +64,19 @@ fn orientation_of(tiff: &[u8]) -> Orientation {
     parse_exif(tiff).map_or(Orientation::Normal, |e| e.orientation)
 }
 
+/// Length of the TIFF block [`orientation_tiff`] writes.
+const TIFF_LEN: usize = 26;
+
+/// Take the orientation from the first EXIF block that has one, and only
+/// from a block at least as long as the one written in its place, so the
+/// output is never larger than the input. A smaller block cannot hold a
+/// well-formed one-entry IFD anyway.
+fn take_orientation(slot: &mut Orientation, block: &[u8], tiff: &[u8], written: usize) {
+    if *slot == Orientation::Normal && block.len() >= written {
+        *slot = orientation_of(tiff);
+    }
+}
+
 const EXIF_ID: &[u8; 6] = b"Exif\0\0";
 
 fn strip_jpeg(data: &[u8]) -> Result<Vec<u8>> {
@@ -126,10 +139,8 @@ fn strip_jpeg(data: &[u8]) -> Result<Vec<u8>> {
         let keep = match marker {
             0xE0 => body.starts_with(b"JFIF\0") || body.starts_with(b"JFXX\0"),
             0xE1 => {
-                if let Some(tiff) = body.strip_prefix(&EXIF_ID[..])
-                    && orientation == Orientation::Normal
-                {
-                    orientation = orientation_of(tiff);
+                if let Some(tiff) = body.strip_prefix(&EXIF_ID[..]) {
+                    take_orientation(&mut orientation, body, tiff, EXIF_ID.len() + TIFF_LEN);
                 }
                 false
             }
@@ -182,6 +193,7 @@ fn strip_png(data: &[u8]) -> Result<Vec<u8>> {
     // First pass: the orientation, wherever eXIf sits.
     let mut orientation = Orientation::Normal;
     let mut chunks = Vec::new();
+    let mut ended = false;
     let mut i = 8;
     while i < data.len() {
         let len = u32::from_be_bytes(
@@ -194,13 +206,21 @@ fn strip_png(data: &[u8]) -> Result<Vec<u8>> {
         let chunk = data.get(i..end).ok_or_else(trunc)?;
         let kind: [u8; 4] = chunk[4..8].try_into().map_err(|_| trunc())?;
         if &kind == b"eXIf" {
-            orientation = orientation_of(&chunk[8..8 + len]);
+            let block = &chunk[8..8 + len];
+            take_orientation(&mut orientation, block, block, TIFF_LEN);
         }
         chunks.push((kind, chunk));
         i = end;
         if &kind == b"IEND" {
+            ended = true;
             break; // anything after IEND is dropped
         }
+    }
+    if !ended {
+        return Err(Error::truncated("png IEND"));
+    }
+    if orientation != Orientation::Normal && !chunks.iter().any(|(k, _)| k == b"IDAT") {
+        return Err(Error::corrupt("png without IDAT"));
     }
     let mut exif_written = orientation == Orientation::Normal;
     for (kind, chunk) in chunks {
@@ -229,47 +249,62 @@ fn strip_webp(data: &[u8]) -> Result<Vec<u8>> {
             .try_into()
             .map_err(|_| trunc())?,
     ) as usize;
-    let end = riff_len.checked_add(8).ok_or_else(trunc)?.min(data.len());
+    let end = riff_len.checked_add(8).ok_or_else(trunc)?;
+    if end > data.len() {
+        return Err(trunc());
+    }
     let mut body = Vec::with_capacity(data.len());
     body.extend_from_slice(b"WEBP");
     let mut orientation = Orientation::Normal;
     let mut vp8x_at = None;
+    let mut image = false;
     let mut i = 12;
-    while i + 8 <= end {
-        let kind: [u8; 4] = data[i..i + 4].try_into().map_err(|_| trunc())?;
-        let len = u32::from_le_bytes(data[i + 4..i + 8].try_into().map_err(|_| trunc())?) as usize;
-        let padded = len + (len & 1);
-        let chunk_end = i.checked_add(8 + padded).ok_or_else(trunc)?;
-        let payload = data.get(i + 8..i + 8 + len).ok_or_else(trunc)?;
+    while i < end {
+        let head = data
+            .get(i..i + 8)
+            .filter(|_| i + 8 <= end)
+            .ok_or_else(trunc)?;
+        let kind: [u8; 4] = head[..4].try_into().map_err(|_| trunc())?;
+        let len = u32::from_le_bytes(head[4..].try_into().map_err(|_| trunc())?) as usize;
+        let payload_end = (i + 8)
+            .checked_add(len)
+            .filter(|&e| e <= end)
+            .ok_or_else(trunc)?;
+        let payload = &data[i + 8..payload_end];
+        // The pad byte after an odd-length chunk, when the file has it: a
+        // missing final pad is tolerated and not added.
+        let chunk_end = (payload_end + (len & 1)).min(end);
+        image |= matches!(&kind, b"VP8 " | b"VP8L" | b"VP8X");
         if &kind == b"EXIF" {
             // Some writers keep the JPEG "Exif\0\0" prefix here.
             let tiff = payload.strip_prefix(&EXIF_ID[..]).unwrap_or(payload);
-            orientation = orientation_of(tiff);
+            take_orientation(&mut orientation, payload, tiff, TIFF_LEN);
         } else if WEBP_KEEP.contains(&&kind) {
+            let at = body.len();
+            body.extend_from_slice(&data[i..chunk_end]);
             if &kind == b"VP8X" {
-                vp8x_at = Some(body.len());
-            }
-            body.extend_from_slice(&data[i..(i + 8 + len)]);
-            if len & 1 == 1 {
-                body.push(0);
+                if len == 0 {
+                    return Err(Error::corrupt("webp VP8X"));
+                }
+                // No metadata flags for chunks that are gone.
+                body[at + 8] &= !0x0C;
+                vp8x_at = vp8x_at.or(Some(at));
             }
         }
-        i = chunk_end.min(end);
+        i = chunk_end;
     }
-    if let Some(at) = vp8x_at {
-        // Flags byte: clear XMP (0x04) and EXIF (0x08), set EXIF if we write it.
-        let flags = body.get_mut(at + 8).ok_or_else(trunc)?;
-        *flags &= !0x0C;
-        if orientation != Orientation::Normal {
-            *flags |= 0x08;
-            let tiff = orientation_tiff(orientation);
-            body.extend_from_slice(b"EXIF");
-            body.extend_from_slice(&(tiff.len() as u32).to_le_bytes());
-            body.extend_from_slice(&tiff);
-            if tiff.len() & 1 == 1 {
-                body.push(0);
-            }
-        }
+    if !image {
+        return Err(Error::corrupt("webp without image data"));
+    }
+    if let Some(at) = vp8x_at
+        && orientation != Orientation::Normal
+    {
+        // The EXIF flag again, for the new block.
+        body[at + 8] |= 0x08;
+        let tiff = orientation_tiff(orientation);
+        body.extend_from_slice(b"EXIF");
+        body.extend_from_slice(&(tiff.len() as u32).to_le_bytes());
+        body.extend_from_slice(&tiff);
     }
     // A simple-format file (no VP8X) cannot carry EXIF, so there is nothing
     // to keep.
@@ -427,6 +462,43 @@ mod tests {
             clean.len() - 8
         );
         assert_eq!(probe(&clean).unwrap().orientation, Orientation::Rotate180);
+    }
+
+    /// An orientation-only EXIF shorter than the 26-byte block written in
+    /// its place (no next-IFD offset) once made the output grow. Now the
+    /// orientation is kept only from a block at least that long.
+    #[test]
+    fn test_strip_short_exif_never_grows_output() {
+        let short = &testdata::exif_orientation(6)[..22];
+        let full = testdata::exif_orientation(6);
+        // The short block does parse: it is the size rule that drops it.
+        assert_eq!(orientation_of(short), Orientation::Rotate90);
+        for (tiff, kept) in [(short, false), (&full[..], true)] {
+            let mut j = vec![0xFF, 0xD8];
+            j.extend(segment(0xE1, &[EXIF_ID.as_slice(), tiff].concat()));
+            let file = testdata::jpeg_file(8, 8, 1);
+            j.extend_from_slice(&file[2..]);
+            let clean = strip(&j, &Limits::default()).unwrap();
+            assert!(clean.len() <= j.len(), "{} > {}", clean.len(), j.len());
+            let o = probe(&clean).unwrap().orientation;
+            assert_eq!(o == Orientation::Rotate90, kept);
+        }
+    }
+
+    /// Bytes after the RIFF size are not chunks: the WebP probe stops at
+    /// the size and strip drops them.
+    #[test]
+    fn test_strip_webp_trailing_bytes_dropped() {
+        let mut body = b"WEBP".to_vec();
+        body.extend(webp_chunk(b"VP8L", &[0x2F, 0x03, 0xC0, 0x00, 0x00]));
+        let mut v = b"RIFF".to_vec();
+        v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        v.extend(body);
+        let exact = v.clone();
+        v.extend_from_slice(b"EXIF\x40\0\0\0");
+        v.extend_from_slice(SECRET);
+        assert!(probe(&v).is_ok());
+        assert_eq!(strip(&v, &Limits::default()).unwrap(), exact);
     }
 
     #[test]

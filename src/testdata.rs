@@ -3,6 +3,9 @@
 //! These build the smallest valid headers of each format so examples can run
 //! without bundled media. They are not decodable images unless stated.
 
+#[doc(hidden)]
+pub mod fuzz;
+
 /// CRC-32 (IEEE), as PNG chunks use.
 #[must_use]
 pub fn crc32(data: &[u8]) -> u32 {

@@ -44,10 +44,17 @@
   compressed pixels are copied untouched; the orientation survives as a fresh
   one-entry EXIF block and the colour description is kept. EXIF (GPS
   included), XMP, IPTC, comments, text chunks and data after the image go.
+  The orientation is kept only from an EXIF block at least as long as the
+  one written for it, so output is never larger than input. A fuzz target
+  (`fuzz/`, three minutes in CI) and a sweep test check: no panic, never
+  larger, stripping twice gives the same bytes, and no metadata survives,
+  including between JPEG scans and in pictures stored after a JPEG's end.
 
 ### Changed
 
 - MSRV raised to 1.89, required by the `mozjpeg-rs` and `jxl` engines.
+- The WebP probe stops at the RIFF size; bytes after it are no longer read
+  as chunks (a WebP with trailing data was refused).
 
 ---
 

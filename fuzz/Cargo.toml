@@ -1,0 +1,22 @@
+[package]
+name = "media-forge-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+media-forge = { path = "..", default-features = false }
+
+# Its own workspace, built only by `cargo fuzz`.
+[workspace]
+
+[[bin]]
+name = "strip"
+path = "fuzz_targets/strip.rs"
+test = false
+doc = false
+bench = false
