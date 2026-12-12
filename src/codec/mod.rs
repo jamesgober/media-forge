@@ -6,6 +6,8 @@
 //! so every format goes through the same orientation step.
 
 #[cfg(feature = "avif")]
+mod av1;
+#[cfg(feature = "avif")]
 pub mod avif;
 #[cfg(feature = "jpeg")]
 pub mod jpeg;
@@ -13,6 +15,8 @@ pub mod jpeg;
 pub mod png;
 #[cfg(feature = "webp")]
 pub mod webp;
+#[cfg(any(feature = "avif", feature = "heic"))]
+mod yuv;
 
 use crate::frame::Frame;
 use crate::metadata::Orientation;

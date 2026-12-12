@@ -40,6 +40,13 @@
   progressive scans; mozjpeg-rs encoding with no metadata.
 - WebP adapter: image-webp decoding (first frame of animations); libwebp
   encoding through its advanced API (sharp YUV, lossless mode).
+- AVIF decoding: our HEIF container parser with rav1d, covering grids,
+  alpha planes, the clean aperture, 8, 10 and 12-bit, and the container's
+  colour description over the bitstream's. A Y'CbCr to RGB converter of our
+  own (BT.601, BT.709, BT.2020, identity; limited and full range; bilinear
+  chroma at the signalled position) serves AVIF now and HEIC next.
+- AV1 encode and decode run on their own thread with a 16 MiB stack, so
+  they do not depend on the caller's stack size.
 - `metadata::strip`: lossless metadata removal for JPEG, PNG and WebP. The
   compressed pixels are copied untouched; the orientation survives as a fresh
   one-entry EXIF block and the colour description is kept. EXIF (GPS
