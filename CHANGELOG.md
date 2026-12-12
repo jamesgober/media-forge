@@ -75,16 +75,21 @@
 - Service mode (feature `service`): `service::Server` and
   `service::Client` over TCP or Unix sockets with std blocking I/O, a
   connection cap, a cap on concurrent video and audio jobs, handshake and
-  idle timeouts. Frames are authenticated with keyed BLAKE3 under a
-  per-connection key, bound to side and sequence (D-040); jobs are
-  refused by size before their data is sent; every file returned is
-  checked against the manifest. `service::protocol` is sans IO and fuzzed
-  (target `service`).
+  idle timeouts. The client proves the shared key with keyed BLAKE3
+  (D-040); every later frame is encrypted with ChaCha20-Poly1305 under a
+  key per connection and direction, bound to side and sequence (D-042).
+  Jobs are refused by size before their data is sent; every file returned
+  is checked against the manifest. `service::protocol` is sans IO and
+  fuzzed (target `service`).
+- Security signals (D-043): `SecurityEvent` covers refused inputs, failed
+  and sandbox-killed workers, a worker that cannot sandbox itself, and the
+  service's refused peers and frames, each with a stable id, path,
+  category, severity, confidence, peer, evidence and one-line JSON.
 - `Processor` trait with `ImageRequest`, `VideoRequest`, `AudioRequest`,
   `ImageResult` and `DerivedFile`, implemented by `Forge` and
   `service::Client`; `VideoJob::request` and `AudioJob::request`.
 - `observe::Observer` hooks (`ForgeBuilder::observer`): job start and end
-  with the error code, and service security events.
+  with the error code, and security signals.
 - `Error::Remote` carries a server's error code; `service.failed` for the
   connection. `error::CODES` lists every code.
 - Perceptual and difference hashes (FR-26): `placeholder::perceptual_hash`,

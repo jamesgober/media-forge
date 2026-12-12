@@ -4,17 +4,17 @@
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::protocol::{Message, ServiceKey, Side, VERSION};
+use super::protocol::{self, Message, ServiceKey, Side, VERSION};
 use super::{Conn, Stream, io};
 use crate::error::{Error, Result};
 use crate::forge::Forge;
 use crate::ids::RecipeId;
 use crate::image::Original;
-use crate::observe::SecurityEvent;
+use crate::observe::{JobKind, SecurityEvent};
 use crate::processor::Processor;
 
 /// Largest manifest sent or accepted.
@@ -293,27 +293,13 @@ fn turn_away(stream: Stream, timeout: Duration) {
     });
 }
 
-/// A nonce for one connection. It must never repeat, which time, the
-/// process id, a counter and std's per-process random hash keys ensure; it
-/// need not be secret.
-pub(crate) fn nonce() -> [u8; 32] {
-    use std::hash::BuildHasher;
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut h = crypt_io::hash::Blake3Hasher::new();
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    h.update(&t.to_le_bytes());
-    h.update(&std::process::id().to_le_bytes());
-    h.update(&COUNTER.fetch_add(1, Ordering::SeqCst).to_le_bytes());
-    let r = std::collections::hash_map::RandomState::new().hash_one(t);
-    h.update(&r.to_le_bytes());
-    h.finalize()
-}
-
 fn serve_conn(ctx: &Ctx, stream: Stream) -> Result<()> {
     let peer = stream.peer();
     let security = |e: SecurityEvent| ctx.forge.observe(|o| o.security(&e));
+    let forge = ctx.forge.for_peer(peer);
+    let refused = |kind: JobKind, size: u64, limit: u64| {
+        forge.security_for(kind, &refusal(size, limit));
+    };
     stream
         .set_timeout(ctx.handshake_timeout)
         .map_err(|e| io("timeout", &e))?;
@@ -322,7 +308,7 @@ fn serve_conn(ctx: &Ctx, stream: Stream) -> Result<()> {
         side: Side::Server,
         session: None,
     };
-    let server_nonce = nonce();
+    let server_nonce = protocol::nonce()?;
     c.send(&Message::Hello {
         version: VERSION,
         nonce: server_nonce,
@@ -358,23 +344,33 @@ fn serve_conn(ctx: &Ctx, stream: Stream) -> Result<()> {
             Message::Image { request, size } => {
                 let limit = ctx.forge.config().limits.image_bytes;
                 match receive_bytes(&mut c, size, limit)? {
-                    Some(bytes) => image(ctx, &mut c, &bytes, &request),
-                    None => Ok(()),
+                    Some(bytes) => image(&forge, &mut c, &bytes, &request),
+                    None => {
+                        refused(JobKind::Image, size, limit);
+                        Ok(())
+                    }
                 }
             }
             Message::Deferred { recipe, size } => {
                 let limit = ctx.forge.config().limits.image_bytes;
                 match receive_bytes(&mut c, size, limit)? {
-                    Some(bytes) => deferred(ctx, &mut c, &bytes, recipe),
-                    None => Ok(()),
+                    Some(bytes) => deferred(&forge, &mut c, &bytes, recipe),
+                    None => {
+                        refused(JobKind::Image, size, limit);
+                        Ok(())
+                    }
                 }
             }
-            Message::Video { request, size } => media(ctx, &mut c, size, |input, out| {
-                ctx.forge.process_video(input, &request, out)
-            }),
-            Message::Audio { request, size } => media(ctx, &mut c, size, |input, out| {
-                ctx.forge.process_audio(input, &request, out)
-            }),
+            Message::Video { request, size } => {
+                media(ctx, &forge, JobKind::Video, &mut c, size, |input, out| {
+                    forge.process_video(input, &request, out)
+                })
+            }
+            Message::Audio { request, size } => {
+                media(ctx, &forge, JobKind::Audio, &mut c, size, |input, out| {
+                    forge.process_audio(input, &request, out)
+                })
+            }
             _ => {
                 security(SecurityEvent::BadFrame { peer });
                 return Ok(());
@@ -440,8 +436,8 @@ fn capabilities(ctx: &Ctx, c: &mut Conn) -> Result<()> {
     })
 }
 
-fn image(ctx: &Ctx, c: &mut Conn, bytes: &[u8], request: &crate::ImageRequest) -> Result<()> {
-    let out = match ctx.forge.process_image(bytes, request) {
+fn image(forge: &Forge, c: &mut Conn, bytes: &[u8], request: &crate::ImageRequest) -> Result<()> {
+    let out = match forge.process_image(bytes, request) {
         Ok(o) => o,
         Err(e) => return failed(c, &e),
     };
@@ -457,12 +453,15 @@ fn image(ctx: &Ctx, c: &mut Conn, bytes: &[u8], request: &crate::ImageRequest) -
     c.send(&Message::Done)
 }
 
-fn deferred(ctx: &Ctx, c: &mut Conn, bytes: &[u8], recipe: [u8; 32]) -> Result<()> {
-    let built = Original::new(bytes, &ctx.forge.config().limits)
-        .and_then(|o| ctx.forge.build_deferred(&o, &RecipeId::from_bytes(recipe)));
+fn deferred(forge: &Forge, c: &mut Conn, bytes: &[u8], recipe: [u8; 32]) -> Result<()> {
+    let built = Original::new(bytes, &forge.config().limits)
+        .and_then(|o| forge.build_deferred(&o, &RecipeId::from_bytes(recipe)));
     let r = match built {
         Ok(r) => r,
-        Err(e) => return failed(c, &e),
+        Err(e) => {
+            forge.security_for(JobKind::Image, &e);
+            return failed(c, &e);
+        }
     };
     c.send(&Message::File {
         path: r.name.as_path(),
@@ -484,13 +483,17 @@ fn send_manifest(c: &mut Conn, json: &[u8]) -> Result<()> {
 /// folder is removed.
 fn media(
     ctx: &Ctx,
+    forge: &Forge,
+    kind: JobKind,
     c: &mut Conn,
     size: u64,
     run: impl FnOnce(&Path, &Path) -> Result<crate::manifest::MediaManifest>,
 ) -> Result<()> {
     let limit = ctx.forge.config().limits.video_bytes;
     if size == 0 || size > limit {
-        return failed(c, &refusal(size, limit));
+        let e = refusal(size, limit);
+        forge.security_for(kind, &e);
+        return failed(c, &e);
     }
     let Some(_slot) = Slot::take(&ctx.media_jobs, ctx.max_media_jobs) else {
         return failed(
@@ -501,7 +504,7 @@ fn media(
         );
     };
     let mut name = String::from("job-");
-    for b in &nonce()[..12] {
+    for b in &protocol::nonce()?[..12] {
         name.push_str(&format!("{b:02x}"));
     }
     let dir = ctx.work_dir.join(name);

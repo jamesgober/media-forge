@@ -58,8 +58,9 @@ images = ["jpeg", "png", "webp", "avif", "heic", "hash"]
 hash = ["dep:crypt-io"]
 
 # Service mode: `service::{Server, Client}` over TCP (and Unix sockets),
-# std blocking I/O, frames authenticated with keyed BLAKE3 (crypt-io).
-service = ["hash", "crypt-io/mac-blake3"]
+# std blocking I/O, frames sealed with ChaCha20-Poly1305 under keys derived
+# with keyed BLAKE3, all from crypt-io.
+service = ["hash", "crypt-io/mac-blake3", "crypt-io/aead-chacha20", "crypt-io/zeroize"]
 
 # PNG decode and encode (our own codec, DEFLATE from compress-lib).
 png = ["dep:compress-lib"]

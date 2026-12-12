@@ -1,18 +1,24 @@
-//! The service protocol, sans IO: messages, their byte form and the MAC on
-//! every frame. Nothing here reads or writes a socket, so the whole codec
+//! The service protocol, sans IO: messages, their byte form and the sealing
+//! of every frame. Nothing here reads or writes a socket, so the whole codec
 //! is fuzzed directly (`fuzz/` target `service`).
 //!
-//! A frame is a 4-byte big-endian body length, the body, and (after the
-//! handshake) a 32-byte tag: keyed BLAKE3 under the session key over the
-//! sender's side, the frame's sequence number and the body. The session key
-//! is derived from the shared key and both sides' nonces, so a frame from
-//! another connection, a replayed or reordered frame, or a frame reflected
-//! back to its sender fails its tag.
+//! A frame is a 4-byte big-endian length and that many bytes. After the
+//! handshake those bytes are the body sealed with ChaCha20-Poly1305
+//! (crypt-io): a random 12-byte nonce, the ciphertext and a 16-byte tag,
+//! with the sender's side and the frame's sequence number as associated
+//! data (D-042). Each direction has its own key, derived from the shared
+//! key and both sides' nonces with keyed BLAKE3 (crypt-io `mac`), so a
+//! frame from another connection, a replayed or reordered frame, or a frame
+//! reflected back to its sender does not open, and nothing of a photo or a
+//! video crosses the network in the clear.
 //!
 //! Handshake: the server sends `Hello` (its nonce), the client answers
-//! `Auth` (its nonce and a tag over both nonces under the shared key). Both
-//! are untagged frames of at most [`MAX_HELLO`] bytes; the server reads
-//! nothing else before the client has proved the key.
+//! `Auth` (its nonce and a keyed BLAKE3 tag over both nonces under the
+//! shared key). Both are plain frames of at most [`MAX_HELLO`] bytes that
+//! carry nothing secret; the server reads nothing else before the client
+//! has proved the key, and the client trusts nothing the server sends
+//! until its first sealed frame opens, which proves the server holds the
+//! key too. The nonces come from the OS random source.
 
 use crate::config::{AudioClass, Gain, Rung};
 use crate::error::{Error, Result};
@@ -28,8 +34,12 @@ pub const MAX_BODY: usize = 1 << 20;
 pub const CHUNK: usize = 256 * 1024;
 /// Largest handshake frame body.
 pub const MAX_HELLO: usize = 96;
-/// Length of a frame tag and of a nonce.
-pub const TAG_LEN: usize = 32;
+/// Length of a handshake nonce and of the client's proof.
+pub const NONCE_LEN: usize = 32;
+/// Bytes sealing adds to a body: the AEAD nonce (12) and tag (16).
+pub const SEAL_OVERHEAD: usize = 12 + 16;
+/// Largest sealed frame, after its length.
+pub const MAX_FRAME: usize = MAX_BODY + SEAL_OVERHEAD;
 
 const MAX_TEXT: usize = 4096;
 const MAX_LIST: usize = 64;
@@ -567,16 +577,28 @@ impl ServiceKey {
         constant_eq(&want, tag)
     }
 
-    /// The session's frame keys: one per direction is not needed, since
-    /// the side is in every tag.
+    /// The connection's frame keys, one per direction, from both nonces.
     #[must_use]
     pub fn session(&self, server: &[u8; 32], client: &[u8; 32]) -> Session {
         Session {
-            key: self.mac(&[b"media-forge service 1 session", server, client]),
+            from_client: self.mac(&[b"media-forge service 1 client key", server, client]),
+            from_server: self.mac(&[b"media-forge service 1 server key", server, client]),
             sent: 0,
             received: 0,
         }
     }
+}
+
+impl Drop for ServiceKey {
+    fn drop(&mut self) {
+        crypt_io::wipe(&mut self.0);
+    }
+}
+
+/// A fresh handshake nonce from the OS random source.
+pub fn nonce() -> Result<[u8; 32]> {
+    let n = crypt_io::generate_key().map_err(|e| Error::service(format!("random source: {e}")))?;
+    Ok(*n)
 }
 
 impl std::fmt::Debug for ServiceKey {
@@ -589,12 +611,20 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// One connection's frame tags and sequence numbers.
+/// One connection's frame keys and sequence numbers.
 #[derive(Clone)]
 pub struct Session {
-    key: [u8; 32],
+    from_client: [u8; 32],
+    from_server: [u8; 32],
     sent: u64,
     received: u64,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        crypt_io::wipe(&mut self.from_client);
+        crypt_io::wipe(&mut self.from_server);
+    }
 }
 
 impl std::fmt::Debug for Session {
@@ -607,35 +637,48 @@ impl std::fmt::Debug for Session {
 }
 
 impl Session {
-    fn tag(&self, side: Side, seq: u64, body: &[u8]) -> [u8; 32] {
-        let mut m = crypt_io::mac::Blake3Mac::new(&self.key);
-        m.update(&[side.byte()]);
-        m.update(&seq.to_be_bytes());
-        m.update(body);
-        m.finalize()
-    }
-
-    /// The frame for `m` sent by `side`: length, body, tag.
-    pub fn seal(&mut self, side: Side, m: &Message) -> Vec<u8> {
-        let body = encode(m);
-        let tag = self.tag(side, self.sent, &body);
-        self.sent += 1;
-        let mut f = Vec::with_capacity(4 + body.len() + TAG_LEN);
-        f.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        f.extend_from_slice(&body);
-        f.extend_from_slice(&tag);
-        f
-    }
-
-    /// Check the tag of a frame the peer `side` sent, then read it. A
-    /// wrong tag is `refused.corrupt` and the connection must be dropped.
-    pub fn open(&mut self, side: Side, body: &[u8], tag: &[u8]) -> Result<Message> {
-        let want = self.tag(side, self.received, body);
-        if !constant_eq(&want, tag) {
-            return Err(Error::corrupt("service: frame tag does not match"));
+    fn key(&self, side: Side) -> &[u8; 32] {
+        match side {
+            Side::Client => &self.from_client,
+            Side::Server => &self.from_server,
         }
+    }
+
+    fn aad(side: Side, seq: u64) -> [u8; 9] {
+        let mut a = [0u8; 9];
+        a[0] = side.byte();
+        a[1..].copy_from_slice(&seq.to_be_bytes());
+        a
+    }
+
+    /// The frame for `m` sent by `side`: length, then the sealed body.
+    /// Fails only when the OS random source does.
+    pub fn seal(&mut self, side: Side, m: &Message) -> Result<Vec<u8>> {
+        let body = encode(m);
+        let sealed = crypt_io::Crypt::new()
+            .encrypt_with_aad(self.key(side), &body, &Self::aad(side, self.sent))
+            .map_err(|e| Error::service(format!("seal: {e}")))?;
+        self.sent += 1;
+        let mut f = Vec::with_capacity(4 + sealed.len());
+        f.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        f.extend_from_slice(&sealed);
+        Ok(f)
+    }
+
+    /// Open a sealed frame (the bytes after its length) that the peer
+    /// `side` sent, then read it. One that does not open is
+    /// `refused.corrupt` and the connection must be dropped.
+    pub fn open(&mut self, side: Side, sealed: &[u8]) -> Result<Message> {
+        if sealed.len() <= SEAL_OVERHEAD || sealed.len() > MAX_FRAME {
+            return Err(Error::corrupt("service: sealed frame length"));
+        }
+        let mut body = crypt_io::Crypt::new()
+            .decrypt_with_aad(self.key(side), sealed, &Self::aad(side, self.received))
+            .map_err(|_| Error::corrupt("service: frame does not open"))?;
         self.received += 1;
-        decode(body)
+        let m = decode(&body);
+        crypt_io::wipe_vec(&mut body);
+        m
     }
 }
 

@@ -4,10 +4,11 @@
 //! [`Client`] implements [`crate::Processor`], so a host switches modes by
 //! constructing one or the other.
 //!
-//! Every frame after the handshake carries a keyed BLAKE3 tag under a
-//! per-connection key derived from the shared [`ServiceKey`] and both
-//! sides' nonces (D-040). Transport encryption is the deployment's: a
-//! private network or a TLS front.
+//! Every frame after the handshake is encrypted and authenticated with
+//! ChaCha20-Poly1305 under a key per connection and direction, derived from
+//! the shared [`ServiceKey`] and both sides' nonces (D-040, D-042), all
+//! through crypt-io. There is no forward secrecy yet: keep the link on a
+//! private network and rotate the key.
 //!
 //! ```no_run
 //! use media_forge::service::{Client, Server, ServiceKey};
@@ -36,7 +37,7 @@ pub use protocol::ServiceKey;
 pub use server::{Server, ServerHandle};
 
 use crate::error::{Error, Result};
-use protocol::{CHUNK, MAX_BODY, MAX_HELLO, Message, Session, Side, TAG_LEN};
+use protocol::{CHUNK, MAX_FRAME, MAX_HELLO, Message, Session, Side};
 
 /// A connected stream.
 enum Stream {
@@ -101,7 +102,7 @@ fn io(what: &str, e: &std::io::Error) -> Error {
     Error::service(format!("{what}: {e}"))
 }
 
-/// One side of a connection: frames out and in, tagged once the
+/// One side of a connection: frames out and in, sealed once the
 /// handshake has given a session.
 struct Conn {
     stream: Stream,
@@ -119,7 +120,7 @@ impl Conn {
 
     fn send(&mut self, m: &Message) -> Result<()> {
         let frame = match &mut self.session {
-            Some(s) => s.seal(self.side, m),
+            Some(s) => s.seal(self.side, m)?,
             None => protocol::plain(m),
         };
         self.stream.write_all(&frame).map_err(|e| io("send", &e))
@@ -140,7 +141,7 @@ impl Conn {
             }
         }
         let max = if self.session.is_some() {
-            MAX_BODY
+            MAX_FRAME
         } else {
             MAX_HELLO
         };
@@ -151,13 +152,7 @@ impl Conn {
             .map_err(|e| io("receive", &e))?;
         let peer = self.peer_side();
         match &mut self.session {
-            Some(s) => {
-                let mut tag = [0u8; TAG_LEN];
-                self.stream
-                    .read_exact(&mut tag)
-                    .map_err(|e| io("receive", &e))?;
-                s.open(peer, &body, &tag).map(Some)
-            }
+            Some(s) => s.open(peer, &body).map(Some),
             None => protocol::decode(&body).map(Some),
         }
     }

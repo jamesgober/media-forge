@@ -105,10 +105,15 @@ Built with the `service` feature. One `Server` per media node wraps a
   host's secret store and passed as 64 hex characters
   (`ServiceKey::from_hex`). Generate one with `openssl rand -hex 32`.
   Never a password; rotate by restarting both sides with the new key.
-- **Network.** Frames are authenticated, not encrypted. Bind to a private
-  address or a Unix socket, or put a TLS front in between. A peer without
-  the key gets a nonce and nothing else; failed handshakes reach the
-  observer as `SecurityEvent::AuthFailed`.
+- **Network.** Frames are encrypted and authenticated (ChaCha20-Poly1305
+  from crypt-io, a key per connection and direction). There is no forward
+  secrecy yet, so still bind to a private address or a Unix socket, and
+  rotate the key when anyone who held it leaves. A peer without the key
+  gets a nonce and nothing else.
+- **Security signals.** Register an `Observer` and pass every
+  `security` event to the security bridge (`event.to_json()` is one
+  line). Alert on `worker.sandbox.violation` at once; score the rest per
+  peer.
 - **Capacity.** `max_connections` (64) and `max_media_jobs` (2) bound
   threads and ffmpeg processes; image jobs use the forge's queue and memory
   budget. Over a bound, clients get `busy` with a retry hint.

@@ -95,6 +95,7 @@ impl ForgeBuilder {
             n => n,
         };
         Ok(Forge {
+            peer: None,
             inner: Arc::new(Inner {
                 config: self.config,
                 store: self.store,
@@ -119,6 +120,9 @@ impl ForgeBuilder {
 #[derive(Clone)]
 pub struct Forge {
     inner: Arc<Inner>,
+    /// The service client this handle works for, so security events name
+    /// it; `None` in process.
+    peer: Option<std::net::SocketAddr>,
 }
 
 impl std::fmt::Debug for Forge {
@@ -190,7 +194,7 @@ impl Forge {
     /// Accept an upload: limits, sniff and probe; no pixels are decoded.
     /// Stored when a store is set.
     pub fn ingest(&self, bytes: &[u8]) -> Result<Original> {
-        let original = Original::new(bytes, &self.inner.config.limits)?;
+        let original = self.checked(Original::new(bytes, &self.inner.config.limits))?;
         self.keep_original(&original)?;
         Ok(original)
     }
@@ -198,8 +202,10 @@ impl Forge {
     /// As [`Forge::ingest`], also refusing bytes that are not the declared
     /// type (an extension or MIME type).
     pub fn ingest_declared(&self, bytes: &[u8], declared: &str) -> Result<Original> {
-        let original = Original::new(bytes, &self.inner.config.limits)?;
-        check_declared(original.probe().format, declared)?;
+        let original = self.checked(
+            Original::new(bytes, &self.inner.config.limits)
+                .and_then(|o| check_declared(o.probe().format, declared).map(|()| o)),
+        )?;
         self.keep_original(&original)?;
         Ok(original)
     }
@@ -264,6 +270,30 @@ impl Forge {
         }
     }
 
+    /// This forge for work on behalf of a service client.
+    #[cfg(feature = "service")]
+    pub(crate) fn for_peer(&self, peer: Option<std::net::SocketAddr>) -> Forge {
+        Forge {
+            inner: Arc::clone(&self.inner),
+            peer,
+        }
+    }
+
+    /// Raise the security event a failure of `kind` calls for, if any.
+    pub(crate) fn security_for(&self, kind: JobKind, e: &Error) {
+        if let Some(ev) = crate::observe::SecurityEvent::from_error(kind, e, self.peer) {
+            self.observe(|o| o.security(&ev));
+        }
+    }
+
+    /// An ingestion result, its refusal raised as a security event.
+    fn checked(&self, r: Result<Original>) -> Result<Original> {
+        if let Err(e) = &r {
+            self.security_for(JobKind::Image, e);
+        }
+        r
+    }
+
     fn finished(
         &self,
         kind: JobKind,
@@ -277,6 +307,9 @@ impl Forge {
                 error: r.err().map(Error::code),
             });
         });
+        if let Err(e) = r {
+            self.security_for(kind, e);
+        }
     }
 
     /// The registered mark `name`, or `invalid_argument` naming it.

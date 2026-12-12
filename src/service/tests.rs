@@ -119,7 +119,10 @@ fn test_decode_is_strict() {
             }
         }
         let key = ServiceKey::new([0x22; 32]);
-        let frame = key.session(&[3; 32], &[4; 32]).seal(Side::Client, &m);
+        let frame = key
+            .session(&[3; 32], &[4; 32])
+            .seal(Side::Client, &m)
+            .unwrap();
         crate::testdata::harness::fuzz_service(&frame);
     }
     assert!(decode(&[0xEE]).is_err(), "unknown kind");
@@ -160,9 +163,10 @@ fn test_decode_is_strict() {
 }
 
 /// Split a sealed frame into body and tag.
-fn parts(frame: &[u8]) -> (&[u8], &[u8]) {
-    let n = body_len(frame[..4].try_into().unwrap(), MAX_BODY).unwrap();
-    (&frame[4..4 + n], &frame[4 + n..])
+fn sealed(frame: &[u8]) -> &[u8] {
+    let n = body_len(frame[..4].try_into().unwrap(), MAX_FRAME).unwrap();
+    assert_eq!(frame.len(), 4 + n);
+    &frame[4..]
 }
 
 #[test]
@@ -175,29 +179,42 @@ fn test_frames_are_bound_to_session_side_and_order() {
 
     let mut client = key.session(&s, &c);
     let mut server = key.session(&s, &c);
-    let f1 = client.seal(Side::Client, &Message::Capabilities);
-    let f2 = client.seal(Side::Client, &Message::Done);
-    let (b1, t1) = parts(&f1);
-    let (b2, t2) = parts(&f2);
+    let f1 = client.seal(Side::Client, &Message::Capabilities).unwrap();
+    let f2 = client.seal(Side::Client, &Message::Done).unwrap();
+    let (b1, b2) = (sealed(&f1), sealed(&f2));
     // Out of order fails; in order works; a replay fails.
     let mut s2 = server.clone();
-    assert!(s2.open(Side::Client, b2, t2).is_err());
+    assert!(s2.open(Side::Client, b2).is_err());
     assert_eq!(
-        server.open(Side::Client, b1, t1).unwrap(),
+        server.open(Side::Client, b1).unwrap(),
         Message::Capabilities
     );
-    assert!(server.clone().open(Side::Client, b1, t1).is_err());
-    assert_eq!(server.open(Side::Client, b2, t2).unwrap(), Message::Done);
+    assert!(server.clone().open(Side::Client, b1).is_err());
+    assert_eq!(server.open(Side::Client, b2).unwrap(), Message::Done);
     // Reflected back as if the server sent it.
     let mut c2 = key.session(&s, &c);
-    assert!(c2.open(Side::Server, b1, t1).is_err());
-    // Another connection's session, or a changed body.
+    assert!(c2.open(Side::Server, b1).is_err());
+    // Another connection's session, a changed byte, a cut frame.
     let mut other = key.session(&s, &[9; 32]);
-    assert!(other.open(Side::Client, b1, t1).is_err());
-    let mut fresh = key.session(&s, &c);
-    let mut changed = b1.to_vec();
-    changed[0] ^= 1;
-    assert!(fresh.open(Side::Client, &changed, t1).is_err());
+    assert!(other.open(Side::Client, b1).is_err());
+    for i in 0..b1.len() {
+        let mut changed = b1.to_vec();
+        changed[i] ^= 1;
+        assert!(key.session(&s, &c).open(Side::Client, &changed).is_err());
+    }
+    assert!(
+        key.session(&s, &c)
+            .open(Side::Client, &b1[..b1.len() - 1])
+            .is_err()
+    );
+    // The body is not readable on the wire: sealing a known message twice
+    // gives different bytes, and neither holds the plain body.
+    let photo = Message::Data(b"a person's photo, not for the wire".to_vec());
+    let plain = encode(&photo);
+    let x = client.seal(Side::Client, &photo).unwrap();
+    let y = client.seal(Side::Client, &photo).unwrap();
+    assert_ne!(x[4..], y[4..]);
+    assert!(!x.windows(12).any(|w| plain.windows(12).any(|p| p == w)));
     // Keys never show in Debug.
     assert_eq!(format!("{key:?}"), "ServiceKey(..)");
     assert!(!format!("{client:?}").contains("key:"));
@@ -225,11 +242,12 @@ impl Observer for Rec {
     }
     fn security(&self, e: &SecurityEvent) {
         let s = match e {
-            SecurityEvent::AuthFailed { .. } => "auth",
-            SecurityEvent::BadFrame { .. } => "frame",
-            SecurityEvent::ConnectionLimit { .. } => "limit",
+            SecurityEvent::InputRefused { code, peer, .. } => {
+                format!("{} {code} peer={}", e.path(), peer.is_some())
+            }
+            _ => e.path().to_string(),
         };
-        self.0.lock().unwrap().push(s.into());
+        self.0.lock().unwrap().push(s);
     }
 }
 
@@ -321,6 +339,10 @@ fn test_image_jobs_match_in_process() {
     );
     let e = client.process_image(b"not an image", &request).unwrap_err();
     assert_eq!(e.code(), "refused.type");
+    // The refusal is a security signal naming the client.
+    assert!(rec.has("input.refused refused.type peer=true"));
+    assert!(forge.process_image(b"not an image", &request).is_err());
+    assert!(rec.has("input.refused refused.type peer=false"));
     let e = client
         .process_image(
             &bytes,
@@ -384,7 +406,7 @@ fn test_wrong_key_and_oversize_are_refused_before_any_job() {
             == "refused.empty"
     );
     server.stop().unwrap();
-    assert!(rec.has("auth"));
+    assert!(rec.has("service.auth.failed"));
     assert!(!rec.0.lock().unwrap().iter().any(|e| e.starts_with("start")));
 }
 
@@ -417,7 +439,7 @@ fn test_connection_cap_answers_busy() {
     assert!(e.is_retryable());
     drop(held);
     server.stop().unwrap();
-    assert!(rec.has("limit"));
+    assert!(rec.has("service.connection.limit"));
 }
 
 #[test]
@@ -447,12 +469,12 @@ fn test_bad_frame_after_auth_drops_the_connection() {
     .unwrap();
     // A frame tagged under another session.
     let mut other = key().session(&sn, &[5; 32]);
-    s.write_all(&other.seal(Side::Client, &Message::Capabilities))
+    s.write_all(&other.seal(Side::Client, &Message::Capabilities).unwrap())
         .unwrap();
     let mut b = [0u8; 1];
     assert!(matches!(s.read(&mut b), Ok(0) | Err(_)), "closed");
     server.stop().unwrap();
-    assert!(rec.has("frame"));
+    assert!(rec.has("service.frame.bad"));
 }
 
 fn ffmpeg_ok() -> bool {

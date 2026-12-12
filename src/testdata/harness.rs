@@ -453,26 +453,31 @@ mod tests;
 /// key must open only with that key, side and sequence number.
 #[cfg(feature = "service")]
 pub fn fuzz_service(data: &[u8]) {
-    use crate::service::protocol::{MAX_BODY, ServiceKey, Side, TAG_LEN, body_len, decode, encode};
+    use crate::service::protocol::{MAX_FRAME, ServiceKey, Side, body_len, decode, encode};
     if let Ok(m) = decode(data) {
         assert_eq!(encode(&m), data, "one byte form per message");
         let key = ServiceKey::new([0x11; 32]);
         let mut a = key.session(&[1; 32], &[2; 32]);
         let mut b = key.session(&[1; 32], &[2; 32]);
-        let frame = a.seal(Side::Client, &m);
-        let n = body_len(frame[..4].try_into().unwrap_or_default(), MAX_BODY).unwrap_or(0);
-        let (body, tag) = frame[4..].split_at(n);
-        assert!(b.clone().open(Side::Server, body, tag).is_err());
-        assert_eq!(b.open(Side::Client, body, tag).ok().as_ref(), Some(&m));
-        assert!(b.open(Side::Client, body, tag).is_err(), "no replay");
+        if let Ok(frame) = a.seal(Side::Client, &m) {
+            let n = body_len(frame[..4].try_into().unwrap_or_default(), MAX_FRAME).unwrap_or(0);
+            assert_eq!(frame.len(), 4 + n, "one length, then the sealed body");
+            let sealed = &frame[4..];
+            assert!(b.clone().open(Side::Server, sealed).is_err());
+            assert_eq!(b.open(Side::Client, sealed).ok().as_ref(), Some(&m));
+            assert!(b.open(Side::Client, sealed).is_err(), "no replay");
+        }
     }
     if data.len() >= 4 {
         let head: [u8; 4] = [data[0], data[1], data[2], data[3]];
-        if let Ok(n) = body_len(head, MAX_BODY)
-            && data.len() >= 4 + n + TAG_LEN
+        if let Ok(n) = body_len(head, MAX_FRAME)
+            && data.len() >= 4 + n
         {
-            let mut s = ServiceKey::new([0x22; 32]).session(&[3; 32], &[4; 32]);
-            let _ = s.open(Side::Client, &data[4..4 + n], &data[4 + n..4 + n + TAG_LEN]);
+            let mut s = ServiceKey::new([0x5a; 32]).session(&[6; 32], &[7; 32]);
+            assert!(
+                s.open(Side::Client, &data[4..4 + n]).is_err(),
+                "forged frame opened"
+            );
         }
     }
 }

@@ -5,8 +5,8 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::protocol::{Message, ServiceKey, Side, VERSION};
-use super::server::{MAX_MANIFEST, nonce};
+use super::protocol::{self, Message, ServiceKey, Side, VERSION};
+use super::server::MAX_MANIFEST;
 use super::{Conn, Stream, io};
 use crate::error::{Error, Result};
 use crate::forge::Capabilities;
@@ -122,7 +122,7 @@ impl Client {
             } => return Err(Error::remote(&code, &detail, retry_after_ms)),
             _ => return Err(Error::service("server did not say hello")),
         };
-        let client_nonce = nonce();
+        let client_nonce = protocol::nonce()?;
         c.send(&Message::Auth {
             version: VERSION,
             nonce: client_nonce,

@@ -640,7 +640,7 @@ mod service {
     use std::time::{Duration, Instant};
 
     use media_forge::service::protocol::{
-        self, MAX_BODY, Message, ServiceKey, Side, TAG_LEN, VERSION, body_len, decode,
+        self, MAX_FRAME, Message, ServiceKey, Side, VERSION, body_len, decode,
     };
     use media_forge::service::{Client, Server, ServerHandle};
     use media_forge::{AudioRequest, Processor};
@@ -664,7 +664,7 @@ mod service {
     fn read_plain(s: &mut TcpStream) -> Message {
         let mut h = [0u8; 4];
         s.read_exact(&mut h).expect("header");
-        let n = body_len(h, MAX_BODY).expect("length");
+        let n = body_len(h, MAX_FRAME).expect("length");
         let mut b = vec![0u8; n];
         s.read_exact(&mut b).expect("body");
         decode(&b).expect("message")
@@ -749,12 +749,14 @@ mod service {
         let addr = server.addr().expect("addr");
         // Over the frame size.
         let (mut s, _) = authed(addr);
-        s.write_all(&((MAX_BODY as u32) + 1).to_be_bytes())
+        s.write_all(&((MAX_FRAME as u32) + 1).to_be_bytes())
             .expect("write");
         assert!(closed(&mut s));
         // A replayed frame.
         let (mut s, mut session) = authed(addr);
-        let f = session.seal(Side::Client, &Message::Capabilities);
+        let f = session
+            .seal(Side::Client, &Message::Capabilities)
+            .expect("seal");
         s.write_all(&f).expect("write");
         s.write_all(&f).expect("write");
         let mut h = [0u8; 4];
@@ -763,20 +765,28 @@ mod service {
         // More data than the job declared.
         let (mut s, mut session) = authed(addr);
         let photo = photo();
-        s.write_all(&session.seal(
-            Side::Client,
-            &Message::Image {
-                request: media_forge::ImageRequest::default(),
-                size: 10,
-            },
-        ))
+        s.write_all(
+            &session
+                .seal(
+                    Side::Client,
+                    &Message::Image {
+                        request: media_forge::ImageRequest::default(),
+                        size: 10,
+                    },
+                )
+                .expect("seal"),
+        )
         .expect("write");
         s.read_exact(&mut h).expect("ready");
-        let n = body_len(h, MAX_BODY).expect("len");
-        let mut rest = vec![0u8; n + TAG_LEN];
+        let n = body_len(h, MAX_FRAME).expect("len");
+        let mut rest = vec![0u8; n];
         s.read_exact(&mut rest).expect("ready body");
-        s.write_all(&session.seal(Side::Client, &Message::Data(photo)))
-            .expect("write");
+        s.write_all(
+            &session
+                .seal(Side::Client, &Message::Data(photo))
+                .expect("seal"),
+        )
+        .expect("write");
         assert!(closed(&mut s));
         server.stop().expect("stop");
     }
@@ -805,15 +815,15 @@ mod service {
             // Skip the job header, then answer Ready and swallow the data.
             let mut h = [0u8; 4];
             s.read_exact(&mut h).expect("job");
-            let n = body_len(h, MAX_BODY).expect("len");
-            let mut rest = vec![0u8; n + TAG_LEN];
+            let n = body_len(h, MAX_FRAME).expect("len");
+            let mut rest = vec![0u8; n];
             s.read_exact(&mut rest).expect("job body");
-            s.write_all(&session.seal(Side::Server, &Message::Ready))
+            s.write_all(&session.seal(Side::Server, &Message::Ready).expect("seal"))
                 .expect("ready");
             for _ in 0..2 {
                 s.read_exact(&mut h).expect("data");
-                let n = body_len(h, MAX_BODY).expect("len");
-                let mut rest = vec![0u8; n + TAG_LEN];
+                let n = body_len(h, MAX_FRAME).expect("len");
+                let mut rest = vec![0u8; n];
                 s.read_exact(&mut rest).expect("data body");
             }
             // A manifest naming a file outside the folder.
@@ -823,29 +833,45 @@ mod service {
                 "{{\"media_manifest\": 1, \"pipeline\": 1, \"run\": \"audio\", \"original\": {{ \"key\": \"{k}\", \"format\": \"wav\", \"bytes\": 12, \"duration_ms\": 1, \"width\": 0, \"height\": 0 }}, \"files\": [{{ \"role\": \"audio\", \"path\": \"../escaped.txt\", \"content\": \"{c}\", \"bytes\": 1 }}]}}"
             );
             let json = json.into_bytes();
-            s.write_all(&session.seal(
-                Side::Server,
-                &Message::Manifest {
-                    size: json.len() as u64,
-                },
-            ))
+            s.write_all(
+                &session
+                    .seal(
+                        Side::Server,
+                        &Message::Manifest {
+                            size: json.len() as u64,
+                        },
+                    )
+                    .expect("seal"),
+            )
             .expect("manifest");
-            s.write_all(&session.seal(Side::Server, &Message::Data(json.clone())))
-                .expect("data");
+            s.write_all(
+                &session
+                    .seal(Side::Server, &Message::Data(json.clone()))
+                    .expect("seal"),
+            )
+            .expect("data");
             let hash = media_forge::ContentId::of(&json);
             let mut arr = [0u8; 32];
             for (i, b) in arr.iter_mut().enumerate() {
                 *b = u8::from_str_radix(&hash.to_hex()[2 * i..2 * i + 2], 16).expect("hex");
             }
-            s.write_all(&session.seal(Side::Server, &Message::End { hash: arr }))
-                .ok();
-            s.write_all(&session.seal(
-                Side::Server,
-                &Message::File {
-                    path: "../escaped.txt".into(),
-                    size: 1,
-                },
-            ))
+            s.write_all(
+                &session
+                    .seal(Side::Server, &Message::End { hash: arr })
+                    .expect("seal"),
+            )
+            .ok();
+            s.write_all(
+                &session
+                    .seal(
+                        Side::Server,
+                        &Message::File {
+                            path: "../escaped.txt".into(),
+                            size: 1,
+                        },
+                    )
+                    .expect("seal"),
+            )
             .ok();
         });
         let client = Client::tcp(addr, key()).expect("client");
