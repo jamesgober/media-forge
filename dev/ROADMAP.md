@@ -55,6 +55,7 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 - [ ] Per-title search (VMAF or sampled SSIMULACRA2).
 - [x] Poster through the image pipeline, preview clip, sprite with WebVTT.
 - [ ] Video watermark; text watermarks and tiling for images.
+  - Done: video watermark (`video::process_watermarked`). Next: text watermarks and tiling.
 - [x] HDR to SDR; rotation; container metadata stripped.
 - [ ] Fuzz the probe parsers; attack tests T9 to T11.
 

@@ -76,7 +76,14 @@ fn test_arguments_are_typed_and_strip_metadata() {
         av1: Some(Av1Encoder::Svt),
     };
     let input = Path::new("http://evil/x;rm -rf.mov");
-    let args = rendition_args(input, Path::new("out.mp4"), &r, &Options::default(), &enc);
+    let args = rendition_args(
+        input,
+        Path::new("out.mp4"),
+        &r,
+        &Options::default(),
+        &enc,
+        None,
+    );
     let s: Vec<String> = args
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -106,6 +113,7 @@ fn test_arguments_are_typed_and_strip_metadata() {
             ..Options::default()
         },
         &aom,
+        None,
     );
     let s: Vec<String> = s.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     assert!(s.iter().any(|a| a == "libaom-av1") && s.iter().any(|a| a == "-an"));
@@ -333,5 +341,121 @@ fn test_process_rotated_hdr_clip() {
             .code()
             .starts_with("refused.")
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn test_watermark_arguments_keep_the_window_on_the_output() {
+    let r = plan_ladder((640, 360), &VideoConfig::default())[0];
+    let enc = Encoders { av1: None };
+    let mark = super::encode::Mark {
+        path: PathBuf::from("dir/.mark-640x360.png"),
+        x: 547,
+        y: 305,
+    };
+    let o = Options {
+        window: Some((1_500, 2_000)),
+        ..Options::default()
+    };
+    let s: Vec<String> = rendition_args(
+        Path::new("in.mov"),
+        Path::new("out.mp4"),
+        &r,
+        &o,
+        &enc,
+        Some(&mark),
+    )
+    .iter()
+    .map(|a| a.to_string_lossy().into_owned())
+    .collect();
+    let at = |v: &str| s.iter().position(|a| a == v).unwrap();
+    // -ss before the source, -t after the mark: it limits the output.
+    assert!(at("-ss") < at("file:in.mov"));
+    assert!(at("file:dir/.mark-640x360.png") < at("-t"));
+    assert_eq!(s.iter().filter(|a| *a == "-protocol_whitelist").count(), 2);
+    let graph = &s[at("-filter_complex") + 1];
+    assert!(graph.contains("overlay=x=547:y=305"), "{graph}");
+    assert!(s.windows(2).any(|w| w[0] == "-map" && w[1] == "[out]"));
+    assert!(!s.iter().any(|a| a == "-vf"));
+}
+
+#[test]
+fn test_process_watermarked_burns_the_mark_in() {
+    if !ffmpeg_ok() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mf-video-mark-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.mp4");
+    let o = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=25:duration=2",
+        ])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let red = crate::frame::Frame::from_vec(
+        64,
+        32,
+        crate::frame::Layout::Rgba,
+        [255u8, 0, 0, 255].repeat(64 * 32),
+    )
+    .unwrap();
+    let mark = Watermark::image(&red).unwrap().opacity(1.0);
+    let mut config = Config::default();
+    config.video.max_width = 640;
+    config.video.max_height = 360;
+    config.video.av1_rungs = 0;
+    config.video.preview_s = 0;
+    config.video.sprite_every_s = 0;
+    config.video.ladder = vec![Rung {
+        height: 360,
+        h264_kbps: 800,
+    }];
+    config.image.formats = vec![crate::Format::Jpeg];
+    config.image.widths = vec![640];
+    let out_dir = dir.join("out");
+    let result = process_watermarked(&config, &src, &out_dir, &mark);
+    if !cfg!(feature = "png") {
+        assert_eq!(result.unwrap_err().code(), "unsupported");
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    }
+    let out = result.expect("process");
+    let r = &out.renditions[0];
+    let o = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-ss", "1", "-i"])
+        .arg(&r.path)
+        .args([
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o.stdout.len(), 640 * 360 * 3);
+    let (mw, mh, x0, y0) = mark.placement(640, 360).unwrap();
+    let px = |x: u32, y: u32| {
+        let i = ((y * 640 + x) * 3) as usize;
+        (o.stdout[i], o.stdout[i + 1], o.stdout[i + 2])
+    };
+    let (rr, g, b) = px(x0 + mw / 2, y0 + mh / 2);
+    assert!(rr > 200 && g < 60 && b < 60, "mark centre {:?}", (rr, g, b));
+    // The rendered marks are cleaned up.
+    let names: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(names.iter().all(|n| !n.starts_with(".mark")), "{names:?}");
     std::fs::remove_dir_all(&dir).ok();
 }

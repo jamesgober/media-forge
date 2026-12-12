@@ -62,6 +62,8 @@
 - Video stills: the poster (the best of 8 frames by our own contrast and
   detail score, through the image pipeline), a muted preview clip from
   around it, and a sprite sheet with its WebVTT index.
+- `video::process_watermarked`: a `Watermark` burned into every rendition,
+  the preview and the poster, placed by the same rules as on images.
 - Attack tests for the threat model (`tests/attacks.rs`): decompression
   and frame bombs, polyglots, type confusion, metadata leaks, store
   tampering, path traversal through ids.

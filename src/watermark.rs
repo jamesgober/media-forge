@@ -261,6 +261,38 @@ impl Watermark {
     /// sRGB (as `color::to_srgb16` gives); grey targets get the mark's
     /// luminance. A target that gets no mark is returned unchanged.
     pub fn apply(&self, target: &Frame<u16>) -> Result<Frame<u16>> {
+        self.apply_inner(target)
+    }
+
+    /// The mark as it would be placed on a `w` x `h` target, for a
+    /// compositor elsewhere (ffmpeg's overlay for video): 16-bit sRGB RGBA
+    /// at its placed size with the opacity folded into alpha, and its top
+    /// left corner. `None` when such a target is left unmarked.
+    #[cfg_attr(not(feature = "hash"), allow(dead_code))]
+    pub(crate) fn rendered(&self, w: u32, h: u32) -> Result<Option<(Frame<u16>, u32, u32)>> {
+        let Some((mw, mh, x0, y0)) = self.placement(w, h) else {
+            return Ok(None);
+        };
+        let mark = if (mw, mh) == (self.source.width(), self.source.height()) {
+            self.source.clone()
+        } else {
+            resize(&self.source, Transfer::Srgb, mw, mh, Filter::Lanczos3)?
+        };
+        let opacity = self.opacity.clamp(0.0, 1.0);
+        let data: Vec<u16> = mark
+            .as_slice()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], (f32::from(p[3]) * opacity).round() as u16])
+            .collect();
+        let frame = Frame::from_vec(mw, mh, Layout::Rgba, data)?
+            .with_bit_depth(16)?
+            .with_color(crate::frame::Color::SRGB);
+        Ok(Some((frame, x0, y0)))
+    }
+
+    fn apply_inner(&self, target: &Frame<u16>) -> Result<Frame<u16>> {
         if !target.color().is_srgb() || target.bit_depth() != 16 {
             return Err(Error::invalid(
                 "watermark",

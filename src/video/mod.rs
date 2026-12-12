@@ -34,6 +34,7 @@ use crate::limits::Limits;
 use crate::probe::{Probe, probe_file};
 use crate::sniff::MediaKind;
 use crate::sys::ChildLimits;
+use crate::watermark::Watermark;
 
 /// One delivered rendition.
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +109,35 @@ pub fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<Vid
 
 /// Process a video with a config.
 pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<VideoOutput> {
+    run(config, input, out_dir, None)
+}
+
+/// Process a video with a config and burn `mark` into every rendition, the
+/// preview and the poster. The mark is placed by the same rules as on
+/// images (its anchor, margin, width and opacity, at each output's size)
+/// and composited by ffmpeg's overlay; outputs narrower than its
+/// `min_target_width` are left unmarked. Needs the `png` feature.
+pub fn process_watermarked(
+    config: &Config,
+    input: &Path,
+    out_dir: &Path,
+    mark: &Watermark,
+) -> Result<VideoOutput> {
+    run(config, input, out_dir, Some(mark))
+}
+
+fn run(
+    config: &Config,
+    input: &Path,
+    out_dir: &Path,
+    mark: Option<&Watermark>,
+) -> Result<VideoOutput> {
+    if mark.is_some() && !cfg!(feature = "png") {
+        return Err(Error::unsupported(
+            "watermark",
+            "video watermarks need the png feature",
+        ));
+    }
     let started = Instant::now();
     let limits = &config.limits;
     let probe = probe_file(input, limits)?;
@@ -150,6 +180,11 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Vid
     let deadline = started + Duration::from_millis(limits.video_time_ms);
     let source_ms = probed.duration_ms.max(media.map_or(0, |m| m.duration_ms));
 
+    let mut marks = Marks {
+        mark,
+        dir: out_dir.to_path_buf(),
+        made: Vec::new(),
+    };
     let mut renditions = Vec::new();
     for r in &plan {
         let name = format!("{}p.{}.mp4", r.short_edge, r.codec.name());
@@ -159,7 +194,8 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Vid
         if left.is_zero() {
             return Err(Error::engine("ffmpeg", "the video time limit ran out"));
         }
-        let args = encode::rendition_args(input, &part, r, &options, &encoders);
+        let m = marks.for_size(r.width, r.height)?;
+        let args = encode::rendition_args(input, &part, r, &options, &encoders, m.as_ref());
         let run = ffmpeg
             .run_job(&args, left, &child, &mut |_| {})
             .and_then(|()| verify(&ffmpeg, &part, r, source_ms, source_has_audio, limits));
@@ -191,6 +227,7 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Vid
         poster_ms,
         &plan[0],
         hdr,
+        mark,
         out_dir,
         left()?,
     )?;
@@ -217,7 +254,8 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Vid
         };
         let part = out_dir.join(".preview.mp4.part");
         let path = out_dir.join("preview.mp4");
-        let args = encode::rendition_args(input, &part, &small, &o, &encoders);
+        let m = marks.for_size(small.width, small.height)?;
+        let args = encode::rendition_args(input, &part, &small, &o, &encoders, m.as_ref());
         let run = ffmpeg
             .run_job(&args, left()?, &child, &mut |_| {})
             .and_then(|()| verify(&ffmpeg, &part, &small, preview_ms, false, limits));
@@ -250,6 +288,62 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Vid
     })
 }
 
+/// The name the poster's mark goes by in the image pipeline.
+const POSTER_MARK: &str = "video";
+
+/// Watermark images rendered for each output size, removed when done.
+struct Marks<'a> {
+    mark: Option<&'a Watermark>,
+    dir: PathBuf,
+    made: Vec<PathBuf>,
+}
+
+impl Marks<'_> {
+    /// The mark for a `w` x `h` output, written once as a PNG by our encoder.
+    fn for_size(&mut self, w: u32, h: u32) -> Result<Option<encode::Mark>> {
+        let Some(mark) = self.mark else {
+            return Ok(None);
+        };
+        let Some((frame, x, y)) = mark.rendered(w, h)? else {
+            return Ok(None);
+        };
+        let path = self.dir.join(format!(".mark-{w}x{h}.png"));
+        if !self.made.contains(&path) {
+            let png = png_bytes(frame)?;
+            std::fs::write(&path, png).map_err(|e| io("write mark", &e))?;
+            self.made.push(path.clone());
+        }
+        Ok(Some(encode::Mark { path, x, y }))
+    }
+}
+
+impl Drop for Marks<'_> {
+    fn drop(&mut self) {
+        for p in &self.made {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+#[cfg(feature = "png")]
+fn png_bytes(frame: crate::frame::Frame<u16>) -> Result<Vec<u8>> {
+    crate::codec::png::encode(
+        &crate::codec::Pixels::U16(frame),
+        &crate::codec::png::EncodeOptions {
+            level: 6,
+            ..crate::codec::png::EncodeOptions::default()
+        },
+    )
+}
+
+#[cfg(not(feature = "png"))]
+fn png_bytes(_: crate::frame::Frame<u16>) -> Result<Vec<u8>> {
+    Err(Error::unsupported(
+        "watermark",
+        "video watermarks need the png feature",
+    ))
+}
+
 /// Short edge of the preview clip, at most.
 const PREVIEW_EDGE: u32 = 480;
 
@@ -262,6 +356,7 @@ fn poster(
     at_ms: u64,
     top: &PlannedRendition,
     hdr: bool,
+    mark: Option<&Watermark>,
     out_dir: &Path,
     timeout: Duration,
 ) -> Result<Option<ImageOutput>> {
@@ -270,16 +365,16 @@ fn poster(
     }
     let png = frames::poster_png(ffmpeg, input, at_ms, (top.width, top.height), hdr, timeout)?;
     let original = crate::image::Original::new(&png, &config.limits)?;
+    let mut marks = std::collections::BTreeMap::new();
+    if let Some(m) = mark {
+        marks.insert(POSTER_MARK.to_string(), m.clone());
+    }
     let request = crate::plan::Request {
         eager: true,
+        watermark: mark.map(|_| Some(POSTER_MARK.to_string())),
         ..crate::plan::Request::default()
     };
-    let out = crate::image::run(
-        config,
-        &std::collections::BTreeMap::new(),
-        &original,
-        &request,
-    )?;
+    let out = crate::image::run(config, &marks, &original, &request)?;
     let dir = out_dir.join("poster");
     std::fs::create_dir_all(&dir).map_err(|e| io("create poster folder", &e))?;
     for r in &out.renditions {

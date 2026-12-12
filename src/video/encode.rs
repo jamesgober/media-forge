@@ -48,6 +48,15 @@ impl Encoders {
     }
 }
 
+/// A watermark rendered for one output size: a PNG written by this crate
+/// and where its top left corner goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+}
+
 /// What one encode needs besides the plan.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Options {
@@ -84,6 +93,7 @@ pub(crate) fn rendition_args(
     r: &PlannedRendition,
     o: &Options,
     enc: &Encoders,
+    mark: Option<&Mark>,
 ) -> Vec<OsString> {
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |s: &str| a.push(OsString::from(s));
@@ -96,16 +106,36 @@ pub(crate) fn rendition_args(
     }
     push("-i");
     a.push(file_arg(input));
+    if let Some(m) = mark {
+        // The mark is a second input: an image ffmpeg's overlay repeats.
+        a.extend(["-protocol_whitelist", "file", "-i"].map(OsString::from));
+        a.push(file_arg(&m.path));
+    }
     let mut push = |s: &str| a.push(OsString::from(s));
+    // After every input, so it limits the output.
     if let Some((_, len)) = o.window {
         push("-t");
         push(&seconds(len));
     }
-    for s in ["-map", "0:v:0", "-map", "0:a:0?"] {
-        push(s);
+    let video = video_filter(r.width, r.height, o.hdr_to_sdr);
+    match mark {
+        Some(m) => {
+            push("-filter_complex");
+            push(&format!(
+                "[0:v:0]{video}[v];[1:v:0]format=rgba[m];                 [v][m]overlay=x={}:y={}:format=yuv420,format=yuv420p[out]",
+                m.x, m.y
+            ));
+            for s in ["-map", "[out]", "-map", "0:a:0?"] {
+                push(s);
+            }
+        }
+        None => {
+            for s in ["-map", "0:v:0", "-map", "0:a:0?", "-vf"] {
+                push(s);
+            }
+            push(&video);
+        }
     }
-    push("-vf");
-    push(&video_filter(r.width, r.height, o.hdr_to_sdr));
     match r.codec {
         VideoCodec::H264 => {
             for s in [
