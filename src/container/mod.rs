@@ -6,3 +6,5 @@
 
 pub mod heif;
 pub(crate) mod isobmff;
+pub(crate) mod mkv;
+pub(crate) mod mp4;

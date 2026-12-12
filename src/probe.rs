@@ -5,6 +5,11 @@
 //! depth, alpha, frames, orientation, embedded profiles, EXIF) and checks
 //! them against the [`Limits`]. A decompression bomb is refused here, at the
 //! cost of reading a few hundred bytes.
+//!
+//! Video and MP4 audio go through our own container parsers (MP4, MOV, 3GP,
+//! WebM, Matroska): duration, tracks, codecs, sizes, rotation, frame rate and
+//! colour, checked against the video limits before any engine sees the file.
+//! [`probe_file`] reads only the headers of a file on disk.
 
 use crate::bytes::{LsbBits, Reader, read_u16, read_u32};
 use crate::container::heif::{ColorInfo, Heif, ItemCodec};
@@ -45,6 +50,88 @@ pub struct Probe {
     pub exif: Option<Exif>,
     /// True when an HDR gain map is attached (the base image is SDR).
     pub has_gain_map: bool,
+    /// What a video or MP4 audio container says; `None` for images.
+    pub media: Option<MediaInfo>,
+}
+
+/// What a video or audio container's headers say.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub struct MediaInfo {
+    /// Duration in milliseconds (0 when the headers do not say).
+    pub duration_ms: u64,
+    /// The tracks, in file order.
+    pub tracks: Vec<Track>,
+    /// True when the container names a place (QuickTime `©xyz`, the Apple
+    /// location key, 3GPP `loci`, Matroska location tags). Never copied to
+    /// derived files.
+    pub has_location: bool,
+}
+
+impl MediaInfo {
+    /// The first video track.
+    #[must_use]
+    pub fn video(&self) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.kind == TrackKind::Video)
+    }
+
+    /// The first audio track.
+    #[must_use]
+    pub fn audio(&self) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.kind == TrackKind::Audio)
+    }
+}
+
+/// What a track carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum TrackKind {
+    /// Pictures.
+    Video,
+    /// Sound.
+    Audio,
+    /// Subtitles, timecode, metadata and anything else.
+    #[default]
+    Other,
+}
+
+/// One track of a video or audio container.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub struct Track {
+    /// Video, audio or other.
+    pub kind: TrackKind,
+    /// The codec as the container names it: an MP4 sample entry type
+    /// (`avc1`, `hvc1`, `av01`, `mp4a`) or a Matroska codec id (`V_VP9`,
+    /// `A_OPUS`). Printable ASCII.
+    pub codec: String,
+    /// Coded width (video).
+    pub width: u32,
+    /// Coded height (video).
+    pub height: u32,
+    /// Clockwise turn that makes the picture upright: 0, 90, 180 or 270.
+    pub rotation: u16,
+    /// Average frame rate in thousandths of a frame per second (video; 0
+    /// when the headers do not say).
+    pub frame_rate_milli: u32,
+    /// Samples per second (audio).
+    pub sample_rate: u32,
+    /// Channel count (audio).
+    pub channels: u16,
+    /// H.273 colour: primaries, transfer, matrix, full range.
+    pub cicp: Option<(u16, u16, u16, bool)>,
+    /// True for Dolby Vision (configuration box or sample entry).
+    pub dolby_vision: bool,
+    /// Track duration in milliseconds (0 when unknown).
+    pub duration_ms: u64,
+}
+
+impl Track {
+    /// True for HDR transfer functions: PQ (16) or HLG (18), or Dolby Vision.
+    #[must_use]
+    pub fn is_hdr(&self) -> bool {
+        self.dolby_vision || matches!(self.cicp, Some((_, 16 | 18, _, _)))
+    }
 }
 
 impl Probe {
@@ -63,6 +150,7 @@ impl Probe {
             nclx: None,
             exif: None,
             has_gain_map: false,
+            media: None,
         }
     }
 
@@ -102,10 +190,8 @@ pub fn probe(bytes: &[u8]) -> Result<Probe> {
 pub fn probe_with(bytes: &[u8], limits: &Limits) -> Result<Probe> {
     let format = sniff(bytes)?;
     if format.kind() != MediaKind::Image {
-        // Video and audio are probed by the media pipeline (ffprobe in a
-        // sandboxed process); here only the byte limit applies.
-        limits.check_video_bytes(bytes.len() as u64)?;
-        return Ok(Probe::new(format));
+        let len = bytes.len() as u64;
+        return probe_media(format, &mut std::io::Cursor::new(bytes), len, limits);
     }
     limits.check_image_bytes(bytes.len())?;
     let mut p = Probe::new(format);
@@ -122,6 +208,65 @@ pub fn probe_with(bytes: &[u8], limits: &Limits) -> Result<Probe> {
     }
     limits.check_image_dimensions(p.width, p.height)?;
     limits.check_image_frames(p.frames)?;
+    Ok(p)
+}
+
+/// Probe a file on disk, reading only its headers.
+///
+/// Images are read whole (they are bounded by `limits.image_bytes`); video
+/// and MP4 audio read the container headers by seeking, so a 2 GiB video
+/// costs a few reads.
+pub fn probe_file(path: &std::path::Path, limits: &Limits) -> Result<Probe> {
+    use std::io::Read;
+    let io = |what: &str, e: &std::io::Error| {
+        Error::Store(crate::error::StoreFailure::Io {
+            kind: e.kind(),
+            detail: format!("{what}: {e}"),
+        })
+    };
+    let mut f = std::fs::File::open(path).map_err(|e| io("open", &e))?;
+    let len = f.metadata().map_err(|e| io("stat", &e))?.len();
+    let mut head = vec![0u8; len.min(4096) as usize];
+    f.read_exact(&mut head).map_err(|e| io("read", &e))?;
+    let format = sniff(&head)?;
+    if format.kind() != MediaKind::Image {
+        return probe_media(format, &mut f, len, limits);
+    }
+    limits.check_image_bytes(usize::try_from(len).unwrap_or(usize::MAX))?;
+    let mut bytes = head;
+    f.read_to_end(&mut bytes).map_err(|e| io("read", &e))?;
+    probe_with(&bytes, limits)
+}
+
+fn probe_media<R: std::io::Read + std::io::Seek>(
+    format: Format,
+    r: &mut R,
+    len: u64,
+    limits: &Limits,
+) -> Result<Probe> {
+    limits.check_video_bytes(len)?;
+    let mut p = Probe::new(format);
+    let media = match format {
+        Format::Mp4 | Format::Mov | Format::ThreeGp | Format::M4a => {
+            crate::container::mp4::probe(r, len)?
+        }
+        Format::WebM | Format::Mkv => crate::container::mkv::probe(r, len)?,
+        // Other audio formats are probed by the audio pipeline (0.5).
+        _ => return Ok(p),
+    };
+    limits.check_media(&media, format.kind())?;
+    if let Some(v) = media.video() {
+        p.width = v.width;
+        p.height = v.height;
+        p.orientation = match v.rotation {
+            90 => Orientation::Rotate90,
+            180 => Orientation::Rotate180,
+            270 => Orientation::Rotate270,
+            _ => Orientation::Normal,
+        };
+        p.nclx = v.cicp;
+    }
+    p.media = Some(media);
     Ok(p)
 }
 
@@ -630,10 +775,37 @@ mod tests {
     }
 
     #[test]
-    fn test_video_passes_through_with_byte_limit() {
+    fn test_video_headers_are_read_and_checked() {
+        // A file type box alone is not a video.
         let mut v = 24u32.to_be_bytes().to_vec();
         v.extend_from_slice(b"ftypisom\0\0\0\0isomavc1");
-        let p = probe(&v).unwrap();
-        assert_eq!(p.kind, MediaKind::Video);
+        assert_eq!(probe(&v).unwrap_err().code(), "refused.corrupt");
+        // A phone clip: the first video track decides size and orientation.
+        let clip = crate::testdata::video::mp4::phone_clip(false);
+        let p = probe(&clip).unwrap();
+        assert_eq!((p.format, p.kind), (Format::Mov, MediaKind::Video));
+        assert_eq!((p.width, p.height), (1920, 1080));
+        assert_eq!(p.display_size(), (1080, 1920));
+        assert_eq!(p.nclx, Some((9, 18, 9, false)));
+        assert!(p.media.as_ref().unwrap().has_location);
+        let l = Limits {
+            video_duration_ms: 5_000,
+            ..Limits::default()
+        };
+        assert_eq!(
+            probe_with(&clip, &l).unwrap_err().code(),
+            "refused.duration"
+        );
+        let webm = crate::testdata::video::webm::webm(false);
+        assert_eq!(probe(&webm).unwrap().format, Format::WebM);
+        let l = Limits {
+            video_width: 1920,
+            video_height: 1080,
+            ..Limits::default()
+        };
+        assert_eq!(
+            probe_with(&webm, &l).unwrap_err().code(),
+            "refused.dimensions"
+        );
     }
 }

@@ -72,12 +72,15 @@ let audio = media_forge::audio::process("reel.wav", "out/")?;
 | `check_declared` **(in)** | `fn check_declared(&[u8], declared: &str) -> Result<Format>` | refuses an upload whose bytes are not what its name or MIME type says |
 | `probe` **(in)** | `fn probe(&[u8]) -> Result<Probe>` | default limits |
 | `probe_with` **(in)** | `fn probe_with(&[u8], &Limits) -> Result<Probe>` | |
+| `probe_file` **(in)** | `fn probe_file(&Path, &Limits) -> Result<Probe>` | video and MP4 audio read only their container headers, by seeking |
 | `image::process` **(in)** | `fn process(&[u8]) -> Result<ImageOutput>` | `Config::default()`, every width in `image.widths`, deferred files built too |
 | `image::convert` **(in)** | `fn convert(&[u8], Format) -> Result<Rendition>` | one output, capped at `image.max_width` x `image.max_height`; alpha turns JPEG into PNG, a graphic asked for as AVIF comes back as lossless WebP |
 | `video::process` | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<VideoOutput>` | default ladder and poster |
 | `audio::process` | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<AudioOutput>` | default formats, loudness, waveform |
 
-`Probe` **(in)** fields: `format`, `kind`, `width`, `height`, `orientation`, `bit_depth`, `has_alpha`, `cmyk`, `frames`, `has_icc`, `nclx`, `exif` (parsed, bounded), `has_gain_map`; methods `display_size()` (after orientation) and `has_gps()`. Video and audio probes add `duration_ms`, streams and codecs in 0.4.
+`Probe` **(in)** fields: `format`, `kind`, `width`, `height`, `orientation`, `bit_depth`, `has_alpha`, `cmyk`, `frames`, `has_icc`, `nclx`, `exif` (parsed, bounded), `has_gain_map`, `media`; methods `display_size()` (after orientation) and `has_gps()`.
+
+For video (MP4, MOV, M4V, 3GP, WebM, Matroska) and MP4 audio, our own container parsers fill `media: Option<MediaInfo>` **(in)**: `duration_ms`, `tracks: Vec<Track>`, `has_location`; methods `video()` and `audio()`. `Track` **(in)**: `kind` (`TrackKind::Video`, `Audio`, `Other`), `codec` (`avc1`, `hvc1`, `av01`, `mp4a`, `V_VP9`, `A_OPUS`), `width`, `height`, `rotation` (clockwise degrees to upright), `frame_rate_milli`, `sample_rate`, `channels`, `cicp`, `dolby_vision`, `duration_ms`; method `is_hdr()`. The first video track sets the probe's `width`, `height`, `orientation` and `nclx`. Limits checked: `video_bytes`, `video_duration_ms` (`audio_duration_ms` for audio files), `video_streams`, `video_width` x `video_height` in either orientation, `video_fps`, `audio_channels`, `audio_sample_rate`. Only `moov` (at most 64 MiB) and the Matroska header elements (at most 16 MiB each) are read; media data never is.
 
 ---
 
@@ -379,7 +382,7 @@ let out = forge.audio("reel.wav").voice().run("out/")?;
 
 | Variant | `code()` | Means | What to do |
 |---|---|---|---|
-| `Refused(Refusal)` | `refused.type`, `refused.type_mismatch`, `refused.forbidden`, `refused.empty`, `refused.bytes`, `refused.pixels`, `refused.dimensions`, `refused.frames`, `refused.duration`, `refused.memory`, `refused.metadata`, `refused.truncated`, `refused.corrupt`, `refused.polyglot` | the input broke a limit or is not what it claims | tell the uploader; retrying fails the same way |
+| `Refused(Refusal)` | `refused.type`, `refused.type_mismatch`, `refused.forbidden`, `refused.empty`, `refused.bytes`, `refused.pixels`, `refused.dimensions`, `refused.frames`, `refused.duration`, `refused.streams`, `refused.frame_rate`, `refused.memory`, `refused.metadata`, `refused.truncated`, `refused.corrupt`, `refused.polyglot` | the input broke a limit or is not what it claims | tell the uploader; retrying fails the same way |
 | `Unsupported` | `unsupported` | valid, but this build or config does not handle it | enable the feature named in the message, or convert first |
 | `EngineMissing` | `engine.missing` | a program or capability is missing | install what the message names |
 | `Engine` | `engine.failed` | an engine failed on input that passed every check | report the file; the original is kept |

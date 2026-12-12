@@ -47,6 +47,7 @@ Exit: dealer photos from any phone or camera produce the full delivery set, scor
 ## v0.4.0 - Video
 Exit: phone and drone video produce a verified ladder, poster, preview and sprite, with HDR handled and watermarks burned in.
 - [ ] Own MP4/MOV/WebM header probe; ffprobe through the sandboxed launcher; limits.
+  - Done: own probe for MP4, MOV, 3GP, M4A, WebM and Matroska, with the video limits. Next: ffprobe for what only the bitstream says.
 - [ ] Typed ffmpeg driver, progress, timeouts; capability check.
 - [ ] Ladder planner, MP4 fast start, CMAF with HLS and DASH.
 - [ ] Per-title search (VMAF or sampled SSIMULACRA2).

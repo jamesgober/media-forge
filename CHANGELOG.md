@@ -38,6 +38,13 @@
   Fuzzing found that rav1d 1.1 can panic inside a function that cannot
   unwind on damaged AV1 data, which aborts the process; that is why AV1
   is isolated.
+- Video container probe in safe Rust: MP4, MOV, M4V, 3GP and M4A boxes,
+  WebM and Matroska elements (seek head followed when the track list comes
+  after the media). `Probe::media` gives duration, tracks, codecs, sizes,
+  rotation, frame rate, colour, Dolby Vision and whether a location is
+  present; `probe_file` reads only the headers of a file on disk. Video
+  limits are checked from these values, with new refusals
+  `refused.streams` and `refused.frame_rate`.
 - Attack tests for the threat model (`tests/attacks.rs`): decompression
   and frame bombs, polyglots, type confusion, metadata leaks, store
   tampering, path traversal through ids.

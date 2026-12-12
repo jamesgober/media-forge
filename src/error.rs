@@ -126,6 +126,20 @@ pub enum Refusal {
         /// Declared duration in milliseconds.
         actual_ms: u64,
     },
+    /// More streams (tracks) than allowed.
+    TooManyStreams {
+        /// Configured limit.
+        limit: u64,
+        /// Declared count.
+        actual: u64,
+    },
+    /// A frame rate over the limit.
+    FrameRate {
+        /// Configured limit in frames per second.
+        limit: u32,
+        /// Declared rate in thousandths of a frame per second.
+        actual_milli: u64,
+    },
     /// The job would need more memory than its budget allows.
     TooMuchMemory {
         /// Estimated bytes.
@@ -266,6 +280,8 @@ impl Refusal {
             Refusal::BadDimensions { .. } => "refused.dimensions",
             Refusal::TooManyFrames { .. } => "refused.frames",
             Refusal::TooLong { .. } => "refused.duration",
+            Refusal::TooManyStreams { .. } => "refused.streams",
+            Refusal::FrameRate { .. } => "refused.frame_rate",
             Refusal::TooMuchMemory { .. } => "refused.memory",
             Refusal::MetadataTooLarge { .. } => "refused.metadata",
             Refusal::Truncated { .. } => "refused.truncated",
@@ -354,6 +370,18 @@ impl fmt::Display for Refusal {
             Refusal::TooManyFrames { limit, actual } => {
                 write!(f, "{actual} frames is over the {limit} frame limit")
             }
+            Refusal::TooManyStreams { limit, actual } => {
+                write!(f, "{actual} streams is over the {limit} stream limit")
+            }
+            Refusal::FrameRate {
+                limit,
+                actual_milli,
+            } => write!(
+                f,
+                "{}.{:03} frames per second is over the {limit} limit",
+                actual_milli / 1000,
+                actual_milli % 1000
+            ),
             Refusal::TooLong {
                 limit_ms,
                 actual_ms,

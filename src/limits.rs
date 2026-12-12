@@ -178,6 +178,79 @@ impl Limits {
         Ok(())
     }
 
+    /// Refuse a container whose headers are over the video (or, for audio
+    /// files, the audio) limits: duration, stream count, picture size (in
+    /// either orientation), frame rate, channels and sample rate.
+    pub fn check_media(&self, m: &crate::probe::MediaInfo, kind: crate::MediaKind) -> Result<()> {
+        use crate::probe::TrackKind;
+        let streams = m.tracks.len() as u64;
+        if streams == 0 {
+            return Err(Refusal::Corrupt {
+                reason: "container has no tracks",
+            }
+            .into());
+        }
+        if streams > u64::from(self.video_streams) {
+            return Err(Refusal::TooManyStreams {
+                limit: self.video_streams.into(),
+                actual: streams,
+            }
+            .into());
+        }
+        let limit_ms = if kind == crate::MediaKind::Audio {
+            self.audio_duration_ms
+        } else {
+            self.video_duration_ms
+        };
+        let longest = m
+            .tracks
+            .iter()
+            .map(|t| t.duration_ms)
+            .fold(m.duration_ms, u64::max);
+        if longest > limit_ms {
+            return Err(Refusal::TooLong {
+                limit_ms,
+                actual_ms: longest,
+            }
+            .into());
+        }
+        for t in &m.tracks {
+            match t.kind {
+                TrackKind::Video => {
+                    let (w, h) = (t.width, t.height);
+                    let (vw, vh) = (self.video_width, self.video_height);
+                    let fits = (w <= vw && h <= vh) || (w <= vh && h <= vw);
+                    if w == 0 || h == 0 || !fits {
+                        return Err(Refusal::BadDimensions {
+                            width: w.into(),
+                            height: h.into(),
+                        }
+                        .into());
+                    }
+                    if u64::from(t.frame_rate_milli) > u64::from(self.video_fps) * 1000 {
+                        return Err(Refusal::FrameRate {
+                            limit: self.video_fps,
+                            actual_milli: t.frame_rate_milli.into(),
+                        }
+                        .into());
+                    }
+                }
+                TrackKind::Audio => {
+                    if u32::from(t.channels) > self.audio_channels
+                        || t.sample_rate > self.audio_sample_rate
+                    {
+                        return Err(Refusal::Corrupt {
+                            reason: "audio channels or sample rate over the limit",
+                        }
+                        .into());
+                    }
+                }
+                TrackKind::Other => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse a video input that is empty or over the byte limit.
     pub fn check_video_bytes(&self, len: u64) -> Result<()> {
         if len == 0 {

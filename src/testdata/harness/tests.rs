@@ -22,6 +22,8 @@ fn seeds() -> Vec<(u8, Vec<u8>)> {
         (0, crate::testdata::png_header(4, 3)),
         (0, crate::testdata::jpeg_file(64, 48, 6)),
         (0, crate::testdata::gif(8, 8, 3)),
+        (0, crate::testdata::video::mp4::phone_clip(false)),
+        (0, crate::testdata::video::webm::webm(true)),
     ];
     #[cfg(feature = "jpeg")]
     {

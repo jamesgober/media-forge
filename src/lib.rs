@@ -72,7 +72,7 @@ pub use frame::{Color, Frame, Layout};
 pub use ids::{Canonical, ContentId, DerivedName, OriginalKey, PIPELINE_VERSION, RecipeId};
 pub use limits::{Limits, estimate_image_memory};
 pub use metadata::Orientation;
-pub use probe::{Probe, probe, probe_with};
+pub use probe::{MediaInfo, Probe, Track, TrackKind, probe, probe_file, probe_with};
 pub use sniff::{Format, MediaKind, check_declared, sniff};
 #[cfg(feature = "hash")]
 pub use store::{LocalStore, ScrubReport, Store};
