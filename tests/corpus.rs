@@ -12,6 +12,9 @@
 //! is unchanged, no GPS, capture time, artist or copyright survives, none of
 //! the metadata signatures (XMP, IPTC, MPF, text chunks) remain, and the
 //! decoded pixels are identical to the original's.
+//!
+//! The corpus is personal photos: output names files only by their number
+//! in sorted order, never by path or content.
 #![cfg(all(feature = "jpeg", feature = "png", feature = "webp"))]
 
 use std::path::{Path, PathBuf};
@@ -72,7 +75,7 @@ fn test_strip_real_corpus() {
     paths.sort();
     let (mut checked, mut skipped, mut refused) = (0, 0, Vec::new());
     let (mut before, mut after) = (0usize, 0usize);
-    for path in &paths {
+    for (index, path) in paths.iter().enumerate() {
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
@@ -83,11 +86,11 @@ fn test_strip_real_corpus() {
                 continue;
             }
         };
-        let name = path.display();
+        let name = format!("file #{index}");
         let out = match strip(&bytes, &limits) {
             Ok(o) => o,
             Err(e) => {
-                refused.push(format!("{name}: {e}"));
+                refused.push(format!("{name}: {}", e.code()));
                 continue;
             }
         };
