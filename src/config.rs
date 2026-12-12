@@ -45,7 +45,10 @@ pub struct Config {
     pub metadata: MetadataPolicy,
     /// Which decoders run in an isolation worker.
     pub isolation: Isolation,
-    /// Worker threads; 0 means one per physical core.
+    /// The `media-forge-worker` program. `None` re-enters this program,
+    /// which works when its `main` calls `worker::run_if_worker()` first.
+    pub worker_program: Option<PathBuf>,
+    /// Worker threads for `Forge::submit`; 0 means one per logical core.
     pub workers: usize,
     /// Named presets.
     pub presets: BTreeMap<String, Preset>,
@@ -346,6 +349,7 @@ impl Default for Config {
             limits: Limits::default(),
             metadata: MetadataPolicy::default(),
             isolation: Isolation::CEngines,
+            worker_program: None,
             workers: 0,
             presets,
         }
@@ -573,6 +577,13 @@ impl Config {
                     "none" => Isolation::None,
                     _ => return Err(bad(key, v, "expected c-engines, all or none")),
                 }
+            }
+            "worker_program" => {
+                self.worker_program = if opt_none(v) {
+                    None
+                } else {
+                    Some(PathBuf::from(v.trim()))
+                };
             }
             "workers" => self.workers = parse_usize(key, v)?,
             _ => {

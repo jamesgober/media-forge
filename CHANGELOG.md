@@ -26,6 +26,21 @@
   written. Capture time comes from EXIF per the metadata policy.
 - The recipe text now names the master edge and the quantiser, so a
   change to either gives new names.
+- `worker`: isolation workers. AV1 (rav1d) is decoded in a child process
+  by default, under a job object (Windows) or resource limits (Linux,
+  macOS) set before the worker reads its input; a crash, a limit or a
+  malformed reply fails that job with `worker.failed`. The worker is the
+  new `media-forge-worker` program or the host's own binary through
+  `worker::run_if_worker()`. New config key `worker_program`.
+- Fuzz harnesses for every decoder entry, the probe, the HEIF container,
+  the pipeline's decode step, ICC and EXIF (`fuzz/` targets `decode`,
+  `icc`, `exif`), with mutation sweeps that run on every `cargo test`.
+  Fuzzing found that rav1d 1.1 can panic inside a function that cannot
+  unwind on damaged AV1 data, which aborts the process; that is why AV1
+  is isolated.
+- Attack tests for the threat model (`tests/attacks.rs`): decompression
+  and frame bombs, polyglots, type confusion, metadata leaks, store
+  tampering, path traversal through ids.
 - `quality::ssimulacra2`: our SSIMULACRA2. It matches the reference crate
   within 0.03 on test images up to 257 x 129 and is more exact on large
   ones, where the reference's f32 rounding lowers its score by up to half
@@ -142,6 +157,10 @@
 - MSRV raised to 1.89, required by the `mozjpeg-rs` and `jxl` engines.
 - The WebP probe stops at the RIFF size; bytes after it are no longer read
   as chunks (a WebP with trailing data was refused).
+- `metadata::strip`: a JPEG whose scan data has fill bytes before a stuffed
+  zero is refused (copying it changed how a second strip read the scan),
+  and fill bytes before a restart marker inside a scan no longer make a
+  valid file fail.
 
 ---
 

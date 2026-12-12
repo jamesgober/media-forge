@@ -3,6 +3,8 @@
 //! This is the only place, besides C-engine adapters, where `unsafe` is
 //! allowed. Every block carries a `// SAFETY:` comment.
 
+#[cfg(all(unix, target_pointer_width = "64"))]
+mod unix;
 #[cfg(windows)]
 mod windows;
 
@@ -39,5 +41,27 @@ pub(crate) fn rename_replace_durable(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(not(windows))]
     {
         std::fs::rename(from, to)
+    }
+}
+
+/// Limit this process (an isolation worker) before it reads any input:
+/// committed memory or address space, CPU time, no child processes where
+/// the platform can say so, no files written, no core dumps.
+///
+/// Windows: a job object. Linux and macOS (64-bit): `setrlimit`. Elsewhere
+/// this returns `Unsupported` and the caller refuses to run.
+pub(crate) fn limit_this_process(memory: u64, cpu_ms: u64) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::limit_this_process(memory, cpu_ms)
+    }
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        unix::limit_this_process(memory, cpu_ms)
+    }
+    #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+    {
+        let _ = (memory, cpu_ms);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 }

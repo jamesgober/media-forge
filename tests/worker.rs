@@ -1,0 +1,114 @@
+//! The isolation worker as a real process: it decodes what the library
+//! decodes, a hostile file fails one job and never the caller, its memory
+//! limit holds, and the pipeline sends AVIF through it by default.
+#![cfg(all(
+    feature = "avif",
+    feature = "jpeg",
+    feature = "png",
+    feature = "webp",
+    feature = "hash"
+))]
+
+use media_forge::codec::{Pixels, avif, jpeg};
+use media_forge::frame::{Frame, Layout};
+use media_forge::testdata::harness::mutations;
+use media_forge::worker::{allocate_in_worker, decode_with_worker};
+use media_forge::{Config, Forge, Format, Limits};
+
+const WORKER: &str = env!("CARGO_BIN_EXE_media-forge-worker");
+
+fn frame(layout: Layout) -> Frame<u8> {
+    let ch = layout.channels();
+    let mut d = Vec::new();
+    for i in 0..(40u32 * 30) {
+        let px = [(i * 7) as u8, (i / 3) as u8, (i % 251) as u8, (i * 3) as u8];
+        d.extend_from_slice(&px[..ch]);
+    }
+    Frame::from_vec(40, 30, layout, d).expect("frame")
+}
+
+fn avif_seed() -> Vec<u8> {
+    avif::encode(&frame(Layout::Rgba), &avif::EncodeOptions::default()).expect("encode")
+}
+
+#[test]
+fn test_worker_decodes_as_the_library_does() {
+    let limits = Limits::default();
+    let seed = avif_seed();
+    let a = decode_with_worker(WORKER, Format::Avif, &seed, &limits).expect("worker");
+    let b = avif::decode(&seed, &limits).expect("in process");
+    assert_eq!(a, b);
+    let j = jpeg::encode(&frame(Layout::Rgb), &jpeg::EncodeOptions::default()).expect("jpeg");
+    let a = decode_with_worker(WORKER, Format::Jpeg, &j, &limits).expect("worker");
+    assert_eq!(a, jpeg::decode(&j, &limits).expect("in process"));
+    // A refusal keeps its code across the process boundary.
+    let e = decode_with_worker(WORKER, Format::Jpeg, b"not a jpeg", &limits).unwrap_err();
+    assert!(
+        e.code().starts_with("refused.") || e.code() == "engine.failed",
+        "{e}"
+    );
+}
+
+/// The mutations that made rav1d abort the test process when decoded in
+/// process (a panic inside a function that cannot unwind). Through the
+/// worker each fails its own job and this test goes on.
+#[test]
+fn test_hostile_avif_fails_only_its_job() {
+    let limits = Limits::default();
+    let mut failed = 0;
+    for m in mutations(&avif_seed(), 240, 9) {
+        match decode_with_worker(WORKER, Format::Avif, &m, &limits) {
+            Ok(image) => assert!(image.pixels.width() <= 40 * 4),
+            Err(e) if e.code() == "worker.failed" => {
+                failed += 1;
+                if let Some(path) = std::env::var_os("MEDIA_FORGE_SAVE_CRASH") {
+                    std::fs::write(path, &m).expect("save");
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    // Still here. The count is for the record: rav1d 1.1 aborts on some.
+    eprintln!("{failed} of 240 mutated AVIF files ended their worker");
+}
+
+#[test]
+fn test_memory_limit_holds() {
+    let mut limits = Limits::default();
+    limits.job_memory = 64 << 20;
+    allocate_in_worker(std::path::Path::new(WORKER), 16 << 20, &limits).expect("within the limit");
+    let e = allocate_in_worker(std::path::Path::new(WORKER), 4 << 30, &limits).unwrap_err();
+    assert!(
+        matches!(e.code(), "refused.memory" | "worker.failed"),
+        "{e}"
+    );
+}
+
+#[test]
+fn test_pipeline_isolates_avif() {
+    let seed = avif_seed();
+    let mut c = Config::default();
+    c.set("image.widths", "40").expect("set");
+    // No worker set up: refused with the ways to set one up.
+    let forge = Forge::new(c.clone()).expect("forge");
+    let o = forge.ingest(&seed).expect("ingest");
+    let e = forge.image(&o).run().unwrap_err();
+    assert_eq!(e.code(), "worker.failed");
+    assert!(e.to_string().contains("run_if_worker"), "{e}");
+    // With the worker program it runs.
+    c.set("worker_program", WORKER).expect("set");
+    let forge = Forge::new(c.clone()).expect("forge");
+    let out = forge.image(&o).run().expect("run");
+    assert!(!out.renditions.is_empty());
+    // Trusted input may skip isolation; the result is the same.
+    c.set("isolation", "none").expect("set");
+    let forge = Forge::new(c).expect("forge");
+    let direct = forge.image(&o).run().expect("run");
+    assert_eq!(direct, out);
+    // JPEG is not isolated by default and needs no worker.
+    let j = jpeg::encode(&frame(Layout::Rgb), &jpeg::EncodeOptions::default()).expect("jpeg");
+    let forge = Forge::new(Config::default()).expect("forge");
+    let o = forge.ingest(&j).expect("ingest");
+    assert!(forge.image(&o).widths(&[40]).run().is_ok());
+    let _ = Pixels::U8(frame(Layout::Gray));
+}

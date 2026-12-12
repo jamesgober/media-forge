@@ -285,10 +285,10 @@ c.validate()?;   // every problem at once, as Error::Config(Vec<String>)
 | `quality` | `target_large`, `target_small`, `small_max_width`, `max_probes`, `tolerance` |
 | `video` | `max_width`, `max_height`, `ladder` (`1080@5000, 720@2800`), `av1_rungs`, `cmaf_over_s`, `preview_s`, `sprite_every_s`, `ffmpeg` |
 | `audio` | `opus_music_kbps`, `opus_voice_kbps`, `aac_kbps`, `loudness_lufs`, `true_peak_dbtp`, `flac_master`, `waveform` |
-| `limits` | every `Limits` field; sizes take `KiB`/`MiB`/`GiB`, durations `ms`/`s`/`min`/`h` |
+| `limits` | every `Limits` field, `memory_total` and `queue_jobs` (for `submit`) included; sizes take `KiB`/`MiB`/`GiB`, durations `ms`/`s`/`min`/`h` |
 | `metadata` | `keep` (`copyright`, `artist`), `extract` (`capture_time`, `gps`) |
 | `presets.<name>` | `widths`, `aspect` (`4:3`), `size` (`1200x630`), `formats`, `quality`, `watermark`; `none` clears a field |
-| top level | `isolation` (`c-engines`, `all`, `none`), `workers` |
+| top level | `isolation` (`c-engines`, `all`, `none`), `worker_program` (path to `media-forge-worker`; `none` re-enters this program), `workers` (threads for `submit`; 0 is one per logical core) |
 
 Default presets: `card` (4:3, 320/480/768), `gallery` (768 to 2560), `og` (1200 x 630 JPEG), and the device classes `wide`, `view`, `tablet`, `mobile`. The size defaults are proposals until James confirms them (open decision O-11).
 
@@ -351,7 +351,8 @@ let out = forge.audio("reel.wav").voice().run("out/")?;
 
 - `Processor` trait: `process_image`, `process_video`, `process_audio`, `build_deferred`, `capabilities`. Implemented by `Forge` (in process) and `service::Client` (remote), so a host switches modes in config.
 - `service::Server::bind(addr, forge, key)`: std blocking I/O, one thread per connection under a cap, HMAC-authenticated requests (crypt-io). Transport encryption is the deployment's.
-- Isolation: `Config::isolation` picks which decoders run in a worker process. The worker is `media_forge::worker::run_if_worker()` at the top of the host's `main`, so a single binary deployment needs nothing extra. A crash or limit in a worker fails that job with `worker.failed`.
+- Isolation **(in)**: `Config::isolation` picks which decoders run in a worker process: `c-engines` (default) isolates AV1 (rav1d), `all` every decoder but HEIC (its tiles already go to an ffmpeg process), `none` decodes in process for trusted input. The worker is `media_forge::worker::main`, run by the `media-forge-worker` program (`worker_program`) or by the host's own binary when its `main` starts with `media_forge::worker::run_if_worker()`, so a single binary deployment needs nothing extra. With neither, an isolated format is refused with `worker.failed` and a message naming both ways; it is never decoded in process behind the host's back.
+- The worker reads a fixed-size header first, limits itself (Windows: a job object with a committed-memory cap of `limits.job_memory` plus 256 MiB, CPU time, one process; Linux and macOS: address space of `job_memory` plus 1 GiB, CPU seconds, no file writes, no core dumps), then reads the file. The parent applies `limits.image_time_ms` as a wall-time limit and checks every field of the reply against the limits it sent. A crash, a limit or a malformed reply fails that job with `worker.failed`; a decoder's refusal keeps its code. One process per decode for now; reusing workers is an optimisation for 0.6.
 
 ---
 

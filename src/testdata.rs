@@ -5,6 +5,8 @@
 
 #[doc(hidden)]
 pub mod fuzz;
+#[doc(hidden)]
+pub mod harness;
 
 /// CRC-32 (IEEE), as PNG chunks use.
 #[must_use]

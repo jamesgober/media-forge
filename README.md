@@ -43,12 +43,16 @@ Images (JPEG, PNG, WebP, AVIF, HEIC, JPEG XL in; AVIF, WebP, JPEG, PNG out), vid
 
 See [`dev/PLAN.md`](./dev/PLAN.md) for the full scope, the codec engines and their licenses, and the decision log.
 
+Decoders that are C or heavy `unsafe` (AV1 by default) run in a separate worker process with operating-system limits, so a bad file fails one job and never the host. Put `media_forge::worker::run_if_worker();` first in `main`, or set the config's `worker_program` to the `media-forge-worker` program.
+
 <hr>
 <br>
 
 ## Contributing
 
 See <a href="./dev/DIRECTIVES.md"><code>dev/DIRECTIVES.md</code></a> for engineering standards and the definition of done. Before a PR: `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo test --all-features` must be clean.
+
+Fuzzing: `cd fuzz && cargo +nightly fuzz run decode` (targets `decode`, `icc`, `exif`, `strip`). The same checks run as mutation sweeps on every `cargo test`. On Windows the AddressSanitizer runtime from MSVC (`clang_rt.asan_dynamic-x86_64.dll`) must be on `PATH`.
 
 <br>
 

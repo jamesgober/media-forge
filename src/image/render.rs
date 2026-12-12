@@ -28,47 +28,10 @@ pub(crate) struct Master {
     pub preview: Frame<u8>,
 }
 
-/// Decode `original` with the engine for its format.
-#[allow(unused_variables)]
+/// Decode `original` as the isolation policy says (in a worker for the
+/// engines it names).
 fn decode(original: &Original, config: &Config) -> Result<codec::Image> {
-    let data = &original.bytes[..];
-    let limits = &config.limits;
-    let missing = |f: Format| Error::EngineMissing {
-        engine: f.name(),
-        install: format!("enable the `{}` feature", f.name()),
-    };
-    match original.probe.format {
-        #[cfg(feature = "jpeg")]
-        Format::Jpeg => codec::jpeg::decode(data, limits),
-        #[cfg(feature = "png")]
-        Format::Png => codec::png::decode(data, limits),
-        #[cfg(feature = "webp")]
-        Format::WebP => codec::webp::decode(data, limits),
-        #[cfg(feature = "avif")]
-        Format::Avif => codec::avif::decode(data, limits),
-        #[cfg(feature = "heic")]
-        Format::Heic => match &config.video.ffmpeg {
-            Some(path) => codec::heic::decode_with(
-                data,
-                limits,
-                &crate::ffmpeg::Ffmpeg::find(Some(path.as_path()))?,
-            ),
-            None => codec::heic::decode(data, limits),
-        },
-        #[cfg(feature = "jxl")]
-        Format::Jxl => codec::jxl::decode(data, limits),
-        #[allow(unreachable_patterns)]
-        f @ (Format::Jpeg
-        | Format::Png
-        | Format::WebP
-        | Format::Avif
-        | Format::Heic
-        | Format::Jxl) => Err(missing(f)),
-        other => Err(Error::unsupported(
-            "image input",
-            format!("{} images are not decoded", other.name()),
-        )),
-    }
+    crate::worker::decode(original.probe.format, &original.bytes, config)
 }
 
 /// Decode, convert to 16-bit sRGB, turn upright, drop an unused alpha

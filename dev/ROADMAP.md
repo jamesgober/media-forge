@@ -26,20 +26,22 @@ Exit: `docs/API.md` written for images, video and audio and approved; core types
 Exit: dealer photos from any phone or camera produce the full delivery set, scored, stripped, watermarked when configured, content-addressed; every decoder entry fuzzed; first benchmark pass against libvips and sharp.
 - [x] Decoders: JPEG (zune-jpeg), PNG (ours), WebP (image-webp), AVIF and HEIF containers (ours), AV1 (rav1d), HEVC tiles (ffmpeg, sandboxed), JPEG XL (jxl-rs).
   - Done: JPEG, PNG, WebP, HEIF container, AVIF (rav1d: grids, alpha, crop, 10/12-bit), JPEG XL, HEIC (HEVC tiles through ffmpeg).
-- [ ] EXIF and HEIF orientation; metadata policy with an independent leak test.
-- [ ] Colour: ICC matrix/TRC parser and transforms, nclx, CMYK JPEG, gain-map photos to SDR base.
+- [x] EXIF and HEIF orientation; metadata policy with an independent leak test.
+- [x] Colour: ICC matrix/TRC parser and transforms, nclx, CMYK JPEG, gain-map photos to SDR base.
   - Done: ICC parser and matrix/TRC transforms, CICP (nclx) primaries and transfers, `color::to_srgb16`, in the pipeline with an ordered dither to 8 bits. CMYK JPEG decodes with the plain CMYK transform (profile-accurate CMYK needs a LUT engine: the P2 `color-lcms` adapter); HEIC and AVIF decoders return the SDR base image, so gain-map photos are covered.
 - [x] Streaming linear-light resampler, crop, focal point, presets.
-- [ ] Encoders: AVIF (ravif), WebP (libwebp), JPEG (mozjpeg-rs), PNG (ours); graphic detection and lossless path.
-  - Done: WebP, JPEG, PNG, AVIF, graphic detection (`quality::is_graphic`, used by the plan through `Source::from_frame`). Thresholds to be checked on the corpus.
-- [ ] SSIMULACRA2 (ours, matched to the reference) and quality search.
-  - Done: SSIMULACRA2 (D-032), quality search, wired into the pipeline. The first probe is a fixed quality per format (D-034), not the neighbouring size's result. Next: a content-based first guess (edge energy, noise; a function of the rendition's own pixels, so still deterministic) measured on the corpus.
+- [x] Encoders: AVIF (ravif), WebP (libwebp), JPEG (mozjpeg-rs), PNG (ours); graphic detection and lossless path.
+  - Done: WebP, JPEG, PNG, AVIF, graphic detection (`quality::is_graphic`, used by the plan through `Source::from_frame`). Open: the thresholds checked on the corpus (when it is available).
+- [x] SSIMULACRA2 (ours, matched to the reference) and quality search.
+  - Done: SSIMULACRA2 (D-032), quality search, wired into the pipeline. The first probe is a fixed quality per format (D-034), not the neighbouring size's result. Open: a content-based first guess (edge energy, noise; a function of the rendition's own pixels, so still deterministic) measured on the corpus.
 - [x] Image watermark (anchor, margin, opacity, scale).
 - [x] ThumbHash, dominant colour.
 - [x] Format plan, deferred renditions, manifest, reprocess.
-- [ ] Isolation worker (separate executable or re-entered host binary) with OS limits.
+- [x] Isolation worker (separate executable or re-entered host binary) with OS limits.
+  - One process per decode (D-035); reuse is a 0.6 optimisation.
 - [x] Tier 1 and Tier 2 image API; `Forge` with bounded queue and memory admission.
-- [ ] Fuzz targets for every image decoder entry, ICC, EXIF, containers; attack tests T1 to T8, T12, T13.
+- [x] Fuzz targets for every image decoder entry, ICC, EXIF, containers; attack tests T1 to T8, T12, T13.
+  - Targets `decode`, `icc`, `exif`, `strip`, with mutation sweeps in `cargo test`. First campaigns: ICC and EXIF clean; every decode crash was the rav1d abort that D-035 isolates.
 - [ ] Benchmarks: own pipeline vs the spike pipeline, libvips, sharp; written up.
 
 ## v0.4.0 - Video

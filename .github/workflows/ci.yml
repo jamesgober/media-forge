@@ -73,7 +73,7 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
 
   fuzz:
-    name: Fuzz metadata stripping
+    name: Fuzz metadata
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -87,6 +87,14 @@ jobs:
       - name: Fuzz strip for three minutes
         working-directory: fuzz
         run: cargo fuzz run --target x86_64-unknown-linux-gnu strip -- -max_total_time=180 -max_len=262144 -rss_limit_mb=2048
+      # The decode target is for local campaigns: rav1d 1.1 aborts on some
+      # damaged AV1 data (contained by the isolation worker, D-035), so a
+      # short run would fail on that known abort.
+      - name: Fuzz ICC and EXIF for one minute each
+        working-directory: fuzz
+        run: |
+          cargo fuzz run --target x86_64-unknown-linux-gnu icc -- -max_total_time=60 -rss_limit_mb=2048
+          cargo fuzz run --target x86_64-unknown-linux-gnu exif -- -max_total_time=60 -rss_limit_mb=2048
 
   security:
     name: Security (audit + deny)

@@ -61,6 +61,7 @@ mod sys;
 #[doc(hidden)]
 pub mod testdata;
 pub mod watermark;
+pub mod worker;
 
 pub use config::Config;
 pub use error::{Error, Refusal, Result, StoreFailure};

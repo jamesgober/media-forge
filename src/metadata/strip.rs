@@ -89,6 +89,7 @@ fn strip_jpeg(data: &[u8]) -> Result<Vec<u8>> {
     let mut exif_at = 2;
     let mut i = 2;
     let mut in_scan = false;
+    let mut scanned = false;
     loop {
         if in_scan {
             // Entropy-coded data: copy until a real marker (FF followed by
@@ -122,9 +123,19 @@ fn strip_jpeg(data: &[u8]) -> Result<Vec<u8>> {
             out.extend_from_slice(&[0xFF, 0xD9]);
             break; // anything after EOI is dropped
         }
+        if marker == 0x00 {
+            // Only valid as stuffing inside scan data. Reached here it means
+            // fill bytes ran into a stuffed zero; copying it would change how
+            // the next reader splits the scan, so the file is refused.
+            return Err(Error::corrupt("jpeg marker 00"));
+        }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
             out.extend_from_slice(&[0xFF, marker]);
             i += 2;
+            // A restart marker reached here followed fill bytes inside a
+            // scan: the scan goes on after it. Before any scan there is no
+            // scan data to resume, and the bytes after it must be a marker.
+            in_scan = scanned && marker != 0x01;
             continue;
         }
         let len = usize::from(u16::from_be_bytes([
@@ -158,6 +169,7 @@ fn strip_jpeg(data: &[u8]) -> Result<Vec<u8>> {
         i += 2 + len;
         if marker == 0xDA {
             in_scan = true;
+            scanned = true;
         }
     }
     if orientation != Orientation::Normal {
@@ -511,6 +523,46 @@ mod tests {
         let dirty = dirty_jpeg();
         for n in 0..dirty.len() {
             let _ = strip(&dirty[..n], &Limits::default());
+        }
+    }
+
+    /// Fill bytes running into a stuffed zero inside scan data: refused, so
+    /// the output never reads differently on a second pass.
+    #[test]
+    fn test_strip_jpeg_refuses_fill_before_stuffed_zero() {
+        let head = || {
+            let mut j = vec![0xFF, 0xD8];
+            j.extend(segment(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]));
+            j.extend(segment(0xDA, &[1, 1, 0, 0, 63, 0]));
+            j
+        };
+        let mut j = head();
+        j.extend_from_slice(&[0x12, 0xFF, 0xFF, 0x00, 0x00, 0x04, 0x80, 0x48, 0xFF, 0xD9]);
+        let e = strip(&j, &Limits::default()).unwrap_err();
+        assert!(e.to_string().contains("marker 00"), "{e}");
+        // Fill before a restart marker is fine and stable.
+        let mut j = head();
+        j.extend_from_slice(&[0x12, 0xFF, 0xFF, 0xD0, 0x34, 0xFF, 0xD9]);
+        let once = strip(&j, &Limits::default()).expect("strip");
+        assert_eq!(strip(&once, &Limits::default()).expect("again"), once);
+        // A restart marker before any scan does not open one.
+        let mut j = vec![0xFF, 0xD8];
+        j.extend(segment(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]));
+        j.extend_from_slice(&[0xFF, 0xD0, b'h', b'i']);
+        j.extend(segment(0xDA, &[1, 1, 0, 0, 63, 0]));
+        j.extend_from_slice(&[0x12, 0xFF, 0xD9]);
+        assert!(strip(&j, &Limits::default()).is_err());
+    }
+
+    /// Stripping is idempotent: whatever strip accepts, a second strip gives
+    /// the same bytes.
+    #[test]
+    fn test_strip_is_idempotent_on_mutations() {
+        let limits = Limits::default();
+        for m in crate::testdata::harness::mutations(&dirty_jpeg(), 2000, 3) {
+            if let Ok(once) = strip(&m, &limits) {
+                assert_eq!(strip(&once, &limits).ok().as_ref(), Some(&once));
+            }
         }
     }
 

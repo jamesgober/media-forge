@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-media-forge = { path = "..", default-features = false }
+media-forge = { path = "..", default-features = false, features = ["jpeg", "png", "webp", "avif", "jxl", "hash"] }
 
 # Its own workspace, built only by `cargo fuzz`.
 [workspace]
@@ -17,6 +17,27 @@ media-forge = { path = "..", default-features = false }
 [[bin]]
 name = "strip"
 path = "fuzz_targets/strip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "icc"
+path = "fuzz_targets/icc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exif"
+path = "fuzz_targets/exif.rs"
 test = false
 doc = false
 bench = false

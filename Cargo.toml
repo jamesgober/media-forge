@@ -82,6 +82,13 @@ heic = []
 jxl = ["dep:jxl", "dep:bytemuck"]
 
 
+# The isolation worker: decoders the policy isolates run in this program
+# (or in the host's own binary, through `worker::run_if_worker`).
+[[bin]]
+name = "media-forge-worker"
+path = "src/bin/media-forge-worker.rs"
+doc = false
+
 # DEPENDENCIES
 # #################################
 [dependencies]
