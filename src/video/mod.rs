@@ -20,6 +20,7 @@ mod cmaf;
 mod encode;
 mod frames;
 pub mod plan;
+mod search;
 mod sprite;
 
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 
 pub use cmaf::Cmaf;
 pub use plan::{PlannedRendition, VideoCodec, plan_ladder};
+pub use search::{Metric, Quality};
 
 use crate::config::Config;
 use crate::error::{Error, Refusal, Result};
@@ -58,6 +60,10 @@ pub struct VideoRendition {
     pub bit_rate: u64,
     /// Duration in milliseconds.
     pub duration_ms: u64,
+    /// The CRF it was encoded at.
+    pub crf: u8,
+    /// Its sampled quality at that CRF, when `video.per_title` searched it.
+    pub quality: Option<Quality>,
 }
 
 /// A sprite sheet of thumbnails and its WebVTT index.
@@ -189,8 +195,44 @@ fn run(
         dir: out_dir.to_path_buf(),
         made: Vec::new(),
     };
+    let searcher = if config.video.per_title {
+        let absolute = |p: &Path, what| std::path::absolute(p).map_err(|e| io(what, &e));
+        Some(search::Searcher {
+            ffmpeg: &ffmpeg,
+            input: absolute(input, "resolve input path")?,
+            dir: absolute(out_dir, "resolve output folder")?,
+            metric: if ffmpeg.capabilities()?.has_filter("libvmaf") {
+                Metric::Vmaf
+            } else {
+                Metric::Ssimulacra2
+            },
+            hdr,
+            windows: search::windows(source_ms),
+            deadline,
+        })
+    } else {
+        None
+    };
     let mut renditions = Vec::new();
     for r in &plan {
+        let (crf, quality) = match &searcher {
+            Some(s) => {
+                let (c, q) = s.find(config, r, &options, &encoders)?;
+                (c, Some(q))
+            }
+            None => (
+                match r.codec {
+                    VideoCodec::H264 => options.h264_crf,
+                    VideoCodec::Av1 => options.av1_crf,
+                },
+                None,
+            ),
+        };
+        let options = encode::Options {
+            h264_crf: crf,
+            av1_crf: crf,
+            ..options
+        };
         let name = format!("{}p.{}.mp4", r.short_edge, r.codec.name());
         let part = out_dir.join(format!(".{name}.part"));
         let path = out_dir.join(&name);
@@ -211,7 +253,12 @@ fn run(
             }
         };
         std::fs::rename(&part, &path).map_err(|e| io("rename rendition", &e))?;
-        renditions.push(VideoRendition { path, ..out });
+        renditions.push(VideoRendition {
+            path,
+            crf,
+            quality,
+            ..out
+        });
     }
 
     let cmaf = if source_ms > u64::from(config.video.cmaf_over_s) * 1000 {
@@ -284,7 +331,11 @@ fn run(
             let _ = std::fs::remove_file(&part);
         })?;
         std::fs::rename(&part, &path).map_err(|e| io("rename preview", &e))?;
-        Some(VideoRendition { path, ..out })
+        Some(VideoRendition {
+            path,
+            crf: o.h264_crf,
+            ..out
+        })
     } else {
         None
     };
@@ -551,6 +602,8 @@ fn verify(
         bytes,
         bit_rate: p.bit_rate,
         duration_ms: p.duration_ms,
+        crf: 0,
+        quality: None,
     })
 }
 

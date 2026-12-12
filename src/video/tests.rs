@@ -259,14 +259,15 @@ fn test_process_rotated_hdr_clip() {
     // The poster's image ladder, kept small: debug builds encode slowly.
     config.image.formats = vec![crate::Format::Jpeg, crate::Format::WebP];
     config.image.widths = vec![180, 360];
+    // Caps with room for the per-title search to reach its target.
     config.video.ladder = vec![
         Rung {
             height: 360,
-            h264_kbps: 600,
+            h264_kbps: 3_000,
         },
         Rung {
             height: 240,
-            h264_kbps: 300,
+            h264_kbps: 1_500,
         },
     ];
     let out_dir = dir.join("out");
@@ -355,6 +356,12 @@ fn test_process_rotated_hdr_clip() {
         for bad in [&b"DATE-TIME"[..], b"Lavf", b"51.5074"] {
             assert!(!b.windows(bad.len()).any(|w| w == bad), "{}", p.display());
         }
+    }
+    // Per-title: every rendition searched and at its VMAF target (or
+    // SSIMULACRA2 without libvmaf).
+    for r in &out.renditions {
+        let q = r.quality.expect("searched");
+        assert!(q.met && q.score >= q.target, "{q:?}");
     }
     // No partial files left.
     let names: Vec<_> = std::fs::read_dir(&out_dir)
@@ -448,6 +455,7 @@ fn test_process_watermarked_burns_the_mark_in() {
         height: 360,
         h264_kbps: 800,
     }];
+    config.video.per_title = false;
     config.image.formats = vec![crate::Format::Jpeg];
     config.image.widths = vec![640];
     let out_dir = dir.join("out");
@@ -547,4 +555,93 @@ fn test_cmaf_groups_by_codec_and_keyframes_are_fixed() {
     assert!(s.windows(2).any(|w| w[0] == "-g" && w[1] == "60"));
     assert!(s.windows(2).any(|w| w[0] == "-sc_threshold" && w[1] == "0"));
     assert!(s.iter().any(|a| a == "expr:gte(t,n_forced*2)"));
+}
+
+#[test]
+fn test_per_title_sampling_and_crf_scale() {
+    use super::search::{crf, pooled_vmaf, windows};
+    assert_eq!(windows(9_000), [(0, 9_000)]);
+    assert_eq!(windows(12_000), [(0, 12_000)]);
+    assert_eq!(
+        windows(60_000),
+        [(8_000, 4_000), (28_000, 4_000), (48_000, 4_000)]
+    );
+    // Higher quality, lower CRF, within each encoder's range.
+    for codec in [VideoCodec::H264, VideoCodec::Av1] {
+        let crfs: Vec<u8> = (20..=100).map(|q| crf(codec, q)).collect();
+        assert!(crfs.windows(2).all(|w| w[0] >= w[1]), "{crfs:?}");
+    }
+    assert_eq!(
+        (crf(VideoCodec::H264, 20), crf(VideoCodec::H264, 100)),
+        (36, 16)
+    );
+    assert_eq!(
+        (crf(VideoCodec::Av1, 20), crf(VideoCodec::Av1, 100)),
+        (55, 18)
+    );
+    let log = r#"{"frames": [{"metrics": {"vmaf": 12.0}}],
+        "pooled_metrics": {"integer_motion": {"mean": 1.5},
+        "vmaf": {"min": 90.1, "max": 99.0, "mean": 94.25, "harmonic_mean": 94.1}}}"#;
+    assert_eq!(pooled_vmaf(log), Some(94.25));
+    assert_eq!(pooled_vmaf("{}"), None);
+    assert_eq!(
+        pooled_vmaf(r#""pooled_metrics": {"vmaf": {"mean": NaN}}"#),
+        None
+    );
+}
+
+#[test]
+fn test_per_title_ssimulacra2_search() {
+    if !ffmpeg_ok() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mf-video-ssim2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.mp4");
+    let o = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=3",
+        ])
+        .args(["-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let ff = Ffmpeg::find(None).unwrap();
+    let s = super::search::Searcher {
+        ffmpeg: &ff,
+        input: std::path::absolute(&src).unwrap(),
+        dir: std::path::absolute(&dir).unwrap(),
+        metric: super::search::Metric::Ssimulacra2,
+        hdr: false,
+        windows: super::search::windows(3_000),
+        deadline: Instant::now() + Duration::from_secs(120),
+    };
+    let mut config = Config::default();
+    let enc = Encoders { av1: None };
+    // Under the default caps (150 kbit/s at 180p) this content cannot reach
+    // the target at any CRF: the miss is reported, not hidden.
+    let r = plan_ladder((320, 180), &config.video)[0];
+    let (_, q) = s.find(&config, &r, &Options::default(), &enc).unwrap();
+    assert_eq!(q.target, config.quality.target_small);
+    assert!(!q.met && q.score < q.target, "{q:?}");
+    // With room, the search lands on the target.
+    config.video.ladder = vec![Rung {
+        height: 180,
+        h264_kbps: 4_000,
+    }];
+    let r = plan_ladder((320, 180), &config.video)[0];
+    let (crf, q) = s.find(&config, &r, &Options::default(), &enc).unwrap();
+    assert!(q.met && q.score >= q.target, "{q:?}");
+    assert!((16..=36).contains(&crf), "{crf}");
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, ["src.mp4"], "probe files removed");
+    std::fs::remove_dir_all(&dir).ok();
 }

@@ -62,6 +62,9 @@
 - Video stills: the poster (the best of 8 frames by our own contrast and
   detail score, through the image pipeline), a muted preview clip from
   around it, and a sprite sheet with its WebVTT index.
+- Per-title video quality (`video.per_title`, `video.vmaf_target`): each
+  rendition's CRF searched on sampled segments, by VMAF when ffmpeg has
+  libvmaf and by our SSIMULACRA2 otherwise, recorded on the rendition.
 - CMAF with HLS and DASH for clips over `video.cmaf_over_s`: the
   renditions repackaged into shared fragmented MP4 segments with both
   manifests, no wall-clock times, checked before they are kept (D-037).

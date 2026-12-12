@@ -374,6 +374,7 @@ mod video {
         c.set("video.av1_rungs", "0").unwrap();
         c.set("video.preview_s", "0").unwrap();
         c.set("video.sprite_every_s", "0").unwrap();
+        c.set("video.per_title", "false").unwrap();
         c.set("image.formats", "jpeg").unwrap();
         c.set("image.widths", "160").unwrap();
         c

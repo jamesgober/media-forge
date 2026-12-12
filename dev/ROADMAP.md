@@ -52,7 +52,7 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
   - Done: containment (job objects, process groups), capabilities, ffprobe, progress, time limits. Next: the typed encode arguments with the pipeline.
 - [x] Ladder planner, MP4 fast start, CMAF with HLS and DASH.
   - Done: planner (D-036), MP4 fast start with output checks, CMAF with HLS and DASH (D-037).
-- [ ] Per-title search (VMAF or sampled SSIMULACRA2).
+- [x] Per-title search (VMAF or sampled SSIMULACRA2).
 - [x] Poster through the image pipeline, preview clip, sprite with WebVTT.
 - [ ] Video watermark; text watermarks and tiling for images.
   - Done: video watermark (`video::process_watermarked`). Next: text watermarks and tiling.

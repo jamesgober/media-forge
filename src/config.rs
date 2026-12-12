@@ -170,6 +170,13 @@ pub struct VideoConfig {
     pub sprite_every_s: u32,
     /// The ffmpeg program; `None` looks it up on the `PATH`.
     pub ffmpeg: Option<PathBuf>,
+    /// Search each rendition's CRF on sampled segments (per-title). Off,
+    /// every rendition uses a fixed CRF under its rate cap. Default on.
+    pub per_title: bool,
+    /// VMAF target for the per-title search when ffmpeg has libvmaf.
+    /// Without it, SSIMULACRA2 on frames every 2 s against the `quality`
+    /// targets for the rendition's size. Default 93.
+    pub vmaf_target: f32,
 }
 
 /// One rung of the video ladder.
@@ -289,6 +296,8 @@ impl Default for VideoConfig {
             preview_s: 6,
             sprite_every_s: 5,
             ffmpeg: None,
+            per_title: true,
+            vmaf_target: 93.0,
         }
     }
 }
@@ -530,6 +539,8 @@ impl Config {
             "video.cmaf_over_s" => self.video.cmaf_over_s = parse_u32(key, v)?,
             "video.preview_s" => self.video.preview_s = parse_u32(key, v)?,
             "video.sprite_every_s" => self.video.sprite_every_s = parse_u32(key, v)?,
+            "video.per_title" => self.video.per_title = parse_bool(key, v)?,
+            "video.vmaf_target" => self.video.vmaf_target = parse_f32(key, v)?,
             "video.ffmpeg" => {
                 self.video.ffmpeg = if opt_none(v) {
                     None
@@ -744,6 +755,7 @@ impl Config {
         for (name, t) in [
             ("quality.target_large", q.target_large),
             ("quality.target_small", q.target_small),
+            ("video.vmaf_target", self.video.vmaf_target),
         ] {
             if !(0.0..=100.0).contains(&t) {
                 p.push(format!("{name} is {t}; scores run from 0 to 100"));
