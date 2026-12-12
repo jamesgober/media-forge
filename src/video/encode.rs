@@ -1,0 +1,190 @@
+//! Typed ffmpeg arguments for one rendition.
+//!
+//! Every argument is built here from numbers and fixed words; the only
+//! outside values are the input and output paths, passed as `file:`
+//! arguments of their own. No user text reaches a filter graph.
+
+use std::ffi::OsString;
+use std::path::Path;
+
+use super::plan::{PlannedRendition, VideoCodec};
+use crate::error::Result;
+use crate::ffmpeg::{Capabilities, file_arg};
+
+/// The AV1 encoder in use: SVT-AV1 when the build has it, else libaom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Av1Encoder {
+    Svt,
+    Aom,
+}
+
+/// Encoder choices for a build, checked once: H.264 needs libx264, AV1
+/// SVT-AV1 or libaom, audio the native AAC encoder; HDR sources need zscale
+/// and tonemap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Encoders {
+    pub(crate) av1: Option<Av1Encoder>,
+}
+
+impl Encoders {
+    pub(crate) fn check(caps: &Capabilities, need_av1: bool, need_hdr: bool) -> Result<Self> {
+        let av1 = if caps.has_encoder("libsvtav1") {
+            Some(Av1Encoder::Svt)
+        } else if caps.has_encoder("libaom-av1") {
+            Some(Av1Encoder::Aom)
+        } else {
+            None
+        };
+        let mut encoders = vec!["libx264", "aac"];
+        if need_av1 && av1.is_none() {
+            encoders.push("libsvtav1");
+        }
+        let mut filters = vec!["scale"];
+        if need_hdr {
+            filters.extend(["zscale", "tonemap"]);
+        }
+        caps.require(&encoders, &filters)?;
+        Ok(Self { av1 })
+    }
+}
+
+/// What one encode needs besides the plan.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Options {
+    /// Tone-map an HDR source (PQ, HLG) to SDR BT.709.
+    pub(crate) hdr_to_sdr: bool,
+    /// AAC bit rate in kbit/s; `None` when the source has no audio.
+    pub(crate) audio_kbps: Option<u32>,
+    /// Constant rate factor for H.264 (x264 scale).
+    pub(crate) h264_crf: u8,
+    /// Constant rate factor for AV1 (SVT-AV1 and libaom scale, 0 to 63).
+    pub(crate) av1_crf: u8,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            hdr_to_sdr: false,
+            audio_kbps: Some(128),
+            h264_crf: 21,
+            av1_crf: 32,
+        }
+    }
+}
+
+/// Arguments for one MP4 rendition: first video stream, first audio stream
+/// if any, scaled (the source's rotation is applied by ffmpeg's decoder),
+/// tone-mapped when asked, every metadata and chapter dropped, fast start.
+pub(crate) fn rendition_args(
+    input: &Path,
+    output: &Path,
+    r: &PlannedRendition,
+    o: &Options,
+    enc: &Encoders,
+) -> Vec<OsString> {
+    let mut a: Vec<OsString> = Vec::new();
+    let mut push = |s: &str| a.push(OsString::from(s));
+    push("-y");
+    push("-protocol_whitelist");
+    push("file");
+    push("-i");
+    a.push(file_arg(input));
+    let mut push = |s: &str| a.push(OsString::from(s));
+    for s in ["-map", "0:v:0", "-map", "0:a:0?"] {
+        push(s);
+    }
+    push("-vf");
+    push(&video_filter(r.width, r.height, o.hdr_to_sdr));
+    match r.codec {
+        VideoCodec::H264 => {
+            for s in [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "medium",
+                "-profile:v",
+                "high",
+                "-pix_fmt",
+                "yuv420p",
+            ] {
+                push(s);
+            }
+            push("-crf");
+            push(&o.h264_crf.to_string());
+        }
+        VideoCodec::Av1 => match enc.av1 {
+            Some(Av1Encoder::Aom) => {
+                for s in [
+                    "-c:v",
+                    "libaom-av1",
+                    "-cpu-used",
+                    "6",
+                    "-row-mt",
+                    "1",
+                    "-pix_fmt",
+                    "yuv420p",
+                ] {
+                    push(s);
+                }
+                push("-crf");
+                push(&o.av1_crf.to_string());
+            }
+            _ => {
+                for s in ["-c:v", "libsvtav1", "-preset", "7", "-pix_fmt", "yuv420p"] {
+                    push(s);
+                }
+                push("-crf");
+                push(&o.av1_crf.to_string());
+            }
+        },
+    }
+    push("-maxrate");
+    push(&format!("{}k", r.max_kbps));
+    push("-bufsize");
+    push(&format!("{}k", u64::from(r.max_kbps) * 2));
+    match o.audio_kbps {
+        Some(k) => {
+            for s in ["-c:a", "aac", "-ac", "2", "-b:a"] {
+                push(s);
+            }
+            push(&format!("{k}k"));
+        }
+        None => push("-an"),
+    }
+    for s in [
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-sn",
+        "-dn",
+        "-movflags",
+        "+faststart",
+        "-fflags",
+        "+bitexact",
+        "-flags:v",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-f",
+        "mp4",
+    ] {
+        push(s);
+    }
+    a.push(file_arg(output));
+    a
+}
+
+/// The video filter graph, from numbers only.
+pub(crate) fn video_filter(width: u32, height: u32, hdr_to_sdr: bool) -> String {
+    let scale = format!("scale={width}:{height}:flags=lanczos,setsar=1");
+    if hdr_to_sdr {
+        // To linear light, tone-map in float, back to BT.709 limited range.
+        format!(
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+             tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,{scale},format=yuv420p"
+        )
+    } else {
+        format!("{scale},format=yuv420p")
+    }
+}

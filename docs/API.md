@@ -75,7 +75,7 @@ let audio = media_forge::audio::process("reel.wav", "out/")?;
 | `probe_file` **(in)** | `fn probe_file(&Path, &Limits) -> Result<Probe>` | video and MP4 audio read only their container headers, by seeking |
 | `image::process` **(in)** | `fn process(&[u8]) -> Result<ImageOutput>` | `Config::default()`, every width in `image.widths`, deferred files built too |
 | `image::convert` **(in)** | `fn convert(&[u8], Format) -> Result<Rendition>` | one output, capped at `image.max_width` x `image.max_height`; alpha turns JPEG into PNG, a graphic asked for as AVIF comes back as lossless WebP |
-| `video::process` | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<VideoOutput>` | default ladder and poster |
+| `video::process` **(in)** | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<VideoOutput>` | default ladder as `<rung>p.<codec>.mp4`; poster, preview and sprite come next; `video::process_with(&Config, ..)` takes a config |
 | `audio::process` | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<AudioOutput>` | default formats, loudness, waveform |
 
 `Probe` **(in)** fields: `format`, `kind`, `width`, `height`, `orientation`, `bit_depth`, `has_alpha`, `cmyk`, `frames`, `has_icc`, `nclx`, `exif` (parsed, bounded), `has_gain_map`, `media`; methods `display_size()` (after orientation) and `has_gps()`.
@@ -329,7 +329,10 @@ let out = forge.video("upload.mov").preset("listing").watermark("logo").run("out
 | Item | Notes |
 |---|---|
 | `VideoJob` | `.preset`, `.max_size(w, h)`, `.ladder(&[Rung])`, `.poster_at(ms)`, `.no_preview()`, `.watermark(name)`, `.run(out_dir) -> Result<VideoOutput>` |
-| `VideoOutput` | `renditions` (path, codec, width, height, bitrate, content id, VMAF score), `poster: ImageOutput`, `preview`, `sprite` + WebVTT, `hls`/`dash` playlists (clips over `video.cmaf_over_s`), `manifest()` |
+| `VideoOutput` | **(in)** `probe`, `renditions` (`VideoRendition`: path, codec, width, height, short edge, bytes, bit rate, duration); to come: content id, quality score, `poster: ImageOutput`, `preview`, `sprite` + WebVTT, `hls`/`dash` playlists (clips over `video.cmaf_over_s`), `manifest()` |
+| `video::plan_ladder((w, h), &VideoConfig)` **(in)** | the ladder for a source shown at `w` x `h`: rungs are short edges (portrait stays portrait), the top fits `max_width` x `max_height` by long edge, nothing is upscaled, a source between rungs gets a rendition of its own size; H.264 for every rung, AV1 for the top `av1_rungs` at 60% of the cap |
+
+Each rendition: the first video and audio streams, the source's rotation applied, HDR (PQ, HLG, Dolby Vision) tone-mapped to SDR BT.709, metadata and chapters dropped, AAC stereo at `audio.aac_kbps`, fast start. x264 (CRF 21, capped at the rung's rate) and SVT-AV1 (CRF 32, capped CRF), or libaom when the build has no SVT-AV1; a build missing what the plan needs fails closed with `engine.missing`. The source is checked against the limits by our container probe and again by ffprobe; every output is probed and compared with its plan (codec, size, duration, audio, no rotation, no location) before it replaces its `.part` file.
 | `Capabilities` | `ffmpeg: Option<FfmpegInfo>` (version, encoders, libvmaf), each refusal names what to install |
 
 ffmpeg runs as its own process with a wall-time limit and bounded output; arguments are built from typed values only.

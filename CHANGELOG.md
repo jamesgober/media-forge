@@ -54,6 +54,11 @@
   process group on Linux and macOS, with optional memory, CPU-time and
   file-size limits. A stopped run stops everything the program started,
   and a wrapper's leftover child no longer holds a run open.
+- `video::process` and `video::process_with`: the rendition ladder as MP4
+  with fast start, H.264 for every rung and AV1 for the top rungs, rotation
+  applied, HDR tone-mapped to SDR, metadata dropped, each output probed and
+  checked against its plan. `video::plan_ladder` plans by short edge with
+  no upscaling (D-036).
 - Attack tests for the threat model (`tests/attacks.rs`): decompression
   and frame bombs, polyglots, type confusion, metadata leaks, store
   tampering, path traversal through ids.

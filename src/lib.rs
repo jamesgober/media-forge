@@ -60,6 +60,8 @@ pub mod store;
 mod sys;
 #[doc(hidden)]
 pub mod testdata;
+#[cfg(feature = "hash")]
+pub mod video;
 pub mod watermark;
 pub mod worker;
 

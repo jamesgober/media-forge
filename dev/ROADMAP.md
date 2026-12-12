@@ -51,10 +51,11 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 - [ ] Typed ffmpeg driver, progress, timeouts; capability check.
   - Done: containment (job objects, process groups), capabilities, ffprobe, progress, time limits. Next: the typed encode arguments with the pipeline.
 - [ ] Ladder planner, MP4 fast start, CMAF with HLS and DASH.
+  - Done: planner (D-036), MP4 fast start with output checks. Next: CMAF with HLS and DASH.
 - [ ] Per-title search (VMAF or sampled SSIMULACRA2).
 - [ ] Poster through the image pipeline, preview clip, sprite with WebVTT.
 - [ ] Video watermark; text watermarks and tiling for images.
-- [ ] HDR to SDR; rotation; container metadata stripped.
+- [x] HDR to SDR; rotation; container metadata stripped.
 - [ ] Fuzz the probe parsers; attack tests T9 to T11.
 
 ## v0.5.0 - Audio and service mode (feature complete)
