@@ -27,6 +27,10 @@ const MAX_SCANS: usize = 128;
 
 /// Decode a JPEG to 8-bit grey or RGB.
 pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
+    crate::codec::on_own_stack("zune-jpeg", || decode_here(data, limits))
+}
+
+fn decode_here(data: &[u8], limits: &Limits) -> Result<Image> {
     let probe = probe_with(data, limits)?;
     if probe.format != Format::Jpeg {
         return Err(Refusal::TypeMismatch {
@@ -161,6 +165,10 @@ impl Default for EncodeOptions {
 /// # Ok::<(), media_forge::Error>(())
 /// ```
 pub fn encode(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
+    crate::codec::on_own_stack("mozjpeg", || encode_here(frame, options))
+}
+
+fn encode_here(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
     let preset = match options.effort {
         Effort::Fast => Preset::BaselineFastest,
         Effort::Balanced => Preset::ProgressiveBalanced,

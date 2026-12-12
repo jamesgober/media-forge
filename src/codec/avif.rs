@@ -306,7 +306,7 @@ pub fn encode(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
             ));
         }
     };
-    av1::on_own_stack("ravif", || {
+    super::on_own_stack("ravif", || {
         let enc = Encoder::new()
             .with_quality(options.quality.clamp(1.0, 100.0))
             .with_alpha_quality(options.alpha_quality.clamp(1.0, 100.0))

@@ -69,6 +69,10 @@ impl Drop for Writer {
 /// # Ok::<(), media_forge::Error>(())
 /// ```
 pub fn encode(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
+    crate::codec::on_own_stack("libwebp", || encode_here(frame, options))
+}
+
+fn encode_here(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
     let (w, h) = (frame.width(), frame.height());
     if w > 16383 || h > 16383 {
         return Err(Error::invalid(

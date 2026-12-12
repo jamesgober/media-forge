@@ -58,32 +58,9 @@ fn engine(what: &str, code: i32) -> Error {
     Error::engine("rav1d", format!("{what} failed ({code})"))
 }
 
-/// Stack reserved for AV1 work. rav1d needs about 1 MiB in release builds
-/// and 2 MiB in debug builds, rav1e less; this is reserved address space,
-/// committed only as it is used.
-const AV1_STACK: usize = 16 << 20;
-
-/// Run AV1 work on its own thread with [`AV1_STACK`] of stack, so it never
-/// depends on the caller's stack size (a 1 MiB Windows main thread
-/// overflowed in rav1d), and a panic inside an engine becomes an error.
-pub(crate) fn on_own_stack<R: Send>(
-    engine: &'static str,
-    work: impl FnOnce() -> Result<R> + Send,
-) -> Result<R> {
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .name(format!("media-forge-{engine}"))
-            .stack_size(AV1_STACK)
-            .spawn_scoped(s, work)
-            .map_err(|e| Error::engine(engine, format!("worker thread: {e}")))?
-            .join()
-            .map_err(|_| Error::engine(engine, "the engine panicked"))?
-    })
-}
-
 /// Decode one AV1 still frame (the OBUs of an AVIF item), on its own stack.
 pub(crate) fn decode(obu: &[u8], limits: &Limits) -> Result<Yuv> {
-    on_own_stack("rav1d", || decode_here(obu, limits))
+    super::on_own_stack("rav1d", || decode_here(obu, limits))
 }
 
 fn decode_here(obu: &[u8], limits: &Limits) -> Result<Yuv> {

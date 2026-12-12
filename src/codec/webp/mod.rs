@@ -22,6 +22,10 @@ use crate::sniff::Format;
 /// Decode a WebP to 8-bit RGB or RGBA. Animated files decode to their first
 /// frame.
 pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
+    crate::codec::on_own_stack("image-webp", || decode_here(data, limits))
+}
+
+fn decode_here(data: &[u8], limits: &Limits) -> Result<Image> {
     let probe = probe_with(data, limits)?;
     if probe.format != Format::WebP {
         return Err(Refusal::TypeMismatch {

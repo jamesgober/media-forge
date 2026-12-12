@@ -45,8 +45,13 @@
   colour description over the bitstream's. A Y'CbCr to RGB converter of our
   own (BT.601, BT.709, BT.2020, identity; limited and full range; bilinear
   chroma at the signalled position) serves AVIF now and HEIC next.
-- AV1 encode and decode run on their own thread with a 16 MiB stack, so
-  they do not depend on the caller's stack size.
+- JPEG XL decoding through jxl-rs: 8 and 16-bit, alpha, grey, embedded
+  colour profiles, first frame of animations; tested against files made by
+  libjxl.
+- Every third-party engine (zune-jpeg, mozjpeg, image-webp, libwebp, rav1d,
+  rav1e, jxl-rs) runs on its own thread with a 16 MiB stack, so no codec
+  depends on the caller's stack size, and an engine panic becomes an
+  `engine.failed` error. A test runs every codec from a 128 KiB caller stack.
 - `metadata::strip`: lossless metadata removal for JPEG, PNG and WebP. The
   compressed pixels are copied untouched; the orientation survives as a fresh
   one-entry EXIF block and the colour description is kept. EXIF (GPS
