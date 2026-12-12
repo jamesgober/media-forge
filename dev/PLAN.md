@@ -616,26 +616,28 @@ Decode in process with symphonia (bounded packets and duration), measure loudnes
 
 ### 8.16 Errors
 
-`Error` (`#[non_exhaustive]`) with a stable `code()`:
+`Error` (`#[non_exhaustive]`) with a stable `code()`. The full table, with every refusal code, is in `docs/API.md` section 12.
 
-| Variant | Code examples | Means | What to do |
+| Variant | Codes | Means | What to do |
 |---|---|---|---|
-| `Refused(Refusal)` | `refused.type`, `refused.pixels`, `refused.duration`, `refused.frames`, `refused.polyglot`, `refused.corrupt`, `refused.memory` | input broke a limit or is not what it claims | tell the uploader; never retry |
-| `Unsupported` | `unsupported.format`, `unsupported.profile` | valid but not handled | enable the feature or convert first |
-| `EngineMissing` | `engine.ffmpeg_missing`, `engine.encoder_missing` | installed tools lack a capability | install what the message names |
+| `Refused(Refusal)` | `refused.type`, `refused.pixels`, `refused.duration`, `refused.frames`, `refused.polyglot`, `refused.corrupt`, `refused.memory`, ... | input broke a limit or is not what it claims | tell the uploader; never retry |
+| `Unsupported` | `unsupported` | valid but not handled | enable the feature or convert first |
+| `EngineMissing` | `engine.missing` | installed tools lack a capability | install what the message names |
 | `Engine` | `engine.failed` | an engine returned an error on valid-looking input | report; the original is kept |
 | `Timeout` | `limit.time` | job exceeded its wall time | raise the limit or refuse |
-| `Busy` | `busy.queue` | queue full | retry after the hint |
-| `Isolation` | `worker.crashed`, `worker.limit` | worker died or hit a limit | treat as hostile input |
-| `Store` | `store.io`, `store.integrity` | write failed or bytes do not match their hash | alarm on integrity; never overwrite an original |
+| `Busy` | `busy` | queue full | retry after the hint |
+| `Isolation` | `worker.failed` | worker died or hit a limit | treat as hostile input |
+| `Store` | `store.io`, `store.integrity`, `store.conflict`, `store.bad_key`, `store.not_found` | write failed or bytes do not match their hash | alarm on integrity; never overwrite an original |
 | `Config` | `config.invalid` | config problems, all listed | fix config |
-| `Quality` | `quality.unreachable` | target missed at maximum quality | file kept and flagged; lower the target or accept |
+| `InvalidArgument` | `invalid_argument` | the caller passed a wrong value | fix the calling code |
+
+A quality target missed at maximum quality is not an error: the rendition is kept and flagged (`target_met = false`, D-023).
 
 ---
 
 ## 9. API specification
 
-Names are proposals until the 0.2 design lock writes `docs/API.md`.
+The locked API is `docs/API.md` (0.2 design lock); this section keeps the grades.
 
 ### 9.1 Tier 1: one call (P0)
 
@@ -938,6 +940,8 @@ A version is done when every item in its roadmap row is implemented, tested (uni
 | D-020 | 2026-12-12 | MSRV 1.89 | `mozjpeg-rs` 0.9 and `jxl` 0.8 require it; both are the chosen engines (section 7) and have no older equivalent with the same license and quality |
 | D-021 | 2026-12-12 | Where hard links are missing (FAT, some network mounts, `outage`'s simulated disk), a no-replace write checks for the name and then renames | two racing writers of one content-addressed name write the same bytes, so only the `Conflict` check is lost in that race; durability is unchanged and covered by the crash tests |
 | D-022 | 2026-12-12 | `LocalStore` keeps one manifest file per original, replaced atomically, instead of versioned files plus a pointer | in WASP the host owns manifests (D-019); the standalone store needs only the latest record, and the record carries its own version |
+| D-023 | 2026-12-12 | A quality target missed at the highest encoder setting flags the rendition (`target_met = false`) instead of failing the job | section 8.6 keeps the best result; a failed job would lose a usable file |
+| D-024 | 2026-12-12 | The manifest is JSON with a `manifest` format version, written and read by our own code; unknown versions are refused | WASP and other hosts read it with any JSON library; the core keeps zero dependencies |
 
 ---
 

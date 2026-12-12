@@ -32,6 +32,7 @@
 - `Config`: typed, with the plan's defaults, a string-key `set` and
   `set_all`, and `validate` that reports every problem at once.
 - `Error::InvalidArgument` for values the caller passed wrongly.
+- `docs/API.md`: the locked public API for images, video and audio.
 
 ### Changed
 

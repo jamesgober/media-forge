@@ -15,10 +15,11 @@ Exit: repository, plan and CI green on three OSes; the core builds with zero dep
 
 ## v0.2.0 - Design lock
 Exit: `docs/API.md` written for images, video and audio and approved; core types implemented and tested.
-- [ ] Errors and stable codes; limits and budgets; config (typed, string keys, validation).
-- [ ] Sniff and header probe for every image format; frames and arena.
-- [ ] Store trait and local content-addressed store; crash-safe writes tested with `outage` at every crash point.
-- [ ] Content id and recipe id (crypt-io BLAKE3, SHA-256 for originals).
+- [x] `docs/API.md` written (review requested).
+- [x] Errors and stable codes; limits and budgets; config (typed, string keys, validation).
+- [x] Sniff and header probe for every image format; frames. (The row arena moves to 0.3 with the resampler that uses it.)
+- [x] Store trait and local content-addressed store; crash-safe writes tested with `outage` at every crash point.
+- [x] Content id and recipe id (crypt-io BLAKE3, SHA-256 for originals).
 - [ ] Open decisions O-1, O-2, O-4, O-5 and James's O-10 to O-13 answered (O-7 answered: MSRV 1.89, D-020).
 
 ## v0.3.0 - Images (the beta set)

@@ -1,0 +1,404 @@
+<h1 align="center">
+    <img width="90px" height="auto" src="https://raw.githubusercontent.com/jamesgober/jamesgober/main/media/icons/hexagon-3.svg" alt="Triple Hexagon">
+    <br><b>media-forge API</b>
+</h1>
+
+> **Status: design lock for 0.2.** This is the public API that 0.3 (images), 0.4 (video) and 0.5 (audio, service) are built to. Items marked **(in)** exist in the crate today; the rest are the locked design. Names change only through a decision recorded in `dev/PLAN.md` section 20.
+
+## Contents
+
+1. [Shape of the API](#1-shape-of-the-api)
+2. [Tier 1: one call](#2-tier-1-one-call)
+3. [Tier 2: configured](#3-tier-2-configured)
+4. [Outputs and the manifest](#4-outputs-and-the-manifest)
+5. [Keys, names and the store](#5-keys-names-and-the-store)
+6. [Configuration](#6-configuration)
+7. [Watermarks](#7-watermarks)
+8. [Video](#8-video)
+9. [Audio](#9-audio)
+10. [Service mode and isolation](#10-service-mode-and-isolation)
+11. [Tier 3: engine surface](#11-tier-3-engine-surface)
+12. [Errors](#12-errors)
+13. [Threads, blocking and memory](#13-threads-blocking-and-memory)
+14. [Features](#14-features)
+
+---
+
+## 1. Shape of the API
+
+Three tiers over one pipeline:
+
+| Tier | For | Entry points |
+|---|---|---|
+| 1 | A script, a test, a one-off conversion | `probe`, `image::process`, `image::convert`, `video::process`, `audio::process` |
+| 2 | A product (WASP and its apps) | `Config`, `Forge`, builders, `Manifest`, `Store` |
+| 3 | Adapters and tools | `Frame`, codec traits, resampler, metric, colour, containers |
+
+Rules that hold everywhere:
+
+- Every call is blocking. There is no async runtime; hosts call from their own job queue or threads.
+- Every input is hostile until the limits pass. The original is never modified.
+- Every output is named by its content and recipe, so the same input and recipe give the same name and the same bytes.
+- Every failure is an `Error` with a stable `code()`.
+
+---
+
+## 2. Tier 1: one call
+
+```rust
+use media_forge::{Format, probe};
+
+// What is this file? Headers only, no pixel decode.
+let info = probe(&bytes)?;
+println!("{} {}x{}", info.format.name(), info.width, info.height);
+
+// Images: the default plan (AVIF, WebP, JPEG at every ladder width).
+let out = media_forge::image::process(&bytes)?;
+for r in &out.renditions {
+    std::fs::write(r.file_name(), &r.bytes)?;
+}
+
+// One file in one format at the default maximum size.
+let webp = media_forge::image::convert(&bytes, Format::WebP)?;
+
+// Video and audio: ffmpeg on the PATH, files on disk.
+let video = media_forge::video::process("dock-walkthrough.mov", "out/")?;
+let audio = media_forge::audio::process("reel.wav", "out/")?;
+```
+
+| Item | Signature | Notes |
+|---|---|---|
+| `sniff` **(in)** | `fn sniff(&[u8]) -> Result<Format>` | magic bytes and brands; SVG and markup refused |
+| `check_declared` **(in)** | `fn check_declared(&[u8], declared: &str) -> Result<Format>` | refuses an upload whose bytes are not what its name or MIME type says |
+| `probe` **(in)** | `fn probe(&[u8]) -> Result<Probe>` | default limits |
+| `probe_with` **(in)** | `fn probe_with(&[u8], &Limits) -> Result<Probe>` | |
+| `image::process` | `fn process(&[u8]) -> Result<ImageOutput>` | `Config::default()`, every preset in `image.widths` |
+| `image::convert` | `fn convert(&[u8], Format) -> Result<Rendition>` | one output, capped at `image.max_width` x `image.max_height` |
+| `video::process` | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<VideoOutput>` | default ladder and poster |
+| `audio::process` | `fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<AudioOutput>` | default formats, loudness, waveform |
+
+`Probe` **(in)** fields: `format`, `kind`, `width`, `height`, `orientation`, `bit_depth`, `has_alpha`, `cmyk`, `frames`, `has_icc`, `nclx`, `exif` (parsed, bounded), `has_gain_map`; methods `display_size()` (after orientation) and `has_gps()`. Video and audio probes add `duration_ms`, streams and codecs in 0.4.
+
+---
+
+## 3. Tier 2: configured
+
+```rust
+use media_forge::{Config, Forge, LocalStore, Watermark, Anchor};
+
+let mut config = Config::default();
+config.set("image.widths", "480, 960, 1600, 2400")?;
+config.set("presets.card.aspect", "4:3")?;
+
+let forge = Forge::builder(config)
+    .store(LocalStore::open("D:/media")?)        // optional: hosts that own storage skip it
+    .watermark("logo", Watermark::image(&logo_png)?.anchor(Anchor::BottomRight).opacity(0.6))
+    .build()?;                                    // validates the config
+
+let original = forge.ingest(&bytes)?;            // sniff, probe, limits, key; stored if a store is set
+let out = forge
+    .image(&original)
+    .preset("gallery")
+    .focal_point(0.42, 0.55)
+    .run()?;
+
+let manifest = out.manifest();                   // what was built and what is deferred
+```
+
+### `Forge`
+
+| Method | Returns | Notes |
+|---|---|---|
+| `Forge::builder(Config)` | `ForgeBuilder` | `.store(impl Store)`, `.watermark(name, Watermark)`, `.observer(impl Observer)`, `.build() -> Result<Forge>` |
+| `Forge::new(Config)` | `Result<Forge>` | builder with no store, marks or observer |
+| `ingest(&[u8])` | `Result<Original>` | checks only; no decode. `Original` holds the key, the probe and the bytes (shared) |
+| `ingest_declared(&[u8], declared: &str)` | `Result<Original>` | as `ingest`, also refusing a type mismatch |
+| `ingest_keyed(&[u8], &OriginalKey)` | `Result<Original>` | for hosts that already hashed: re-hashes and refuses a mismatch |
+| `image(&Original)` | `ImageJob` | builder below |
+| `video(path)` / `audio(path)` | `VideoJob` / `AudioJob` | section 8 and 9 |
+| `plan(&Probe, preset: &str)` | `Result<Plan>` | the outputs a job would make, without running it |
+| `build_deferred(&Original, &RecipeId)` | `Result<Rendition>` | builds one deferred rendition exactly as planned (the 404 path) |
+| `reprocess(&Original, preset: &str)` | `Result<ImageOutput>` | after a config or engine change; old names stay valid until the host deletes them |
+| `capabilities()` | `Capabilities` | engines compiled in, ffmpeg found and what it can encode |
+
+`Forge` is `Send + Sync`; share it behind an `Arc`. Jobs run on the calling thread unless the host uses `forge.submit(job)` (bounded queue, worker threads, memory admission), which returns `Busy { retry_after_ms }` when full.
+
+### `ImageJob`
+
+| Method | Effect |
+|---|---|
+| `.preset(name)` | one named preset (default: every width in `image.widths`) |
+| `.widths(&[u32])` | explicit widths |
+| `.size(w, h)` | one exact size, cropped to fill |
+| `.aspect(w, h)` | crop to an aspect ratio |
+| `.focal_point(x, y)` | crop centre, 0.0 to 1.0 from the top left |
+| `.formats(&[Format])` | override the format list |
+| `.quality(score)` | override the SSIMULACRA2 target |
+| `.watermark(name)` | a mark registered on the forge; `.no_watermark()` to drop a preset's mark |
+| `.eager()` | build deferred renditions now |
+| `.run()` | `Result<ImageOutput>` |
+
+---
+
+## 4. Outputs and the manifest
+
+### `Rendition`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | `DerivedName` | `<original key>/<preset>-<width>-<recipe tag>.<ext>` |
+| `bytes` | `Vec<u8>` | the file (images); video and audio renditions carry `path` instead |
+| `format` | `Format` | |
+| `width`, `height` | `u32` | delivered size |
+| `preset` | `String` | |
+| `recipe` | `RecipeId` | everything that made these bytes |
+| `content` | `ContentId` | BLAKE3 of `bytes`, for ETags and verification |
+| `score` | `f32` | SSIMULACRA2 against the resized source |
+| `target` | `f32` | the score asked for |
+| `target_met` | `bool` | false when the best quality still missed the target; the file is kept and flagged |
+| `encoder_quality` | `u32` | the encoder setting chosen |
+| `probes` | `u32` | encodes tried |
+| `encoder` | `&'static str` | engine name and version |
+
+`file_name()` gives `name.file()`; `path(template)` fills the URL template.
+
+### `ImageOutput`
+
+`renditions: Vec<Rendition>`, `deferred: Vec<Deferred>` (preset, width, format, recipe id, name), `placeholder: Placeholder` (ThumbHash bytes, dominant colour), `perceptual_hash: u64` (P1), `metadata: Extracted` (capture time; GPS only with `metadata.extract_gps`), and `manifest() -> Manifest`.
+
+### Manifest
+
+One record per original, JSON, written by `Manifest::to_json()` and read by `Manifest::from_json()` (strict: unknown versions are refused). Hosts that own storage keep it however they like; `LocalStore` keeps one file per original.
+
+```json
+{
+  "manifest": 1,
+  "pipeline": 1,
+  "original": {
+    "key": "9f2c...e1",
+    "format": "heic",
+    "width": 4032,
+    "height": 3024,
+    "bytes": 2483112,
+    "capture_time": "2026-06-14T10:21:07"
+  },
+  "placeholder": { "thumbhash": "3OcRJYB4d3h/iIeHeEh3eIhw+j2w", "color": "#4a6b8c" },
+  "renditions": [
+    {
+      "state": "built",
+      "preset": "gallery",
+      "format": "avif",
+      "width": 1600,
+      "height": 1200,
+      "name": "9f2c...e1/gallery-1600-k3v9q2m7c1x8d4fa.avif",
+      "path": "/i/9f2c...e1/gallery-1600-k3v9q2m7c1x8d4fa.avif",
+      "recipe": "k3v9q2m7c1x8d4fa...",
+      "content": "61a0...",
+      "bytes": 148213,
+      "score": 86.2,
+      "target": 85.0
+    },
+    {
+      "state": "deferred",
+      "preset": "gallery",
+      "format": "avif",
+      "width": 2560,
+      "height": 1920,
+      "name": "9f2c...e1/gallery-2560-x7m2c9q1v3k8d4fa.avif",
+      "path": "/i/9f2c...e1/gallery-2560-x7m2c9q1v3k8d4fa.avif",
+      "recipe": "x7m2c9q1v3k8d4fa..."
+    }
+  ]
+}
+```
+
+`path` comes from the config template `image.path_template` (default `/i/{original_key}/{preset}-{width}-{recipe_tag}.{ext}`), so the host knows every URL, deferred ones included, before any file reaches a CDN.
+
+---
+
+## 5. Keys, names and the store
+
+| Type | **(in)** | Meaning |
+|---|---|---|
+| `OriginalKey` | yes | SHA-256 of the original's bytes, 64 lowercase hex characters (the WASP originals store key). `of`, `parse`, `as_str`, `matches` (constant time) |
+| `ContentId` | yes | BLAKE3 of a derived file's bytes. `of`, `to_hex` |
+| `RecipeId` | yes | BLAKE3 over the original key, the canonical recipe, engine versions and `PIPELINE_VERSION`. `new`, `tag` (16 base32 characters), `to_hex` |
+| `Canonical` | yes | builder for the canonical recipe text; values are escaped so no value can forge another field |
+| `DerivedName` | yes | `new`, `parse` (refuses anything but the exact shape, so no path tricks), `original`, `file`, `as_path` |
+| `PIPELINE_VERSION` | yes | bumped whenever output bytes could change for the same recipe and engines |
+
+### `Store` **(in)**
+
+```rust
+pub trait Store: Send + Sync {
+    fn put_original(&self, key: &OriginalKey, bytes: &[u8]) -> Result<()>;
+    fn get_original(&self, key: &OriginalKey) -> Result<Vec<u8>>;
+    fn has_original(&self, key: &OriginalKey) -> Result<bool>;
+    fn put_derived(&self, name: &DerivedName, bytes: &[u8]) -> Result<()>;
+    fn get_derived(&self, name: &DerivedName) -> Result<Vec<u8>>;
+    fn has_derived(&self, name: &DerivedName) -> Result<bool>;
+    fn delete_derived(&self, name: &DerivedName) -> Result<bool>;
+    fn put_manifest(&self, key: &OriginalKey, manifest: &[u8]) -> Result<()>;
+    fn get_manifest(&self, key: &OriginalKey) -> Result<Option<Vec<u8>>>;
+}
+```
+
+- Originals are stored once and never rewritten; every read re-hashes. A mismatch is `store.integrity`, never repaired over the original.
+- A derived name never holds two different byte strings: a second put of the same bytes is a no-op, of other bytes `store.conflict`.
+- Manifests are replaced atomically.
+- Nothing appears under a final name before it is complete and synced; the crash tests check every power-cut state.
+
+`LocalStore` **(in)**: `open(root)` (sweeps temporary files a crash left), `root()`, `scrub_originals() -> ScrubReport { checked, damaged }`.
+
+In WASP the host owns storage: the gateway's originals store holds originals, and wasp writes the renditions media-forge returns. media-forge is given bytes and a key and returns bytes and a manifest.
+
+---
+
+## 6. Configuration
+
+`Config` **(in)** is typed; `Config::default()` gives the plan's defaults. Text keys feed it from anywhere:
+
+```rust
+let mut c = Config::default();
+c.set("image.formats", "avif, webp, jpeg")?;
+c.set_all([("limits.image_bytes", "32MiB"), ("limits.video_duration_ms", "5min")])?;
+c.validate()?;   // every problem at once, as Error::Config(Vec<String>)
+```
+
+| Section | Keys |
+|---|---|
+| `image` | `formats`, `max_width`, `max_height`, `master_max_edge`, `widths`, `deferred` (`avif:1920, avif:2560`), `output_color` (`srgb`, `keep-wide`), `avif_bit_depth` (8, 10); 0.3 adds `path_template` |
+| `quality` | `target_large`, `target_small`, `small_max_width`, `max_probes`, `tolerance` |
+| `video` | `max_width`, `max_height`, `ladder` (`1080@5000, 720@2800`), `av1_rungs`, `cmaf_over_s`, `preview_s`, `sprite_every_s`, `ffmpeg` |
+| `audio` | `opus_music_kbps`, `opus_voice_kbps`, `aac_kbps`, `loudness_lufs`, `true_peak_dbtp`, `flac_master`, `waveform` |
+| `limits` | every `Limits` field; sizes take `KiB`/`MiB`/`GiB`, durations `ms`/`s`/`min`/`h` |
+| `metadata` | `keep` (`copyright`, `artist`), `extract` (`capture_time`, `gps`) |
+| `presets.<name>` | `widths`, `aspect` (`4:3`), `size` (`1200x630`), `formats`, `quality`, `watermark`; `none` clears a field |
+| top level | `isolation` (`c-engines`, `all`, `none`), `workers` |
+
+Default presets: `card` (4:3, 320/480/768), `gallery` (768 to 2560), `og` (1200 x 630 JPEG), and the device classes `wide`, `view`, `tablet`, `mobile`. The size defaults are proposals until James confirms them (open decision O-11).
+
+`Config::from_toml(&str)` (feature `toml-config`) reads the `[media.*]` tables of the boat architecture.
+
+---
+
+## 7. Watermarks
+
+```rust
+let mark = Watermark::image(&logo_png)?          // PNG with alpha; or Watermark::text("Fast Boats", &font)?
+    .anchor(Anchor::BottomRight)
+    .margin_percent(2.5)
+    .opacity(0.6)
+    .width_percent(12.0)
+    .min_width(64)
+    .max_width(480);
+let tiled = Watermark::text("example.com", &font)?.tile(Tile::diagonal(240)).opacity(0.12);
+```
+
+- Off by default. A preset turns a registered mark on with `presets.<name>.watermark = "<mark name>"`.
+- Composited in linear light after resize, so the mark is sharp at every width. Never applied to the original or the master.
+- The mark's bytes and settings are part of the recipe id: changing the mark makes new names.
+- `Anchor`: the nine positions. `Tile`: `diagonal(spacing)`, `grid(spacing)`.
+- The design for the boat beta (logo or text, placement, opacity, which presets) is James's to choose (open decision O-10); the library offers every option.
+
+---
+
+## 8. Video
+
+```rust
+let out = forge.video("upload.mov").preset("listing").watermark("logo").run("out/")?;
+```
+
+| Item | Notes |
+|---|---|
+| `VideoJob` | `.preset`, `.max_size(w, h)`, `.ladder(&[Rung])`, `.poster_at(ms)`, `.no_preview()`, `.watermark(name)`, `.run(out_dir) -> Result<VideoOutput>` |
+| `VideoOutput` | `renditions` (path, codec, width, height, bitrate, content id, VMAF score), `poster: ImageOutput`, `preview`, `sprite` + WebVTT, `hls`/`dash` playlists (clips over `video.cmaf_over_s`), `manifest()` |
+| `Capabilities` | `ffmpeg: Option<FfmpegInfo>` (version, encoders, libvmaf), each refusal names what to install |
+
+ffmpeg runs as its own process with a wall-time limit and bounded output; arguments are built from typed values only.
+
+---
+
+## 9. Audio
+
+```rust
+let out = forge.audio("reel.wav").voice().run("out/")?;
+```
+
+| Item | Notes |
+|---|---|
+| `AudioJob` | `.voice()` / `.music()` (bitrate class), `.normalize(Gain::Tag \| Gain::Bake)`, `.no_waveform()`, `.run(out_dir) -> Result<AudioOutput>` |
+| `AudioOutput` | `renditions` (Opus WebM, AAC M4A, optional FLAC), `loudness` (integrated LUFS, true peak, range), `gain_db`, `waveform` (peaks), `manifest()` |
+| `audio::loudness(&[f32], rate, channels)` | BS.1770 measurement on its own (Tier 3) |
+
+---
+
+## 10. Service mode and isolation
+
+- `Processor` trait: `process_image`, `process_video`, `process_audio`, `build_deferred`, `capabilities`. Implemented by `Forge` (in process) and `service::Client` (remote), so a host switches modes in config.
+- `service::Server::bind(addr, forge, key)`: std blocking I/O, one thread per connection under a cap, HMAC-authenticated requests (crypt-io). Transport encryption is the deployment's.
+- Isolation: `Config::isolation` picks which decoders run in a worker process. The worker is `media_forge::worker::run_if_worker()` at the top of the host's `main`, so a single binary deployment needs nothing extra. A crash or limit in a worker fails that job with `worker.failed`.
+
+---
+
+## 11. Tier 3: engine surface
+
+| Item | **(in)** | Notes |
+|---|---|---|
+| `Frame<T>` (`u8`, `u16`, `f32`), `Layout`, `Color`, `Cicp` | yes | interleaved rows, no padding; `new` refuses sizes it cannot allocate instead of aborting |
+| `Limits`, `estimate_image_memory` | yes | |
+| `metadata::{Orientation, MetadataPolicy}` | yes | `Exif` reader is crate-internal until 0.3 |
+| `container::{isobmff, heif}` | yes | bounded ISOBMFF and HEIF readers |
+| `codec::{ImageDecoder, ImageEncoder}` | | traits for third-party adapters |
+| `resize::Resampler` | | streaming, separable, linear light, premultiplied alpha |
+| `quality::{ssimulacra2, search}` | | |
+| `color::{Profile, Transform}` | | ICC v2/v4 matrix-TRC, CICP |
+| `placeholder::{thumbhash, dominant_color, perceptual_hash}` | | |
+
+---
+
+## 12. Errors
+
+`Error` is `#[non_exhaustive]`. Match on `code()`, which never changes meaning once released.
+
+| Variant | `code()` | Means | What to do |
+|---|---|---|---|
+| `Refused(Refusal)` | `refused.type`, `refused.type_mismatch`, `refused.forbidden`, `refused.empty`, `refused.bytes`, `refused.pixels`, `refused.dimensions`, `refused.frames`, `refused.duration`, `refused.memory`, `refused.metadata`, `refused.truncated`, `refused.corrupt`, `refused.polyglot` | the input broke a limit or is not what it claims | tell the uploader; retrying fails the same way |
+| `Unsupported` | `unsupported` | valid, but this build or config does not handle it | enable the feature named in the message, or convert first |
+| `EngineMissing` | `engine.missing` | a program or capability is missing | install what the message names |
+| `Engine` | `engine.failed` | an engine failed on input that passed every check | report the file; the original is kept |
+| `Timeout` | `limit.time` | the job ran past its wall-time limit | raise the limit or refuse |
+| `Busy` | `busy` | queue or memory budget full | retry after `retry_after_ms` |
+| `Isolation` | `worker.failed` | a worker crashed or hit a limit | treat the input as hostile |
+| `Store(StoreFailure)` | `store.io`, `store.integrity`, `store.conflict`, `store.bad_key`, `store.not_found` | storage failed or bytes do not match their hash | alarm on integrity; never overwrite an original |
+| `Config` | `config.invalid` | config problems, all listed | fix the config |
+| `InvalidArgument` | `invalid_argument` | the caller passed a wrong value | fix the calling code |
+
+`is_retryable()` is true for `busy` and `store.io`. A quality target missed at the highest setting is not an error: the rendition is kept with `target_met = false`.
+
+---
+
+## 13. Threads, blocking and memory
+
+- No async runtime and no background threads unless the host calls `forge.submit` or starts a `service::Server`.
+- `Forge`, `LocalStore` and `Config` are `Send + Sync`. Jobs share nothing mutable.
+- Every job estimates its memory from the probe before decoding (`estimate_image_memory`); over `limits.job_memory` it is refused, and under `submit` the sum of running jobs stays under the total budget.
+- Allocation of pixel buffers uses fallible reservation: a size that cannot be allocated is `refused.memory`, not an abort.
+
+---
+
+## 14. Features
+
+| Feature | Default | Brings |
+|---|---|---|
+| `images` | yes | `jpeg`, `png`, `webp`, `avif`, `heic`, `hash` |
+| `hash` | via `images` | keys, names, `Store`, `LocalStore` (crypt-io) |
+| `jpeg` | via `images` | zune-jpeg decode, mozjpeg-rs encode |
+| `png` | via `images` | our PNG codec over compress-lib |
+| `webp` | via `images` | image-webp decode, libwebp encode |
+| `avif` | via `images` | ravif encode, rav1d decode |
+| `avif-asm` | no | rav1e x86_64 assembly (needs NASM) |
+| `heic` | via `images` | our HEIF container; HEVC tiles through ffmpeg |
+| `jxl` | no | jxl-rs decode |
+
+With no features the crate has no dependencies and offers sniffing, probing, limits, frames and config.
