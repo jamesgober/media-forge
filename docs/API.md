@@ -355,7 +355,7 @@ let out = forge.audio("reel.wav").voice().run("out/")?;
 | `container::{isobmff, heif}` | yes | bounded ISOBMFF and HEIF readers |
 | `codec::{ImageDecoder, ImageEncoder}` | | traits for third-party adapters |
 | `resize::{Resampler, resize, Filter, Transfer, fit_within}` | yes | streaming, separable, linear light, premultiplied alpha; Lanczos3 (default), Mitchell, Catmull-Rom, box |
-| `quality::{ssimulacra2, search}` | | |
+| `quality::{ssimulacra2, search}` | ssimulacra2 yes | ours: f64 filter state (D-032); 8 and 16-bit, grey, alpha on two backgrounds; about 0.6 s for 2560 x 1440 on one core |
 | `color::{Profile, Transform}` | | ICC v2/v4 matrix-TRC, CICP |
 | `placeholder::{thumbhash, dominant_color, hex_color, base64, perceptual_hash}` | yes (perceptual hash in 0.5) | ThumbHash byte-identical to the reference encoder; dominant colour by k-means in Oklab on a 64 px thumbnail |
 

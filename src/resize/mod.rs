@@ -252,7 +252,7 @@ pub trait Resizable: Sample + sealed::Sealed {}
 impl Resizable for u8 {}
 impl Resizable for u16 {}
 
-mod sealed {
+pub(crate) mod sealed {
     pub trait Sealed {
         fn to_f32(self) -> f32;
         fn from_unit(v: f32, max: f32) -> Self;

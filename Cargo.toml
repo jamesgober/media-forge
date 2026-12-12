@@ -115,6 +115,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)'] }
 png = "0.18"
 # Oracle for our ThumbHash: the bytes must be identical.
 thumbhash = "0.1"
+# Oracle for our SSIMULACRA2: scores must agree within 0.1.
+ssimulacra2 = { version = "0.5", default-features = false }
 
 
 # RELEASE PROFILE

@@ -12,6 +12,12 @@
 ## [Unreleased]
 
 ### Added
+- `quality::ssimulacra2`: our SSIMULACRA2. It matches the reference crate
+  within 0.03 on test images up to 257 x 129 and is more exact on large
+  ones, where the reference's f32 rounding lowers its score by up to half
+  a point (the filter state here is f64). 8 and 16-bit frames, grey, and
+  alpha scored on a dark and a light background. Single-threaded it is
+  about 1.8 times faster than the reference.
 - `placeholder`: ThumbHash (our encoder, byte-identical to the reference
   implementation, which is used only as a test oracle) and the dominant
   colour (k-means in Oklab on a 64 px thumbnail, alpha-weighted,

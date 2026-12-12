@@ -47,6 +47,7 @@ pub mod placeholder;
 #[cfg(feature = "hash")]
 pub mod plan;
 mod probe;
+pub mod quality;
 pub mod resize;
 mod sniff;
 #[cfg(feature = "hash")]
