@@ -70,6 +70,11 @@
   manifests, no wall-clock times, checked before they are kept (D-037).
   Renditions now have a keyframe every 2 seconds and an exact display
   aspect.
+- Text watermarks (`Watermark::text`, `.color`) set with our TrueType
+  reader (`font::Font`: `glyf` outlines, composite glyphs, `cmap` formats
+  4 and 12, exact area coverage) from a caller-supplied font, and tiled
+  watermarks (`Tile::grid`, `Tile::diagonal`) for images and video. The
+  `font` fuzz target.
 - `video::process_watermarked`: a `Watermark` burned into every rendition,
   the preview and the poster, placed by the same rules as on images.
 - The `media` fuzz target (MP4, MOV, Matroska and WebM probes, with a

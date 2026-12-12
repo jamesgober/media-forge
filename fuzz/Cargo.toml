@@ -43,6 +43,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "font"
+path = "fuzz_targets/font.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "media"
 path = "fuzz_targets/media.rs"
 test = false

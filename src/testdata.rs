@@ -4,6 +4,8 @@
 //! without bundled media. They are not decodable images unless stated.
 
 #[doc(hidden)]
+pub mod font;
+#[doc(hidden)]
 pub mod fuzz;
 #[doc(hidden)]
 pub mod harness;

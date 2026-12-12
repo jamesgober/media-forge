@@ -202,7 +202,7 @@ fn write_fuzz_seeds() {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    for sub in ["decode", "icc", "exif", "media"] {
+    for sub in ["decode", "icc", "exif", "media", "font"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     for (i, (mode, seed)) in seeds().into_iter().enumerate() {
@@ -219,4 +219,9 @@ fn write_fuzz_seeds() {
         v.extend_from_slice(&seed);
         std::fs::write(dir.join("media").join(format!("seed-{i}")), v).unwrap();
     }
+    std::fs::write(
+        dir.join("font").join("seed-0"),
+        crate::testdata::font::tiny_font(),
+    )
+    .unwrap();
 }

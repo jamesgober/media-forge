@@ -178,3 +178,162 @@ fn test_id_follows_pixels_and_settings() {
     assert_ne!(a.id(), white_logo(10, 11).id());
     assert_eq!(a.id().len(), 64);
 }
+
+fn tiny() -> Font {
+    Font::parse(&crate::testdata::font::tiny_font()).unwrap()
+}
+
+fn px(f: &Frame<u16>, x: u32, y: u32) -> Vec<u16> {
+    let n = f.layout().channels();
+    f.row(y).unwrap()[x as usize * n..(x as usize + 1) * n].to_vec()
+}
+
+#[test]
+fn test_text_mark_is_set_at_its_placed_size() {
+    // "AA": 1200 x 1000 units, so 120 x 100 px at 12 % of 1000.
+    let mark = Watermark::text(&tiny(), "AA")
+        .unwrap()
+        .color([255, 0, 0])
+        .opacity(1.0);
+    let target = black(1000, 600, Layout::Rgb);
+    let (mw, mh, x0, y0) = mark.placement(1000, 600).unwrap();
+    assert_eq!((mw, mh), (120, 100));
+    let out = mark.apply(&target).unwrap();
+    let (cx0, cy0, cx1, cy1) = changed(&target, &out).unwrap();
+    assert!(cx0 >= x0 && cy0 >= y0 && cx1 < x0 + mw && cy1 < y0 + mh);
+    // Inside the first box (units 0 to 500 across, 0 to 700 up): red.
+    assert_eq!(px(&out, x0 + 25, y0 + 45), [65535, 0, 0]);
+    // Between the glyphs (units 500 to 600): untouched.
+    assert_eq!(px(&out, x0 + 55, y0 + 45), [0, 0, 0]);
+    // Set from the outlines at each size, not scaled from a raster.
+    for w in [70, 240, 333] {
+        let m = mark.mark_at(w, w * 5 / 6).unwrap();
+        let direct = tiny().render("AA", w, w * 5 / 6).unwrap();
+        let alpha: Vec<u8> = m
+            .as_slice()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| (p[3] / 257) as u8)
+            .collect();
+        assert_eq!(alpha, direct.as_slice());
+    }
+    // The video path gets the same mark with the opacity folded in.
+    let (r, rx, ry) = mark
+        .clone()
+        .opacity(0.5)
+        .rendered(1000, 600)
+        .unwrap()
+        .unwrap();
+    assert_eq!((r.width(), r.height(), rx, ry), (mw, mh, x0, y0));
+    assert_eq!(px(&r, 25, 45), [65535, 0, 0, 32768]);
+}
+
+#[test]
+fn test_text_refusals() {
+    assert!(Watermark::text(&tiny(), "").is_err());
+    assert!(Watermark::text(&tiny(), &"A".repeat(257)).is_err());
+    assert!(Watermark::text(&tiny(), &"A".repeat(256)).is_ok());
+}
+
+#[test]
+fn test_tiles_cover_the_target_and_clip_at_edges() {
+    let base = white_logo(10, 10)
+        .min_width(1)
+        .width_percent(5.0)
+        .opacity(1.0);
+    let target = black(400, 300, Layout::Rgb);
+    let white = [65535u16, 65535, 65535];
+    // 20 px marks, 33 px apart; the middle one at (190, 140).
+    let grid = base.clone().tile(Tile::grid(13)).apply(&target).unwrap();
+    for (x, y) in [(195, 145), (228, 145), (195, 178), (162, 112)] {
+        assert_eq!(px(&grid, x, y), white, "{x},{y}");
+    }
+    for (x, y) in [(215, 145), (195, 165), (12, 150)] {
+        assert_eq!(px(&grid, x, y), [0, 0, 0], "{x},{y}");
+    }
+    // The tile at x = -8 is clipped, not dropped.
+    assert_eq!(px(&grid, 0, 150), white);
+    let marked = grid
+        .as_slice()
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|p| p[0] != 0)
+        .count();
+    assert!(
+        (400 * 300 * 30 / 100..400 * 300 * 45 / 100).contains(&marked),
+        "{marked}"
+    );
+    // Diagonal: odd rows shift half a step.
+    let diag = base
+        .clone()
+        .tile(Tile::diagonal(13))
+        .apply(&target)
+        .unwrap();
+    assert_eq!(px(&diag, 195, 145), white);
+    assert_eq!(px(&diag, 195, 180), [0, 0, 0]);
+    assert_eq!(px(&diag, 210, 180), white);
+    assert_eq!(px(&grid, 195, 180), white);
+    // The video layer covers the frame and matches the composite.
+    let (layer, x, y) = base
+        .tile(Tile::diagonal(13))
+        .rendered(400, 300)
+        .unwrap()
+        .unwrap();
+    assert_eq!((layer.width(), layer.height(), x, y), (400, 300, 0, 0));
+    for yy in 0..300 {
+        for xx in 0..400 {
+            let on = px(&layer, xx, yy)[3] != 0;
+            assert_eq!(on, px(&diag, xx, yy)[0] != 0, "{xx},{yy}");
+        }
+    }
+    // Small targets are still skipped.
+    let small = black(200, 100, Layout::Rgb);
+    assert_eq!(
+        white_logo(10, 10)
+            .tile(Tile::grid(0))
+            .apply(&small)
+            .unwrap(),
+        small
+    );
+}
+
+#[test]
+fn test_text_and_tile_settings() {
+    let t = Watermark::text(&tiny(), "AC").unwrap();
+    assert!(
+        t.settings_text()
+            .ends_with("size=1000x1000 text color=ffffff")
+    );
+    let tiled = t.clone().color([1, 2, 3]).tile(Tile::diagonal(240));
+    assert!(
+        tiled
+            .settings_text()
+            .ends_with(" text color=010203 tile=diagonal:240")
+    );
+    assert!(
+        white_logo(4, 4)
+            .tile(Tile::grid(5))
+            .settings_text()
+            .ends_with(" tile=grid:5")
+    );
+    // An image mark ignores the colour.
+    assert_eq!(white_logo(4, 4).color([9, 9, 9]), white_logo(4, 4));
+}
+
+#[cfg(feature = "hash")]
+#[test]
+fn test_text_id_follows_text_font_and_colour() {
+    let a = Watermark::text(&tiny(), "AC").unwrap();
+    assert_eq!(a.id(), Watermark::text(&tiny(), "AC").unwrap().id());
+    assert_ne!(a.id(), Watermark::text(&tiny(), "CA").unwrap().id());
+    assert_ne!(a.id(), a.clone().color([0, 0, 0]).id());
+    assert_ne!(a.id(), a.clone().tile(Tile::grid(10)).id());
+    let mut other = crate::testdata::font::tiny_font();
+    let n = other.len();
+    other[n - 1] ^= 1;
+    if let Ok(f) = Font::parse(&other) {
+        assert_ne!(a.id(), Watermark::text(&f, "AC").unwrap().id());
+    }
+}

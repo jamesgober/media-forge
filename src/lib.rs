@@ -36,6 +36,7 @@ pub mod config;
 pub mod container;
 mod error;
 pub mod ffmpeg;
+pub mod font;
 #[cfg(feature = "hash")]
 mod forge;
 pub mod frame;
@@ -67,6 +68,7 @@ pub mod worker;
 
 pub use config::Config;
 pub use error::{Error, Refusal, Result, StoreFailure};
+pub use font::Font;
 #[cfg(feature = "hash")]
 pub use forge::{Capabilities, Forge, ForgeBuilder, ImageJob, Ticket};
 pub use frame::{Color, Frame, Layout};
@@ -78,6 +80,7 @@ pub use probe::{MediaInfo, Probe, Track, TrackKind, probe, probe_file, probe_wit
 pub use sniff::{Format, MediaKind, check_declared, sniff};
 #[cfg(feature = "hash")]
 pub use store::{LocalStore, ScrubReport, Store};
+pub use watermark::{Anchor, Tile, Watermark};
 
 /// Crate version string, populated by Cargo at build time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

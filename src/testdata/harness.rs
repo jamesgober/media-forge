@@ -1,8 +1,8 @@
 //! Fuzz harnesses for every decoder entry, the ICC and EXIF parsers, the
-//! HEIF, MP4 and Matroska containers and the pipeline's decode step, shared
-//! by the cargo-fuzz
-//! targets and the in-repo sweep tests (mutations of valid files, run on
-//! every `cargo test`).
+//! HEIF, MP4 and Matroska containers, the TrueType reader and the
+//! pipeline's decode step, shared by the cargo-fuzz targets and the
+//! in-repo sweep tests (mutations of valid files, run on every
+//! `cargo test`).
 //!
 //! The checks: no panic, no stack overflow (engines run on their own
 //! stack), and every accepted image within the limits it was given.
@@ -238,6 +238,33 @@ pub fn fuzz_icc(data: &[u8]) {
     }
     if let Ok(f) = Frame::from_vec(4, 4, Layout::Gray, ramp[..16].to_vec()) {
         let _ = crate::color::to_srgb16(&f.with_color(color), &limits);
+    }
+}
+
+/// One font case: parse, and when the font parses, set text with it
+/// directly and as a tiled watermark. Output sizes are exact.
+pub fn fuzz_font(data: &[u8]) {
+    let Ok(font) = crate::font::Font::parse(data) else {
+        return;
+    };
+    let text = "AOCI Fast Boats \u{e9}";
+    if let Ok(mask) = font.render(text, 64, 24) {
+        assert_eq!(mask.as_slice().len(), 64 * 24);
+    }
+    let Ok(mark) = crate::watermark::Watermark::text(&font, text) else {
+        return;
+    };
+    let mark = mark
+        .min_width(8)
+        .min_target_width(0)
+        .tile(crate::watermark::Tile::diagonal(3));
+    let target = Frame::from_vec(48, 32, Layout::Rgb, vec![0u16; 48 * 32 * 3])
+        .and_then(|f| f.with_bit_depth(16))
+        .map(|f| f.with_color(Color::SRGB));
+    if let Ok(t) = target
+        && let Ok(out) = mark.apply(&t)
+    {
+        assert_eq!((out.width(), out.height()), (48, 32));
     }
 }
 

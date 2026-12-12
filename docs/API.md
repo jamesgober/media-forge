@@ -302,20 +302,23 @@ Default presets: `card` (4:3, 320/480/768), `gallery` (768 to 2560), `og` (1200 
 ## 7. Watermarks
 
 ```rust
-let mark = Watermark::image(&logo_png)?          // PNG with alpha; or Watermark::text("Fast Boats", &font)?
+let mark = Watermark::image(&logo_png)?          // PNG with alpha; or Watermark::text(&font, "Fast Boats")?
     .anchor(Anchor::BottomRight)
     .margin_percent(2.5)
     .opacity(0.6)
     .width_percent(12.0)
     .min_width(64)
     .max_width(480);
-let tiled = Watermark::text("example.com", &font)?.tile(Tile::diagonal(240)).opacity(0.12);
+let font = Font::parse(&std::fs::read("brand.ttf")?)?;
+let tiled = Watermark::text(&font, "example.com")?.color([255, 255, 255]).tile(Tile::diagonal(240)).opacity(0.12);
 ```
 
 - Off by default. A preset turns a registered mark on with `presets.<name>.watermark = "<mark name>"`.
 - Composited in linear light after resize, so the mark is sharp at every width. Never applied to the original or the master.
 - The mark's bytes and settings are part of the recipe id: changing the mark makes new names.
-- `Anchor`: the nine positions. `Tile`: `diagonal(spacing)`, `grid(spacing)`.
+- `Anchor`: the nine positions. `Tile`: `grid(gap)` (rows and columns `gap` pixels apart edge to edge, centred on the target) and `diagonal(gap)` (every other row shifted half a step, so the marks fall on diagonal lines). A tiled mark keeps the size rules; the anchor and margin no longer apply. Tiles at the edges are clipped.
+- Text marks: one line set with our TrueType reader (`font::Font`: `glyf` outlines, `cmap` formats 4 and 12, composite glyphs, exact area coverage), from a font the caller supplies (no system font lookup, so output is the same everywhere). The text is set again from the outlines at every placed size. Up to 256 characters; one glyph per character on its advance width (kerning and complex shaping are not done). `.color([r, g, b])` sets the sRGB colour, white by default. The text, font bytes and colour are part of `Watermark::id`.
+- On video the same marks are burned in; a tiled mark goes to ffmpeg as one layer the size of each rendition.
 - The design for the boat beta (logo or text, placement, opacity, which presets) is James's to choose (open decision O-10); the library offers every option.
 
 ---
@@ -391,7 +394,8 @@ let out = forge.audio("reel.wav").voice().run("out/")?;
 | `resize::{Resampler, resize, Filter, Transfer, fit_within}` | yes | streaming, separable, linear light, premultiplied alpha; Lanczos3 (default), Mitchell, Catmull-Rom, box |
 | `quality::{ssimulacra2, search, Search, Found, is_graphic, graphic_stats}` | yes | ours: f64 filter state (D-032); 8 and 16-bit, grey, alpha on two backgrounds; about 0.6 s for 2560 x 1440 on one core |
 | `color::{Profile, Curve, Space, to_srgb16}` | yes | ICC v2/v4 matrix/TRC and CICP to 16-bit sRGB; LUT and CMYK profiles refused with a clear error; PQ and HLG stills refused until tone mapping lands |
-| `watermark::{Watermark, Anchor}` | yes | image marks; text marks and tiling in 0.4 |
+| `watermark::{Watermark, Anchor, Tile}` | yes | image and text marks, single or tiled |
+| `font::Font` | yes | TrueType (`glyf`) reader and rasterizer for text marks; damaged fonts refused; fuzzed |
 | `placeholder::{thumbhash, dominant_color, hex_color, base64, perceptual_hash}` | yes (perceptual hash in 0.5) | ThumbHash byte-identical to the reference encoder; dominant colour by k-means in Oklab on a 64 px thumbnail |
 
 ---
