@@ -31,6 +31,7 @@
 
 mod bytes;
 pub mod codec;
+mod color;
 pub mod config;
 pub mod container;
 mod error;
@@ -41,6 +42,7 @@ mod ids;
 mod limits;
 pub mod metadata;
 mod probe;
+pub mod resize;
 mod sniff;
 #[cfg(feature = "hash")]
 pub mod store;

@@ -59,6 +59,12 @@
   stdout capped at the expected size, a wall time limit that stops the
   process, and bounded stderr for error messages. CI installs ffmpeg on all
   three systems and the HEIC tests fail there rather than skip.
+- `resize`: a streaming separable resampler of our own. It works in linear
+  light with premultiplied alpha, holds only the rows its vertical filter
+  needs (never a full-size float image), and computes taps once. Lanczos3 by
+  default, plus Mitchell, Catmull-Rom and box. `resize()` handles 8 and
+  16-bit frames (any bit depth), sRGB or linear; `fit_within()` sizes a
+  bounded rendition. Tested against direct two-dimensional evaluation.
 - Every third-party engine (zune-jpeg, mozjpeg, image-webp, libwebp, rav1d,
   rav1e, jxl-rs) runs on its own thread with a 16 MiB stack, so no codec
   depends on the caller's stack size, and an engine panic becomes an

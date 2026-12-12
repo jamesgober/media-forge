@@ -350,7 +350,7 @@ let out = forge.audio("reel.wav").voice().run("out/")?;
 | `metadata::{Orientation, MetadataPolicy}` | yes | `Exif` reader is crate-internal until 0.3 |
 | `container::{isobmff, heif}` | yes | bounded ISOBMFF and HEIF readers |
 | `codec::{ImageDecoder, ImageEncoder}` | | traits for third-party adapters |
-| `resize::Resampler` | | streaming, separable, linear light, premultiplied alpha |
+| `resize::{Resampler, resize, Filter, Transfer, fit_within}` | yes | streaming, separable, linear light, premultiplied alpha; Lanczos3 (default), Mitchell, Catmull-Rom, box |
 | `quality::{ssimulacra2, search}` | | |
 | `color::{Profile, Transform}` | | ICC v2/v4 matrix-TRC, CICP |
 | `placeholder::{thumbhash, dominant_color, perceptual_hash}` | | |
