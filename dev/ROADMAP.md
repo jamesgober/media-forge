@@ -31,7 +31,7 @@ Exit: dealer photos from any phone or camera produce the full delivery set, scor
 - [ ] Streaming linear-light resampler, crop, focal point, presets.
   - Done: resampler (streaming rows, linear light, premultiplied alpha, four filters). Next: crop, focal point, presets.
 - [ ] Encoders: AVIF (ravif), WebP (libwebp), JPEG (mozjpeg-rs), PNG (ours); graphic detection and lossless path.
-  - Done: WebP, JPEG, PNG, AVIF. Next: graphic detection.
+  - Done: WebP, JPEG, PNG, AVIF, graphic detection (`quality::is_graphic`, used by the plan through `Source::from_frame`). Thresholds to be checked on the corpus.
 - [ ] SSIMULACRA2 (ours, matched to the reference) and quality search.
   - Done: SSIMULACRA2 (D-032), quality search. Next: wire into the pipeline with the neighbouring size's quality as the first probe; content-based first guess (edge energy, noise) measured against that on the corpus.
 - [ ] Image watermark (anchor, margin, opacity, scale).

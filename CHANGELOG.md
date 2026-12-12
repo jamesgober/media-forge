@@ -18,6 +18,10 @@
   a point (the filter state here is f64). 8 and 16-bit frames, grey, and
   alpha scored on a dark and a light background. Single-threaded it is
   about 1.8 times faster than the reference.
+- `quality::is_graphic` (with `graphic_stats`): logos, screenshots and flat
+  art are told from photos by distinct colours, exactly equal neighbours and
+  hard-edged alpha on a bounded sample; `plan::Source::from_frame` uses it
+  so graphics take the lossless path.
 - `quality::search`: finds the lowest encoder quality whose score meets the
   target in at most `quality.max_probes` encodes: a bracketed secant search
   that steps by the measured slope while only one side is known, never

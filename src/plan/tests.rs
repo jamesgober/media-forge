@@ -307,3 +307,28 @@ fn test_source_from_probe_turns_upright() {
     probe.orientation = Orientation::Normal;
     assert_eq!(Source::from_probe(&probe).width, 40);
 }
+
+#[test]
+fn test_source_from_frame() {
+    use crate::frame::{Frame, Layout};
+    // Opaque RGBA is not alpha; a two-colour image is a graphic.
+    let d: Vec<u8> = (0..32 * 16)
+        .flat_map(|i| {
+            if i % 2 == 0 {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            }
+        })
+        .collect();
+    let f = Frame::from_vec(32, 16, Layout::Rgba, d).unwrap();
+    let s = Source::from_frame(&f);
+    assert_eq!(
+        (s.width, s.height, s.alpha, s.graphic),
+        (32, 16, false, true)
+    );
+    let mut d = f.into_vec();
+    d[3] = 10;
+    let f = Frame::from_vec(32, 16, Layout::Rgba, d).unwrap();
+    assert!(Source::from_frame(&f).alpha);
+}

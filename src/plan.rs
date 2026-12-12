@@ -48,6 +48,22 @@ impl Source {
             graphic: false,
         }
     }
+
+    /// From upright decoded pixels: alpha only when some pixel is not
+    /// opaque, and graphic detection run ([`crate::quality::is_graphic`]).
+    #[must_use]
+    pub fn from_frame(frame: &crate::frame::Frame<u8>) -> Self {
+        use crate::frame::Layout;
+        let n = frame.layout().channels();
+        let alpha = matches!(frame.layout(), Layout::GrayAlpha | Layout::Rgba)
+            && frame.as_slice().chunks_exact(n).any(|px| px[n - 1] != 255);
+        Self {
+            width: frame.width(),
+            height: frame.height(),
+            alpha,
+            graphic: crate::quality::is_graphic(frame),
+        }
+    }
 }
 
 /// One planning request: a preset and the overrides a job may set.
