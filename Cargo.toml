@@ -110,6 +110,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(outage)'] }
 # DEV DEPENDENCIES
 # #################################
 [dev-dependencies]
+# Independent oracle: our PNG output must decode with another implementation.
+png = "0.18"
 
 
 # RELEASE PROFILE

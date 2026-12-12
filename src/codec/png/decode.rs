@@ -445,7 +445,7 @@ fn unfilter(data: &mut [u8], row_len: usize, rows: usize, bpp: usize) -> Result<
     Ok(())
 }
 
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
+pub(super) fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let p = i16::from(a) + i16::from(b) - i16::from(c);
     let pa = (p - i16::from(a)).abs();
     let pb = (p - i16::from(b)).abs();
