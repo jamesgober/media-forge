@@ -4,9 +4,9 @@
 >
 > **Read order:** [`../REPS.md`](../REPS.md) &rarr; [`DIRECTIVES.md`](./DIRECTIVES.md) &rarr; **this file** &rarr; [`ROADMAP.md`](./ROADMAP.md).
 >
-> **Crate:** `media-forge` &middot; **Collection:** `forge-collection` &middot; **Repository:** `jamesgober/media-forge` (private until release is approved) &middot; **Owner:** James Gober
+> **Crate:** `media-forge` &middot; **Collection:** `forge-collection` &middot; **Repository:** `jamesgober/media-forge` &middot; **Owner:** James Gober
 >
-> **Status:** specification, pre-`0.1.0`. Design lock is `0.2.0`. Nothing is published to crates.io without James's go.
+> **Status:** specification, pre-`0.1.0`. Design lock is `0.2.0`. Nothing goes to crates.io until I decide.
 
 ---
 
@@ -127,7 +127,7 @@ media-forge is stateless as a processor and stateful only through the `Store` tr
 
 ## 4. Requirements
 
-### 4.1 James's requirements (2026-12-12) and where each is met
+### 4.1 My requirements (2026-12-12) and where each is met
 
 | # | Requirement | Met by |
 |---|---|---|
@@ -140,14 +140,14 @@ media-forge is stateless as a processor and stateful only through the `Store` tr
 | J7 | All other features we should have, everything driven by config | sections 9 and 10, FR-70 to FR-75 |
 | J8 | Runs inside a single local install when configured single-node, or as a separate service; never service-only | FR-80 to FR-84 |
 | J9 | Media integrity across updates: originals immutable and checksummed, derived files rebuildable (boat architecture 3.1a) | FR-16 to FR-18, section 8.12 |
-| J10 | "we should provide API for adding watermarks to images and videos" (James, boat project chat, 2026-12-11) | FR-20 to FR-24, FR-38, section 8.7 |
+| J10 | "we should provide API for adding watermarks to images and videos" (2026-12-11) | FR-20 to FR-24, FR-38, section 8.7 |
 | J12 | "the option to create device formatted sizes... one for wide full screen, one for a smaller view, one for tablet, and one for mobile" | FR-9 (device presets `wide`, `view`, `tablet`, `mobile` over the responsive ladder), 6.4 |
 | J13 | "cover ALL possible API (expected, desired, and nice to have)"; audio "will be needed in Talent Joe and possibly other future projects... better to add it now" | API grades P0 to P3 (section 9), parity matrix (10), audio in 0.5 |
 | J14 | "when the media is submitted, hopefully it returns a URL"; "while we build the system they will be stored locally" | FR-75 (manifest carries URL paths from a config template the moment a job finishes), `LocalStore` (8.12); the event path back to the controller belongs to `wasp-media` and events-io |
 | J15 | Placeholders that "replace the splasher with the proper content smoothly" when each item loads | FR-25 (ThumbHash, dominant colour, exact width and height for every rendition so layouts never shift) |
 | J11 | Masked media addresses, "fast, efficient, and no tradeoffs"; CDN with a local fallback (boat project chat) | content ids and opaque paths (8.11); the CDN and fallback live in `wasp-media` |
 
-James has not yet given values for watermarks (logo or text, position, opacity), sizes and upload limits, photos per listing, iPhone format handling, or the default formats. Every such value in this plan is a **proposed default in config**, marked in section 18 as his to confirm; none is fixed in code.
+I have not yet set values for watermarks (logo or text, position, opacity), sizes and upload limits, photos per listing, iPhone format handling, or the default formats. Every such value in this plan is a **proposed default in config**, marked in section 18 as mine to confirm; none is fixed in code.
 
 ### 4.2 Functional requirements: images
 
@@ -159,7 +159,7 @@ James has not yet given values for watermarks (logo or text, position, opacity),
 - **FR-6** Convert embedded ICC profiles (Display P3, Adobe RGB, ProPhoto, grey, sRGB variants) and HEIF/AVIF `nclx` colour descriptions to the output colour space; default sRGB.
 - **FR-7** Treat images with no profile as sRGB; treat CMYK JPEG (Adobe APP14, inverted or not) correctly.
 - **FR-8** Cap the largest derived image at the config's maximum width and height (default 2560 x 2560), keeping aspect ratio; never upscale unless a preset says so.
-- **FR-9** Produce a width ladder (default 320, 480, 768, 1080, 1440, 1920, 2560) and named presets with aspect crops and exact sizes (card 4:3 and 16:10, social 1200 x 630), including device presets (`wide` full screen, `view` smaller view, `tablet`, `mobile`) as James asked; each preset may carry its own crop and focal point (art direction), while plain device sizing is served by the ladder plus `sizes`.
+- **FR-9** Produce a width ladder (default 320, 480, 768, 1080, 1440, 1920, 2560) and named presets with aspect crops and exact sizes (card 4:3 and 16:10, social 1200 x 630), including device presets (`wide` full screen, `view` smaller view, `tablet`, `mobile`) as I asked; each preset may carry its own crop and focal point (art direction), while plain device sizing is served by the ladder plus `sizes`.
 - **FR-10** Crop around a focal point when a preset changes aspect ratio; the focal point is caller-supplied, with an automatic fallback (P2).
 - **FR-11** Resize in linear light with a configurable filter (Lanczos3 default), correct alpha (premultiplied), no ringing artefacts at hard edges beyond the filter's own.
 - **FR-12** For every lossy output, score it against the resized source with SSIMULACRA2 and search encoder quality until the score is at or above the target for its size class.
@@ -294,7 +294,7 @@ Copied from the portfolio's library specification standard, section 2, adapted w
 
 - The core (`--no-default-features`) has **zero dependencies**.
 - First-party crates (`crypt-io`, `compress-lib`) by published version, behind features.
-- **Codec engines are the recorded exception** (coordinator decision, 2026-12-12): each engine in section 7 sits behind its own optional feature, with its license and reason recorded. Nothing that is not a codec engine is taken from a third party: resizing, colour management, metrics, container parsing for images, metadata, watermarking, placeholders, hashes, the pipeline, config, the protocol and the store are ours.
+- **Codec engines are the recorded exception** (my decision, 2026-12-12): each engine in section 7 sits behind its own optional feature, with its license and reason recorded. Nothing that is not a codec engine is taken from a third party: resizing, colour management, metrics, container parsing for images, metadata, watermarking, placeholders, hashes, the pipeline, config, the protocol and the store are ours.
 - ffmpeg is never linked: it runs as a separate program, found at run time.
 - No async runtime (no tokio). The REPS clause requiring tokio is a known mistake, recorded as an exception.
 - Dev-dependencies (criterion, proptest, outage, the reference `ssimulacra2` crate as a test oracle) are allowed.
@@ -355,7 +355,7 @@ As in the standard (sections 2.11 to 2.15), unchanged: unit tests in every file,
 
 ### 6.4 Sizes
 
-Proposed defaults, all config, pending James's confirmation (O-11).
+Proposed defaults, all config, pending my confirmation (O-11).
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -366,7 +366,7 @@ Proposed defaults, all config, pending James's confirmation (O-11).
 | `image.presets.card` | 4:3, widths 320/480/768 | cropped around the focal point |
 | `image.presets.gallery` | widths 768 to 2560 | |
 | `image.presets.og` | 1200 x 630 JPEG | social share |
-| `image.presets.wide`, `view`, `tablet`, `mobile` | ladder subsets for each device class, optional crop and focal point per preset | James's device sizes (J12) |
+| `image.presets.wide`, `view`, `tablet`, `mobile` | ladder subsets for each device class, optional crop and focal point per preset | my device sizes (J12) |
 
 The boat site's design build uses a ladder of 480, 960, 1600, 2400 with 4:3 and 16:10 card crops; a product sets its own ladder in config, and the library default above is only a starting point.
 | `video.max_width`, `video.max_height` | 1920, 1080 by long edge | |
@@ -376,7 +376,7 @@ The boat site's design build uses a ladder of 480, 960, 1600, 2400 with 4:3 and 
 
 ## 7. Codec engines
 
-The coordinator's decision (2026-12-12): wrap proven engines for AV1/AVIF encode, HEIC decode, H.264/AV1 video and Opus audio, and write everything else ourselves. This section names each engine, why, its license and how it builds. Licenses were read from crates.io on 2026-12-12; versions are the current ones.
+My decision (2026-12-12): wrap proven engines for AV1/AVIF encode, HEIC decode, H.264/AV1 video and Opus audio, and write everything else ourselves. This section names each engine, why, its license and how it builds. Licenses were read from crates.io on 2026-12-12; versions are the current ones.
 
 ### 7.1 Engines
 
@@ -818,7 +818,7 @@ ffmpeg is started through the same launcher, so it gets the same limits. Gaps ar
 ### 12.2 Method
 
 - Harness in `bench-compare/` (not part of the crate), run in WSL Ubuntu on the reference box and on the AlmaLinux server: libvips (`vips` CLI and pyvips), sharp (Node), ImageMagick 7, ffmpeg 8 presets.
-- Corpus on `D:\media-forge\corpus`: the 51 licensed stock photos from the spike, real phone photos (HEIC, Display P3, rotated, Ultra HDR) and real boat footage once James supplies them, plus synthetic edge cases. Never committed.
+- Corpus on `D:\media-forge\corpus`: the 51 licensed stock photos from the spike, real phone photos (HEIC, Display P3, rotated, Ultra HDR) and real boat footage once I supply them, plus synthetic edge cases. Never committed.
 - Equal-quality comparison: every competitor output is scored with our SSIMULACRA2 and the reference tool; bytes are compared at matched scores by searching each tool's quality setting, not at matched quality numbers.
 - Hardware, OS, versions, thread counts and load noted with every table; numbers from a busy machine are labelled as such. Written up in `docs/PERFORMANCE.md` honestly, including where libvips or sharp win.
 
@@ -862,7 +862,7 @@ Images come first because the closed beta needs dealer photos. Each media milest
 | 0.7 | Hardening | extended fuzz campaigns, soak, sandbox depth on macOS, every threat test reviewed |
 | 0.8 | Alpha | used by `wasp-media` on the alpha install with real dealer uploads |
 | 0.9 | Beta and release candidates | API review against section 5.10, docs complete, freeze |
-| 1.0 | **Not in this plan's scope** | stop before 1.0; James decides |
+| 1.0 | **Not in this plan's scope** | stop before 1.0; my call |
 
 The beta needs 0.3 in use about a month from now. If 0.3 is not complete and tested, the beta waits; it does not get a partial pipeline.
 
@@ -870,7 +870,7 @@ The beta needs 0.3 in use about a month from now. If 0.3 is not complete and tes
 
 ## 16. Release routine
 
-As in the standard (section 3), with two changes James set for this crate: the repository stays private until he says otherwise, and **nothing is published to crates.io without his go**. Until then a version is finished, gated locally, pushed, CI green, tagged and released on GitHub (pre-release), and stops before `cargo publish`.
+As in the standard (section 3), with one change for this crate: **nothing is published to crates.io until I decide**. Until then a version is finished, gated locally, pushed, CI green, tagged and released on GitHub (pre-release), and stops before `cargo publish`.
 
 ---
 
@@ -884,19 +884,19 @@ A version is done when every item in its roadmap row is implemented, tested (uni
 
 | Id | Question | Needed by | Proposal |
 |---|---|---|---|
-| O-1 | crates.io publish: `wasp-media` must depend on a published version by portfolio rule | before WASP integration (0.8, or earlier for the beta) | publish 0.3 when it passes review, with James's go |
-| O-2 | Real test media: iPhone HEIC (P3, rotated, HDR), Android Ultra HDR JPEG, boat and water video from phones and drones | 0.3 (photos), 0.4 (video) | James supplies a small licensed set; kept on D: only |
+| O-1 | crates.io publish: `wasp-media` must depend on a published version by portfolio rule | before WASP integration (0.8, or earlier for the beta) | publish 0.3 when it passes review and I give the go |
+| O-2 | Real test media: iPhone HEIC (P3, rotated, HDR), Android Ultra HDR JPEG, boat and water video from phones and drones | 0.3 (photos), 0.4 (video) | I supply a small licensed set; kept on D: only |
 | O-3 | H.264 encoder on the server: x264 (GPL build, legal for our own servers) or OpenH264/hardware (LGPL) | 0.4 | x264 on servers, with the LGPL path documented and tested |
 | O-4 | Keep WebP in the default plan (AVIF has about 96.6% support) | 0.3 | keep: adds coverage for older Safari and some app views; config can drop it |
 | O-5 | Watermark defaults in the library itself | 0.3 | off by default; a product config turns it on per preset (see O-10) |
 | O-6 | `std::arch` SIMD in resize and metric if plain loops leave a measurable gap | 0.6 | decided: kernels in `src/sys/simd.rs` (D-047) |
 | O-7 | MSRV if an engine needs more than 1.85 | 0.1 | **answered:** 1.89, forced by `mozjpeg-rs` and `jxl` (D-020) |
-| O-8 | Repository visibility (the media plan says public like other WASP libraries; current instruction is private) | first release | private until James says otherwise |
+| O-8 | Repository visibility | first release | public since 2026-12-14 |
 | O-9 | HEVC tile decode through ffmpeg vs libde265 in the worker | 0.3 | ffmpeg first (already required for video); libde265 adapter as P2 |
-| O-10 | **James to confirm:** watermark design for the boat beta (logo or text, anchor, opacity, scale, tiling, which presets and video) | 0.3 | the library offers every option (8.7) with watermarks off by default; the product config picks |
-| O-11 | **James to confirm:** sizes and limits (largest delivered image 2560 px, master 4096 px, ladder widths, video 1080p top and 300 s, upload sizes 64 MiB image and 2 GiB video, photos per listing) | 0.3 | the values in 6.4 and 11.2 as config defaults until he answers |
-| O-12 | **James to confirm:** iPhone handling (HEIC and HEVC accepted and converted, Display P3 converted to sRGB, HDR tone-mapped to SDR, GPS always stripped from served files) | 0.3 | as written in 6.1, 6.2, 8.3 and 8.4 (GPS stripping is the coordinator's decision) |
-| O-13 | **James to confirm:** default formats (asked by the coordinator on 2026-12-11) | 0.3 | section 6 (AVIF, WebP, JPEG; H.264 + AV1; Opus + AAC) |
+| O-10 | **To confirm:** watermark design for the boat beta (logo or text, anchor, opacity, scale, tiling, which presets and video) | 0.3 | the library offers every option (8.7) with watermarks off by default; the product config picks |
+| O-11 | **To confirm:** sizes and limits (largest delivered image 2560 px, master 4096 px, ladder widths, video 1080p top and 300 s, upload sizes 64 MiB image and 2 GiB video, photos per listing) | 0.3 | the values in 6.4 and 11.2 as config defaults until I decide |
+| O-12 | **To confirm:** iPhone handling (HEIC and HEVC accepted and converted, Display P3 converted to sRGB, HDR tone-mapped to SDR, GPS always stripped from served files) | 0.3 | as written in 6.1, 6.2, 8.3 and 8.4 (GPS stripping is decided) |
+| O-13 | **To confirm:** default formats | 0.3 | section 6 (AVIF, WebP, JPEG; H.264 + AV1; Opus + AAC) |
 
 ---
 
@@ -918,9 +918,9 @@ A version is done when every item in its roadmap row is implemented, tested (uni
 
 | Id | Date | Decision | Reason |
 |---|---|---|---|
-| D-001 | 2026-12-12 | Name `media-forge` | `media-format` is taken on crates.io; fits the forge family (James) |
+| D-001 | 2026-12-12 | Name `media-forge` | `media-format` is taken on crates.io; fits the forge family |
 | D-002 | 2026-12-12 | Images first, then video, then audio | the closed beta needs dealer photos first |
-| D-003 | 2026-12-12 | Wrap codec engines behind optional features; write resizing, colour, metrics, metadata, watermarking, containers for images, placeholders, store, pipeline and config ourselves | our own AV1/HEVC/H.264 engines would take months and lose on quality; everything else is where our value and safety come from (coordinator) |
+| D-003 | 2026-12-12 | Wrap codec engines behind optional features; write resizing, colour, metrics, metadata, watermarking, containers for images, placeholders, store, pipeline and config ourselves | our own AV1/HEVC/H.264 engines would take months and lose on quality; everything else is where our value and safety come from |
 | D-004 | 2026-12-12 | One crate with feature-gated adapter modules, not a family of adapter crates | one version and one release to coordinate; features keep every engine optional; adapters can split out later behind re-exports without breaking the API |
 | D-005 | 2026-12-12 | Originals stored byte for byte under the SHA-256 of their bytes (64 lowercase hex); never modified | matches the WASP originals store (gateway-io) and the update-safety rule; derived files are caches that can be rebuilt |
 | D-006 | 2026-12-12 | Derived files named `<original key>/<preset>-<width>-<recipe tag>.<ext>`, with a BLAKE3 content id returned for integrity | names change whenever bytes could change (no manual preset versions to forget), immutable URLs, exact lazy rebuilds |
@@ -933,9 +933,9 @@ A version is done when every item in its roadmap row is implemented, tested (uni
 | D-013 | 2026-12-12 | Default outputs: AVIF, WebP, JPEG (PNG for alpha); video H.264 + AV1 MP4, CMAF over 60 s; audio Opus + AAC | browser and app reach with the smallest bytes; all config |
 | D-014 | 2026-12-12 | `deny(unsafe_code)` at the root; `unsafe` only in `sys/` and C-engine adapters | process limits and sandboxing need OS calls `std` lacks |
 | D-015 | 2026-12-12 | No tokio; service mode on std blocking I/O with bounded threads | portfolio rule; jobs are CPU-bound |
-| D-016 | 2026-12-12 | Repository private, no crates.io publish without James's go | James's instruction for this crate |
-| D-017 | 2026-12-12 | Device sizes (wide, view, tablet, mobile) are named presets over the responsive ladder, with optional per-preset crops | covers James's device variants without duplicating files the ladder already provides; art-directed crops stay possible |
-| D-018 | 2026-12-12 | The manifest carries URL paths from a config template | James wants a URL back when media is submitted; the path is known from the recipe before any CDN step |
+| D-016 | 2026-12-12 | No crates.io publish until I decide (repository public since 2026-12-14) | my rule for this crate |
+| D-017 | 2026-12-12 | Device sizes (wide, view, tablet, mobile) are named presets over the responsive ladder, with optional per-preset crops | covers my device variants without duplicating files the ladder already provides; art-directed crops stay possible |
+| D-018 | 2026-12-12 | The manifest carries URL paths from a config template | I want a URL back when media is submitted; the path is known from the recipe before any CDN step |
 | D-019 | 2026-12-12 | In WASP, the host owns storage: media-forge is called synchronously from wasp's job queue and returns outputs (bytes for images, files for video and audio) plus a manifest; `LocalStore` serves standalone use | gateway-io builds the originals store; one owner per store; the library stays blocking and runtime-free |
 | D-020 | 2026-12-12 | MSRV 1.89 | `mozjpeg-rs` 0.9 and `jxl` 0.8 require it; both are the chosen engines (section 7) and have no older equivalent with the same license and quality |
 | D-021 | 2026-12-12 | Where hard links are missing (FAT, some network mounts, `outage`'s simulated disk), a no-replace write checks for the name and then renames | two racing writers of one content-addressed name write the same bytes, so only the `Conflict` check is lost in that race; durability is unchanged and covered by the crash tests |
@@ -964,15 +964,14 @@ A version is done when every item in its roadmap row is implemented, tested (uni
 | D-044 | 2026-12-12 | Resize and colour conversion get faster only in ways that keep every output byte (8-bit to 16-bit by multiplying by 257, cached tables, RGB as four lanes, no alpha arithmetic without alpha, rounding without the library call, four outputs at once horizontally and blocks of 32 vertically, sums in the same order); `PIPELINE_VERSION` stays 1. No box shrink before the filter and no ladder widths made from other renditions | Non-encode stages went from 5.92x to 4.10x the spike pipeline on 12 stock photos. The box shrink (libvips's approach) made the ladder about 12% faster but scored mean 90.0, lowest 78.9 SSIMULACRA2 against the full filter at 1080 px; the cascade made it 24% faster but scored lowest 77.3 at 320 px against the direct result. The master pipeline exists for quality, so neither is worth its loss |
 | D-045 | 2026-12-12 | No shrink-on-load at 0.6 | JPEG decode is about a tenth of the non-encode time, and DCT scaling halves the size at least: a 26 megapixel photo (about 6000 px wide) would fall below the 4096 px master. It only helps sources over 8192 px on the long edge; it is reconsidered when the upload corpus shows how many there are |
 | D-046 | 2026-12-12 | Isolation workers stay one process per decode; no pool of reused workers | Measured on Windows: about 20 ms to start, limit and sandbox a worker, a fifth of a 26 megapixel decode, and only for formats decoded in a worker (AV1 by default). A reused worker would carry one user's file into the next user's decode, and a decoder fault that corrupts memory without crashing would persist; the boundary per decode is what D-035 bought. Linux start-up is measured with the reference box |
-| D-047 | 2026-12-12 | Resize gets `std::arch` kernels in `src/sys/simd.rs`: AVX2 (filter sums, and linear light to sRGB codes with table gathers) and NEON (filter sums), picked once per process by runtime detection, with the plain loops always present and forced by `MEDIA_FORGE_SIMD=off`. Every kernel gives the plain loop's bits: the same `f32` operations in the same order, multiplies and adds kept separate (no FMA). Every `unsafe` block has a SAFETY comment; property tests, an end-to-end test of every layout and filter, the `simd` fuzz target and miri on the plain loops check them; CI runs x86-64 and aarch64 (macOS) once its billing is fixed. Quality stays the default: 16-bit linear light. Section 12.1's image target is restated to at most 2.5x the spike at 0.6 and 1.5x by 1.0, single-threaded. Each ladder width is resized once and shared by its formats | Plain loops left the non-encode stages at 4.1x the spike; the kernels bring them to 2.4x, resize about 2x faster. The spike's speed comes from 8-bit gamma-space integer resizing, which the plan rejected for quality, and the two shortcuts measured (box shrink, cascade) lowered SSIMULACRA2 below the floor; James ranks quality above targets. Bit-exact kernels keep every derived name stable and let the plain loops serve as the specification. A `resize.fast` 8-bit path for thumbnails was considered and not built: it would need its own quality gate and a second resize path in the API |
+| D-047 | 2026-12-12 | Resize gets `std::arch` kernels in `src/sys/simd.rs`: AVX2 (filter sums, and linear light to sRGB codes with table gathers) and NEON (filter sums), picked once per process by runtime detection, with the plain loops always present and forced by `MEDIA_FORGE_SIMD=off`. Every kernel gives the plain loop's bits: the same `f32` operations in the same order, multiplies and adds kept separate (no FMA). Every `unsafe` block has a SAFETY comment; property tests, an end-to-end test of every layout and filter, the `simd` fuzz target and miri on the plain loops check them; CI runs x86-64 and aarch64 (macOS). Quality stays the default: 16-bit linear light. Section 12.1's image target is restated to at most 2.5x the spike at 0.6 and 1.5x by 1.0, single-threaded. Each ladder width is resized once and shared by its formats | Plain loops left the non-encode stages at 4.1x the spike; the kernels bring them to 2.4x, resize about 2x faster. The spike's speed comes from 8-bit gamma-space integer resizing, which the plan rejected for quality, and the two shortcuts measured (box shrink, cascade) lowered SSIMULACRA2 below the floor; I rank quality above targets. Bit-exact kernels keep every derived name stable and let the plain loops serve as the specification. A `resize.fast` 8-bit path for thumbnails was considered and not built: it would need its own quality gate and a second resize path in the API |
 | D-048 | 2026-12-12 | The service handshake gives forward secrecy: each side makes a fresh X25519 key per connection (crypt-io 1.12 `kex`, pure Rust), the server sends its public key in `Hello`, the client sends its own in `Auth` with the keyed BLAKE3 proof now over both public keys, and the frame keys come from crypt-io's HKDF-SHA256 over the X25519 result with the shared key as salt and context `media-forge service 2`. Protocol version 2 | Completes D-042's open point. The shared key still decides who may connect (the server reads nothing before the proof, and the client trusts nothing until a sealed frame opens), while a key leaked later no longer opens recorded traffic. The extra cost is about 45 microseconds a side per connection. Keeping the message flow kept the sans-IO protocol, its fuzz target and the attack tests; the hybrid with ML-KEM from SECURITY-SUITE comes when crypt-io offers it |
 
 ---
 
 ## 21. References
 
-- Coordinator plan: `_strategy/MEDIA-FORGE.md` (2026-12-12).
-- Boat architecture: `60-SOFTWARE-ARCHITECTURE.md` sections 3.1 to 3.4, 3.1a, 4.8; `research/05-media-cdn-tech.md`; `spikes/README.md`, `spikes/image/RESULTS.md`, `spikes/video/RESULTS.md`.
+- My media architecture notes and the image and video spikes (not public).
 - SSIMULACRA2 (Cloudinary, libjxl tools); butteraugli (libjxl); VMAF (Netflix).
 - ITU-R BS.1770-5; EBU R128, Tech 3341, Tech 3342.
 - ISO/IEC 23008-12 (HEIF); AV1 Image File Format (AVIF) 1.1; ISO/IEC 14496-12 (ISOBMFF); ITU-T H.273 (CICP).

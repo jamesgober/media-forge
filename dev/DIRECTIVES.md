@@ -44,7 +44,7 @@ media-forge turns uploaded images, video and audio into the files a site or app 
 7. Hot-path changes carry benchmarks; no regression over 5%.
 8. `README.md`, `docs/API.md` and `CHANGELOG.md` updated; `docs/release/vX.Y.Z.md` written before the tag.
 9. `PLAN.md` decision log updated for every design decision made during the work.
-10. No crates.io publish without James's go. Stop before 1.0.
+10. No crates.io publish until I decide. Stop before 1.0.
 
 ---
 

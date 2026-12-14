@@ -1,6 +1,6 @@
 # media-forge - Roadmap
 
-> Path from scaffold to the 0.9 series. Hard parts are front-loaded; each phase has hard exit criteria. 1.0 is out of scope until James decides.
+> Path from scaffold to the 0.9 series. Hard parts are front-loaded; each phase has hard exit criteria. 1.0 is out of scope until I decide.
 > Design and decisions: [`PLAN.md`](./PLAN.md).
 >
 > **Anti-deferral rule:** no listed hard task moves to a later phase unless this file records the move and the reason.
@@ -20,7 +20,7 @@ Exit: `docs/API.md` written for images, video and audio and approved; core types
 - [x] Sniff and header probe for every image format; frames. (The row arena moves to 0.3 with the resampler that uses it.)
 - [x] Store trait and local content-addressed store; crash-safe writes tested with `outage` at every crash point.
 - [x] Content id and recipe id (crypt-io BLAKE3, SHA-256 for originals).
-- [ ] Open decisions O-1, O-2, O-4, O-5 and James's O-10 to O-13 answered (O-7 answered: MSRV 1.89, D-020).
+- [ ] Open decisions O-1, O-2, O-4, O-5 and my O-10 to O-13 answered (O-7 answered: MSRV 1.89, D-020).
 
 ## v0.3.0 - Images (the beta set)
 Exit: dealer photos from any phone or camera produce the full delivery set, scored, stripped, watermarked when configured, content-addressed; every decoder entry fuzzed; first benchmark pass against libvips and sharp.
