@@ -672,8 +672,11 @@ mod service {
 
     /// True when the server has closed the connection (within 5 s).
     fn closed(s: &mut TcpStream) -> bool {
-        s.set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
+        // macOS refuses socket options (EINVAL) on a connection the peer
+        // has already reset: closed before we could even look.
+        if s.set_read_timeout(Some(Duration::from_secs(5))).is_err() {
+            return true;
+        }
         let mut b = [0u8; 64];
         loop {
             match s.read(&mut b) {

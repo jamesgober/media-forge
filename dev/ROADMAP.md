@@ -73,7 +73,7 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 - [ ] Full comparison against libvips, sharp, ImageMagick and ffmpeg presets at equal perceptual quality; `docs/PERFORMANCE.md`.
   - Harness `bench-compare/`; spike pipeline and SSIMULACRA2 measured; resize faster with the same bytes (D-044, D-047); non-encode stages 2.4x the spike, target restated (D-047).
   - libvips, sharp, ImageMagick, real uploads, video footage and the reference box still to come.
-- [ ] Shrink-on-load and SIMD decisions (O-6) made from measurements.
+- [x] Shrink-on-load and SIMD decisions (O-6) made from measurements.
   - Shrink-on-load: not at 0.6 (D-045). Worker reuse: no (D-046). SIMD: kernels in `src/sys` (D-047).
 
 ## v0.7.0 - Hardening

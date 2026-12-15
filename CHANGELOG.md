@@ -11,6 +11,14 @@
 
 ## [Unreleased]
 
+---
+
+## [0.5.0] - 2026-12-15
+
+Images, video, audio and service mode: the feature set for the beta.
+Comparisons against libvips, sharp and ImageMagick, and tests on real
+phone uploads and footage, are still to come.
+
 ### Added
 - The image pipeline: `image::process` and `image::convert` (Tier 1) and
   `Forge` (Tier 2) with `ingest`, `ingest_declared`, `ingest_keyed`,
@@ -272,6 +280,19 @@
   eager job resizes each width once for all its formats
   (`docs/PERFORMANCE.md`).
 
+### Fixed
+
+- ffmpeg builds that print their filter list without a separator line
+  (Ubuntu's 8.0) were read as having no filters at all.
+- AV1 renditions failed on ffmpeg builds without SVT-AV1: libaom now gets
+  a bitrate with its rate cap and runs constrained quality.
+- Without libvmaf, per-title search scored HDR renditions against frames
+  that skipped the 4:2:0 conversion, which held them far below target;
+  frames are now compared with exactly what the encoder received.
+- Isolated decodes failed on macOS, which refuses an address-space limit;
+  the parent now stops a worker whose memory passes the budget (D-049).
+- Engine errors carry the last four lines ffmpeg wrote, not only the last.
+
 ---
 
 ## [0.1.0] - 2026-12-12
@@ -287,5 +308,6 @@ The scaffold and the plan. No functional code yet.
   API tiers, threats, performance targets, roadmap, open decisions, decision
   log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/media-forge/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jamesgober/media-forge/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/jamesgober/media-forge/compare/v0.1.0...v0.5.0
 [0.1.0]: https://github.com/jamesgober/media-forge/releases/tag/v0.1.0
