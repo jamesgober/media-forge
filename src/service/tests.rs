@@ -615,3 +615,77 @@ fn test_unusable_public_keys_are_refused() {
     let own = e.public();
     assert!(e.finish(&key, &own).is_err());
 }
+
+/// What a job costs over the service against the same job in process, on
+/// loopback: run on demand (`cargo test --release --features service --lib
+/// service::tests::test_service_overhead -- --ignored --nocapture`) for
+/// docs/PERFORMANCE.md.
+#[cfg(feature = "jpeg")]
+#[test]
+#[ignore = "timing, run on demand"]
+#[allow(clippy::print_stdout)] // The measurement is the output.
+fn test_service_overhead() {
+    let server = serve(Forge::new(config()).unwrap());
+    let client = Client::tcp(server.addr().unwrap(), key()).unwrap();
+    let local = Forge::new(config()).unwrap();
+    let bytes = photo();
+    let request = ImageRequest::default();
+    let time = |f: &mut dyn FnMut()| {
+        let mut t: Vec<Duration> = (0..200)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                f();
+                t.elapsed()
+            })
+            .collect();
+        t.sort();
+        t[t.len() / 2]
+    };
+    let mut out = 0;
+    let remote = time(&mut || {
+        let r = client.process_image(&bytes, &request).unwrap();
+        out = r.files.iter().map(|f| f.bytes.len()).sum();
+    });
+    let inproc = time(&mut || {
+        local.process_image(&bytes, &request).unwrap();
+    });
+    let exchange = time(&mut || {
+        let s = Exchange::new(Side::Server).unwrap();
+        let c = Exchange::new(Side::Client).unwrap();
+        let (sp, cp) = (s.public(), c.public());
+        s.finish(&key(), &cp).unwrap();
+        c.finish(&key(), &sp).unwrap();
+    });
+    let addr = server.addr().unwrap();
+    let handshake = time(&mut || {
+        let s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        let mut c = Conn {
+            stream: Stream::Tcp(s),
+            side: Side::Client,
+            session: None,
+        };
+        let Message::Hello { public: sn, .. } = c.recv().unwrap() else {
+            panic!("hello")
+        };
+        let e = Exchange::new(Side::Client).unwrap();
+        let cn = e.public();
+        c.send(&Message::Auth {
+            version: VERSION,
+            public: cn,
+            tag: key().auth_tag(&sn, &cn),
+        })
+        .unwrap();
+        c.session = Some(e.finish(&key(), &sn).unwrap());
+    });
+    println!(
+        "service overhead (median of 200): {:.3} ms over loopback, {:.3} ms in process, {:.3} ms more; X25519 both sides {:.3} ms; connect, hello and auth {:.3} ms; {} bytes in, {out} bytes out",
+        remote.as_secs_f64() * 1e3,
+        inproc.as_secs_f64() * 1e3,
+        (remote.as_secs_f64() - inproc.as_secs_f64()) * 1e3,
+        exchange.as_secs_f64() * 1e3,
+        handshake.as_secs_f64() * 1e3,
+        bytes.len()
+    );
+    server.stop().unwrap();
+}

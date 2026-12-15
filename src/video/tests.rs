@@ -272,6 +272,16 @@ fn test_process_rotated_hdr_clip() {
         },
     ];
     let out_dir = dir.join("out");
+    let caps = Ffmpeg::find(None).unwrap().capabilities().unwrap().clone();
+    if !(caps.has_filter("zscale") && caps.has_filter("tonemap")) {
+        // A build without zimg (Homebrew's, for one) refuses HDR sources
+        // by name instead of delivering them untone-mapped.
+        let e = process_with(&config, &src, &out_dir).unwrap_err();
+        assert_eq!(e.code(), "engine.missing");
+        assert!(e.to_string().contains("zscale"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     let out = process_with(&config, &src, &out_dir).expect("process");
     let got: Vec<_> = out
         .renditions

@@ -532,13 +532,14 @@ pub fn bench_stages(bytes: &[u8], config: &Config) -> Result<Stages> {
     render::stages(&original, config)
 }
 
-/// The whole eager job under `config` (decode, every rendition encoded and
-/// searched to its target), for throughput measurements. Benchmarks only.
+/// The whole job under `config` (decode, every rendition encoded and
+/// searched to its target; the deferred ones too when `eager`), for
+/// throughput measurements. Benchmarks only.
 #[doc(hidden)]
-pub fn bench_process(bytes: &[u8], config: &Config) -> Result<ImageOutput> {
+pub fn bench_process(bytes: &[u8], config: &Config, eager: bool) -> Result<ImageOutput> {
     let original = Original::new(bytes, &config.limits)?;
     let request = Request {
-        eager: true,
+        eager,
         ..Request::default()
     };
     run(config, &BTreeMap::new(), &original, &request)

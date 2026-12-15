@@ -9,6 +9,71 @@ use std::time::{Duration, Instant};
 use media_forge::codec::Pixels;
 use media_forge::{Config, Frame, Layout};
 
+/// Counts heap bytes in use, for `--memory`. Two relaxed atomics per
+/// allocation; nothing else in the harness allocates in its timed loops.
+mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub struct Counting;
+    static NOW: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    // SAFETY: every call is passed to the system allocator unchanged; only
+    // the counters are added.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            // SAFETY: the caller's contract is passed on.
+            let p = unsafe { System.alloc(l) };
+            if !p.is_null() {
+                grew(l.size());
+            }
+            p
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            // SAFETY: as above.
+            let p = unsafe { System.alloc_zeroed(l) };
+            if !p.is_null() {
+                grew(l.size());
+            }
+            p
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            // SAFETY: as above.
+            unsafe { System.dealloc(p, l) };
+            NOW.fetch_sub(l.size(), Ordering::Relaxed);
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+            // SAFETY: as above.
+            let q = unsafe { System.realloc(p, l, size) };
+            if !q.is_null() {
+                NOW.fetch_sub(l.size(), Ordering::Relaxed);
+                grew(size);
+            }
+            q
+        }
+    }
+
+    fn grew(n: usize) {
+        let now = NOW.fetch_add(n, Ordering::Relaxed) + n;
+        PEAK.fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// Bytes in use now; the peak starts again from here.
+    pub fn reset() -> usize {
+        let now = NOW.load(Ordering::Relaxed);
+        PEAK.store(now, Ordering::Relaxed);
+        now
+    }
+
+    pub fn peak() -> usize {
+        PEAK.load(Ordering::Relaxed)
+    }
+}
+
+#[global_allocator]
+static HEAP: heap::Counting = heap::Counting;
+
 /// The spike's ladder (section 2 of its results).
 const WIDTHS: [u32; 7] = [320, 480, 768, 1080, 1440, 1920, 2560];
 const RUNS: usize = 3;
@@ -27,7 +92,14 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "--throughput") {
         let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
         let threads = args.get(3).and_then(|t| t.parse().ok());
-        throughput(&corpus(&dir, 12), threads);
+        let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(12);
+        throughput(&corpus(&dir, n), threads);
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--memory") {
+        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(51);
+        memory(&corpus(&dir, n));
         return;
     }
     if args.get(1).is_some_and(|a| a == "--metric") {
@@ -662,9 +734,17 @@ fn throughput(files: &[PathBuf], threads: Option<usize>) {
     });
     let mut jpeg = Config::default();
     jpeg.image.formats = vec![media_forge::Format::Jpeg];
-    let full = run(&|b| {
-        std::hint::black_box(media_forge::image::bench_process(b, &jpeg).expect("process"));
-    });
+    jpeg.image.deferred.clear();
+    let job = |config: &Config, eager: bool| {
+        run(&|b| {
+            std::hint::black_box(
+                media_forge::image::bench_process(b, config, eager).expect("process"),
+            );
+        })
+    };
+    let jpeg_only = job(&jpeg, true);
+    let deferred = job(&config, false);
+    let full = job(&config, true);
     println!(
         "## Throughput, {threads} threads, {jobs} images ({} files, {REPEAT} times each)
 ",
@@ -676,10 +756,83 @@ fn throughput(files: &[PathBuf], threads: Option<usize>) {
         ("non-encode stages, media-forge", ours),
         ("non-encode stages, spike", spike),
         (
-            "whole eager job, JPEG ladder of 7 widths searched to target",
-            full,
+            "whole job, JPEG ladder of 7 widths searched to target",
+            jpeg_only,
         ),
+        (
+            "whole job, default ladder (AVIF, WebP, JPEG), AVIF 1440 and up deferred",
+            deferred,
+        ),
+        ("whole job, default ladder, nothing deferred", full),
     ] {
         println!("| {name} | {:.1} | {:.0} |", d.as_secs_f64(), per_hour(d));
     }
+}
+
+/// Peak heap per whole job against the 8-bit decoded size of the input,
+/// and quality-search probes per output, one job at a time.
+fn memory(files: &[PathBuf]) {
+    let config = Config::default();
+    let mut ratios = Vec::new();
+    let mut peaks = Vec::new();
+    let mut times = Vec::new();
+    let mut probes: std::collections::BTreeMap<String, (u64, u64, u64)> = Default::default();
+    for f in files {
+        let bytes = std::fs::read(f).expect("read");
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .expect("format")
+            .into_dimensions()
+            .expect("dimensions");
+        let decoded = u64::from(w) * u64::from(h) * 3;
+        let base = heap::reset();
+        let t = Instant::now();
+        let out = media_forge::image::bench_process(&bytes, &config, true).expect("process");
+        times.push(t.elapsed());
+        let peak = (heap::peak() - base) as u64;
+        peaks.push(peak);
+        ratios.push(peak as f64 / decoded as f64);
+        for r in &out.renditions {
+            let e = probes.entry(format!("{:?}", r.format)).or_default();
+            e.0 += 1;
+            e.1 += u64::from(r.probes);
+            e.2 += u64::from(r.target_met);
+        }
+    }
+    let n = ratios.len() as f64;
+    let mb = |b: u64| b as f64 / 1_048_576.0;
+    println!(
+        "## Peak heap per whole job, {} files, default ladder, nothing deferred, one at a time\n",
+        files.len()
+    );
+    println!("| measure | mean | highest |");
+    println!("|---|---|---|");
+    println!(
+        "| peak heap, MiB | {:.0} | {:.0} |",
+        peaks.iter().map(|&p| mb(p)).sum::<f64>() / n,
+        mb(*peaks.iter().max().unwrap_or(&0))
+    );
+    println!(
+        "| against the 8-bit decoded input | {:.2}x | {:.2}x |",
+        ratios.iter().sum::<f64>() / n,
+        ratios.iter().copied().fold(0.0, f64::max)
+    );
+    println!(
+        "| seconds per job | {:.2} | {:.2} |\n",
+        times.iter().map(Duration::as_secs_f64).sum::<f64>() / n,
+        times.iter().map(Duration::as_secs_f64).fold(0.0, f64::max)
+    );
+    println!("| format | outputs | probes per output | at or above target |");
+    println!("|---|---|---|---|");
+    let mut all = (0, 0, 0);
+    for (name, (k, p, met)) in &probes {
+        println!("| {name} | {k} | {:.2} | {met} |", *p as f64 / *k as f64);
+        all = (all.0 + k, all.1 + p, all.2 + met);
+    }
+    println!(
+        "| all | {} | {:.2} | {} |",
+        all.0,
+        all.1 as f64 / all.0.max(1) as f64,
+        all.2
+    );
 }

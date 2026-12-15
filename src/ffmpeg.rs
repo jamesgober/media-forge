@@ -87,12 +87,23 @@ impl Capabilities {
     }
 
     /// Names from `-encoders` or `-filters` output: the second word of each
-    /// line after the `------` separator.
+    /// entry line. An entry starts with a column of flags (letters, dots
+    /// and `|`) followed by the name and a description; the legend lines
+    /// above the list have `=` as their second word, and some builds print
+    /// a `------` line between legend and list while others do not.
     fn names(text: &str) -> BTreeSet<String> {
         text.lines()
-            .skip_while(|l| !l.trim_start().starts_with("------"))
-            .skip(1)
-            .filter_map(|l| l.split_whitespace().nth(1))
+            .filter_map(|l| {
+                let mut words = l.split_whitespace();
+                let flags = words.next()?;
+                let name = words.next()?;
+                words.next()?;
+                let is_flags = flags.len() <= 8
+                    && flags
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b == b'.' || b == b'|');
+                (is_flags && name != "=").then_some(name)
+            })
             .filter(|n| n.len() <= 64 && n.bytes().all(|b| b.is_ascii_graphic()))
             .map(str::to_string)
             .collect()
@@ -662,14 +673,25 @@ pub(crate) fn run_streaming(
     }
     let err = err_rx.recv_timeout(GRACE).unwrap_or_default();
     if !status.success() {
-        let text = String::from_utf8_lossy(&err);
-        let last = text.lines().last().unwrap_or("").trim().to_string();
+        let last = last_lines(&String::from_utf8_lossy(&err));
         return Err(Error::engine(
             engine,
             format!("exited with {status}: {last}"),
         ));
     }
     Ok(())
+}
+
+/// The last few non-empty stderr lines, joined: often the line that
+/// explains a failure comes just before ffmpeg's closing summary.
+fn last_lines(text: &str) -> String {
+    const KEEP: usize = 4;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(KEEP)..].join(" | ")
 }
 
 /// Largest piece of stdout handed to a reader at once.
@@ -771,8 +793,7 @@ pub(crate) fn run_reading(
     drop(contained);
     let err = err_rx.recv_timeout(GRACE).unwrap_or_default();
     if !status.success() {
-        let text = String::from_utf8_lossy(&err);
-        let last = text.lines().last().unwrap_or("").trim().to_string();
+        let last = last_lines(&String::from_utf8_lossy(&err));
         return Err(Error::engine(
             engine,
             format!("exited with {status}: {last}"),
@@ -899,8 +920,7 @@ pub(crate) fn run_limited(
         return Err(Error::engine(engine, "produced more output than expected"));
     }
     if !status.success() {
-        let text = String::from_utf8_lossy(&err);
-        let last = text.lines().last().unwrap_or("").trim().to_string();
+        let last = last_lines(&String::from_utf8_lossy(&err));
         return Err(Error::engine(
             engine,
             format!("exited with {status}: {last}"),
@@ -932,6 +952,31 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("encoder aac"), "{text}");
+    }
+
+    #[test]
+    fn test_capability_lists_parse_without_a_separator() {
+        // Some builds print the legend straight above the list.
+        let filters = "Filters:\n  T.. = Timeline support\n  .S. = Slice threading\n  \
+            A = Audio input/output\n  | = Source or sink filter\n \
+            .. abench            A->A       Benchmark part of a filtergraph.\n \
+            TSC scale            V->V       Scale the input video size.\n \
+            .. volume            A->A       Change input volume.\n \
+            .. anullsrc          |->A       Null audio source.\n";
+        let names = Capabilities::names(filters);
+        let want = ["abench", "anullsrc", "scale", "volume"];
+        assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), want);
+        let encoders = "Encoders:\n V..... = Video\n A..... = Audio\n \
+            V....D libx264              H.264 / AVC\n A....D aac                  AAC\n";
+        let names = Capabilities::names(encoders);
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[test]
+    fn test_errors_keep_the_last_stderr_lines() {
+        assert_eq!(last_lines(""), "");
+        assert_eq!(last_lines("one\n\n two \n"), "one | two");
+        assert_eq!(last_lines("a\nb\nc\nd\ne\n"), "b | c | d | e");
     }
 
     #[test]

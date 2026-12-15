@@ -32,7 +32,15 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
   size (D-032).
 - `-- --cascade <folder>`: each ladder width made from a larger rendition
   instead of the master; time, and SSIMULACRA2 against the direct result.
-- `-- --throughput <folder> [threads]`: images per hour with every thread
-  busy (default: one per logical core), for the non-encode stages (ours
-  and the spike's) and for the whole eager job with a JPEG ladder. Each
-  thread holds one 26 megapixel job, about a gigabyte at its peak.
+- `-- --throughput <folder> [threads] [files]`: images per hour with
+  every thread busy (default: one per logical core, 12 files), each file
+  four times: the non-encode stages (ours and the spike's), and whole jobs
+  with a JPEG ladder, the default ladder with large AVIF deferred, and the
+  default ladder with nothing deferred. Each thread holds one job, about a
+  gigabyte at its peak for 26 megapixels.
+- `-- --memory <folder> [files]`: peak heap of each whole job (default
+  ladder, nothing deferred) against the input's 8-bit decoded size, and
+  quality-search probes per output, one job at a time (default 51 files).
+
+AVIF is built without rav1e's assembly here (`avif-asm` needs NASM), so
+AVIF times are slower than a production build's.
