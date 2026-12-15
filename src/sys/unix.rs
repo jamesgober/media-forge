@@ -73,6 +73,10 @@ fn set(resource: i32, value: u64) -> io::Result<()> {
 
 /// Address space, CPU seconds (rounded up), no file writes, no core dumps.
 /// An error names the limit the system refused.
+///
+/// macOS refuses any address-space limit below what a process has already
+/// reserved, which on Apple silicon is more than any useful budget: there
+/// the parent watches the worker's memory instead (`footprint`, D-049).
 pub(super) fn limit_this_process(memory: u64, cpu_ms: u64) -> io::Result<()> {
     let named = |name: &str, r: io::Result<()>| {
         r.map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))
@@ -80,7 +84,44 @@ pub(super) fn limit_this_process(memory: u64, cpu_ms: u64) -> io::Result<()> {
     named("core size", set(RLIMIT_CORE, 0))?;
     named("file size", set(RLIMIT_FSIZE, 0))?;
     named("CPU time", set(RLIMIT_CPU, cpu_ms.div_ceil(1000).max(1)))?;
+    if cfg!(target_os = "macos") {
+        let _ = memory;
+        return Ok(());
+    }
     named("address space", set(RLIMIT_AS, memory))
+}
+
+/// The physical footprint of process `pid` in bytes (what Activity Monitor
+/// shows as its memory), or `None` when it cannot be read (the process has
+/// gone).
+#[cfg(target_os = "macos")]
+pub(super) fn footprint(pid: u32) -> Option<u64> {
+    /// `struct rusage_info_v0` from `<sys/resource.h>`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct RusageInfoV0 {
+        uuid: [u8; 16],
+        user_time: u64,
+        system_time: u64,
+        pkg_idle_wkups: u64,
+        interrupt_wkups: u64,
+        pageins: u64,
+        wired_size: u64,
+        resident_size: u64,
+        phys_footprint: u64,
+        proc_start_abstime: u64,
+        proc_exit_abstime: u64,
+    }
+    const RUSAGE_INFO_V0: i32 = 0;
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV0) -> i32;
+    }
+    let pid = i32::try_from(pid).ok()?;
+    let mut info = RusageInfoV0::default();
+    // SAFETY: `info` is a `rusage_info_v0`, the flavor asked for, and
+    // outlives the call; the kernel only writes into it.
+    let r = unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V0, &raw mut info) };
+    (r == 0).then_some(info.phys_footprint)
 }
 
 /// Start the child in its own process group, with these limits applied
@@ -102,7 +143,10 @@ pub(super) fn prepare(
         if let Some(t) = cpu_ms {
             set(RLIMIT_CPU, t.div_ceil(1000).max(1))?;
         }
-        if let Some(m) = memory {
+        // macOS cannot take one (see `limit_this_process`).
+        if let Some(m) = memory
+            && !cfg!(target_os = "macos")
+        {
             set(RLIMIT_AS, m)?;
         }
         Ok(())

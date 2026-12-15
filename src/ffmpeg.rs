@@ -658,6 +658,15 @@ pub(crate) fn run_streaming(
                 return Err(Error::engine(engine, format!("wait: {e}")));
             }
         }
+        if contained.over_memory() {
+            contained.kill();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::engine(
+                engine,
+                "used more memory than its limit and was stopped",
+            ));
+        }
         if Instant::now() >= deadline {
             contained.kill();
             let _ = child.kill();
@@ -894,6 +903,15 @@ pub(crate) fn run_limited(
                 let _ = child.kill();
                 return Err(Error::engine(engine, format!("wait: {e}")));
             }
+        }
+        if contained.over_memory() {
+            contained.kill();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::engine(
+                engine,
+                "used more memory than its limit and was stopped",
+            ));
         }
         if Instant::now() >= deadline {
             contained.kill();

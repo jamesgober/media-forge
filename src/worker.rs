@@ -261,7 +261,13 @@ fn exchange(program: &Path, request: &[u8], limits: &Limits) -> Result<Vec<u8>> 
     cmd.arg(FLAG).env(ENV, "1");
     let max_out = max_reply(limits);
     let timeout = Duration::from_millis(limits.image_time_ms.max(1));
-    crate::ffmpeg::run_process("worker", cmd, request, max_out, timeout).map_err(|e| {
+    // The worker limits itself; where it cannot bound its memory (macOS),
+    // this side stops it past the same budget.
+    let child = crate::sys::ChildLimits {
+        watch_memory: Some(os_limits(limits).0),
+        ..crate::sys::ChildLimits::default()
+    };
+    crate::ffmpeg::run_limited("worker", cmd, request, max_out, timeout, &child).map_err(|e| {
         Error::Isolation {
             detail: e.to_string(),
         }

@@ -145,4 +145,7 @@ before reading input (see `docs/API.md`, section 10).
   runs unsandboxed by surprise.
 - **Windows**: mitigation policies need Windows 10 or Server 2016 or
   newer.
-- **macOS**: resource limits only, until the sandbox profile (P2).
+- **macOS**: CPU, file and core limits in the worker. macOS refuses an
+  address-space limit, so the parent checks the worker's physical memory
+  every few milliseconds and stops it past `limits.job_memory` plus
+  1 GiB. No sandbox profile yet (P2); deploy on Linux for the full set.

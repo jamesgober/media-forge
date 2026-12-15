@@ -62,6 +62,11 @@ pub(crate) struct ChildLimits {
     /// Largest file the process may write (Unix only; Windows has no such
     /// limit and the caller checks output sizes itself).
     pub(crate) file_bytes: Option<u64>,
+    /// Physical memory above which the parent stops the child, checked
+    /// while it waits: on macOS, where no address-space limit can be set
+    /// (D-049). Elsewhere the operating-system limit holds and this is not
+    /// read.
+    pub(crate) watch_memory: Option<u64>,
 }
 
 /// Set up a command before it is spawned. Unix: a new process group and
@@ -84,9 +89,25 @@ pub(crate) struct Contained {
     job: windows::Job,
     #[cfg(all(unix, target_pointer_width = "64"))]
     group: u32,
+    #[cfg(target_os = "macos")]
+    watch_memory: Option<u64>,
 }
 
 impl Contained {
+    /// True when the child uses more memory than `watch_memory` (macOS
+    /// only; elsewhere the operating system enforces the limit).
+    pub(crate) fn over_memory(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.watch_memory
+                .is_some_and(|limit| unix::footprint(self.group).is_some_and(|f| f > limit))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     /// Stop the child and every process it started.
     pub(crate) fn kill(&self) {
         #[cfg(windows)]
@@ -122,7 +143,11 @@ pub(crate) fn contain_child(
     #[cfg(all(unix, target_pointer_width = "64"))]
     {
         let _ = limits;
-        Ok(Contained { group: child.id() })
+        Ok(Contained {
+            group: child.id(),
+            #[cfg(target_os = "macos")]
+            watch_memory: limits.watch_memory,
+        })
     }
     #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
     {
