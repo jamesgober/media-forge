@@ -177,6 +177,11 @@ pub(crate) fn rendition_args(
                 }
                 push("-crf");
                 push(&o.av1_crf.to_string());
+                // libaom takes the rate cap below only with a bitrate,
+                // which with a CRF makes it constrained quality: the CRF,
+                // capped at the rung's rate, as SVT-AV1 does.
+                push("-b:v");
+                push(&format!("{}k", r.max_kbps));
             }
             _ => {
                 for s in ["-c:v", "libsvtav1", "-preset", "7", "-pix_fmt", "yuv420p"] {

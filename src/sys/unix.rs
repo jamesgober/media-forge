@@ -72,11 +72,15 @@ fn set(resource: i32, value: u64) -> io::Result<()> {
 }
 
 /// Address space, CPU seconds (rounded up), no file writes, no core dumps.
+/// An error names the limit the system refused.
 pub(super) fn limit_this_process(memory: u64, cpu_ms: u64) -> io::Result<()> {
-    set(RLIMIT_CORE, 0)?;
-    set(RLIMIT_FSIZE, 0)?;
-    set(RLIMIT_CPU, cpu_ms.div_ceil(1000).max(1))?;
-    set(RLIMIT_AS, memory)
+    let named = |name: &str, r: io::Result<()>| {
+        r.map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))
+    };
+    named("core size", set(RLIMIT_CORE, 0))?;
+    named("file size", set(RLIMIT_FSIZE, 0))?;
+    named("CPU time", set(RLIMIT_CPU, cpu_ms.div_ceil(1000).max(1)))?;
+    named("address space", set(RLIMIT_AS, memory))
 }
 
 /// Start the child in its own process group, with these limits applied

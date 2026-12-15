@@ -220,7 +220,7 @@ impl Searcher<'_> {
     }
 
     /// SSIMULACRA2 of frames every 2 s of `probe` against the same frames
-    /// of the source segment.
+    /// of the source segment as the encoder received them.
     fn ssimulacra2(
         &self,
         probe: &Path,
@@ -259,10 +259,17 @@ impl Searcher<'_> {
                 .capture(&a, frame * count, self.left()?, &ChildLimits::default())
         };
         let distorted = grab(probe, None, format!("{every},scale={w}:{h},format=rgb24"))?;
+        // The reference is what the encoder is given: the rendition's own
+        // filter, 4:2:0 included, then RGB. Converting straight to RGB would
+        // count the chroma subsampling (after tone mapping, a large loss on
+        // saturated edges) against the encoder.
         let reference = grab(
             &self.input,
             Some(start),
-            format!("{every},{}", frame_filter(w, h, self.hdr, "rgb24")),
+            format!(
+                "{every},{},format=rgb24",
+                frame_filter(w, h, self.hdr, "yuv420p")
+            ),
         )?;
         let n = (distorted.len() / frame).min(reference.len() / frame);
         if n == 0 {

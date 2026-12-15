@@ -126,11 +126,70 @@ fn test_arguments_are_typed_and_strip_metadata() {
     );
     let s: Vec<String> = s.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     assert!(s.iter().any(|a| a == "libaom-av1") && s.iter().any(|a| a == "-an"));
+    let cap = format!("{}k", r.max_kbps);
+    assert!(s.windows(2).any(|w| w[0] == "-b:v" && w[1] == cap));
     assert!(video_filter(640, 360, (1, 1), true).starts_with("zscale=t=linear"));
     assert_eq!(
         video_filter(854, 480, (1280, 1281), false),
         "scale=854:480:flags=lanczos,setsar=r=1280/1281:max=100000,format=yuv420p"
     );
+}
+
+#[test]
+fn test_each_av1_encoder_accepts_the_arguments() {
+    // Arguments a real build refuses only show at run time: encode a short
+    // clip with every AV1 encoder this ffmpeg has.
+    if !ffmpeg_ok() {
+        return;
+    }
+    let caps = Ffmpeg::find(None).unwrap().capabilities().unwrap().clone();
+    let dir = std::env::temp_dir().join(format!("mf-av1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.mp4");
+    let o = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30"])
+        .args(["-t", "0.5", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r = plan_ladder((1920, 1080), &VideoConfig::default())
+        .into_iter()
+        .find(|r| r.codec == VideoCodec::Av1)
+        .expect("an AV1 rung");
+    for (name, av1) in [
+        ("libsvtav1", Av1Encoder::Svt),
+        ("libaom-av1", Av1Encoder::Aom),
+    ] {
+        if !caps.has_encoder(name) {
+            continue;
+        }
+        let out = dir.join(format!("{name}.mp4"));
+        let args = rendition_args(
+            &src,
+            &out,
+            &r,
+            &Options {
+                audio_kbps: None,
+                ..Options::default()
+            },
+            &Encoders { av1: Some(av1) },
+            None,
+        );
+        let o = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(std::fs::metadata(&out).unwrap().len() > 0, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -688,5 +747,64 @@ fn test_per_title_ssimulacra2_search() {
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     assert_eq!(left, ["src.mp4"], "probe files removed");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn test_per_title_ssimulacra2_search_on_hdr() {
+    // Builds without libvmaf score HDR sources against frames tone-mapped
+    // the way the renditions are: with room, the target is reached.
+    if !ffmpeg_ok() {
+        return;
+    }
+    let ff = Ffmpeg::find(None).unwrap();
+    let caps = ff.capabilities().unwrap();
+    if !(caps.has_filter("zscale") && caps.has_filter("tonemap")) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mf-video-ssim2-hdr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.mov");
+    let o = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=3",
+        ])
+        .args([
+            "-vf",
+            "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
+        ])
+        .args(["-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p10le"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let s = super::search::Searcher {
+        ffmpeg: &ff,
+        input: std::path::absolute(&src).unwrap(),
+        dir: std::path::absolute(&dir).unwrap(),
+        metric: super::search::Metric::Ssimulacra2,
+        hdr: true,
+        windows: super::search::windows(3_000),
+        deadline: Instant::now() + Duration::from_secs(120),
+    };
+    let mut config = Config::default();
+    config.video.ladder = vec![Rung {
+        height: 180,
+        h264_kbps: 4_000,
+    }];
+    let r = plan_ladder((320, 180), &config.video)[0];
+    let options = Options {
+        hdr_to_sdr: true,
+        audio_kbps: None,
+        ..Options::default()
+    };
+    let (_, q) = s
+        .find(&config, &r, &options, &Encoders { av1: None })
+        .unwrap();
+    assert!(q.met && q.score >= q.target, "{q:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
