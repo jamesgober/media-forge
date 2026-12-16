@@ -11,6 +11,16 @@
 
 ## [Unreleased]
 
+### Fixed
+- Image jobs now stop at `limits.image_time_ms` with `limit.time`. The
+  limit was applied to isolated decodes only; it is now checked between
+  the steps of every job (each resize and each encode of the quality
+  search), so a job can overrun by at most one step.
+
+### Documentation
+- `docs/SECURITY.md`: each threat, its defence and the test that shows
+  it, isolation per OS, and the known gaps.
+
 ---
 
 ## [0.6.0] - 2026-12-16

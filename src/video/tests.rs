@@ -260,6 +260,28 @@ fn ffmpeg_ok() -> bool {
     ok
 }
 
+/// Every file under `dir` is free of the test clip's location (the
+/// QuickTime `\u{a9}xyz` atom and the coordinates as text).
+fn no_location_anywhere(dir: &Path) {
+    let mut todo = vec![dir.to_path_buf()];
+    let mut files = 0;
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+                continue;
+            }
+            files += 1;
+            let b = std::fs::read(&p).unwrap();
+            for bad in [&b"\xA9xyz"[..], b"51.5074", b"000.1278"] {
+                assert!(!b.windows(bad.len()).any(|w| w == bad), "{}", p.display());
+            }
+        }
+    }
+    assert!(files > 3, "only {files} files under {}", dir.display());
+}
+
 #[test]
 fn test_process_rotated_hdr_clip() {
     if !ffmpeg_ok() {
@@ -338,10 +360,34 @@ fn test_process_rotated_hdr_clip() {
         let e = process_with(&config, &src, &out_dir).unwrap_err();
         assert_eq!(e.code(), "engine.missing");
         assert!(e.to_string().contains("zscale"), "{e}");
+        // The location check still runs, on an SDR clip.
+        let sdr = dir.join("sdr.mov");
+        let o = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                "2",
+            ])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .args(["-metadata", "location=+51.5074-000.1278/"])
+            .arg(&sdr)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        process_with(&config, &sdr, &out_dir).expect("process the SDR clip");
+        no_location_anywhere(&out_dir);
         let _ = std::fs::remove_dir_all(&dir);
         return;
     }
     let out = process_with(&config, &src, &out_dir).expect("process");
+    // No output of any kind carries the location: renditions, preview,
+    // sprite, poster, CMAF segments and manifests.
+    no_location_anywhere(&out_dir);
     let got: Vec<_> = out
         .renditions
         .iter()

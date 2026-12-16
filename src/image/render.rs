@@ -9,7 +9,7 @@ use crate::color;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::frame::{Color, Frame, Layout, Sample};
-use crate::limits::estimate_image_memory;
+use crate::limits::{Deadline, estimate_image_memory};
 use crate::plan::{Crop, Planned, Source};
 use crate::quality::{self, Search};
 use crate::resize::{self, Filter, Transfer};
@@ -150,7 +150,9 @@ pub(crate) fn finish(
     planned: &Planned,
     config: &Config,
     marks: &BTreeMap<String, Watermark>,
+    deadline: &Deadline,
 ) -> Result<Built> {
+    deadline.check()?;
     let marked;
     let frame = match &planned.watermark {
         Some(name) => {
@@ -201,6 +203,7 @@ pub(crate) fn finish(
         Search::new(target, config.quality.tolerance, config.quality.max_probes).starting_at(first);
     let run = |full_chroma: bool| {
         quality::search(&search, |q| {
+            deadline.check()?;
             let bytes = encode(planned.format, false, full_chroma, &px, q, config)?;
             let back = decode_u8(planned.format, &bytes, config)?;
             let back = match_layout(back, px.layout())?;

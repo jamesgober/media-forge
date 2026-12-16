@@ -76,6 +76,24 @@ fn small_config() -> Config {
 }
 
 #[test]
+fn test_image_jobs_stop_at_their_wall_time_limit() {
+    let bytes = jpeg(&photo(160, 120, 1));
+    let mut c = small_config();
+    let original = Original::new(&bytes, &c.limits).unwrap();
+    let request = Request::default();
+    let out = run(&c, &BTreeMap::new(), &original, &request).unwrap();
+    let recipe = out.renditions[0].recipe;
+    // A limit already passed stops the job between steps.
+    c.limits.image_time_ms = 0;
+    let e = run(&c, &BTreeMap::new(), &original, &request).unwrap_err();
+    assert_eq!(e.code(), "limit.time", "{e}");
+    let e = build_recipe(&c, &BTreeMap::new(), &original, &[request], &recipe).unwrap_err();
+    assert_eq!(e.code(), "limit.time", "{e}");
+    // The longest limit never fires.
+    assert!(Deadline::after_ms(u64::MAX).check().is_ok());
+}
+
+#[test]
 fn test_a_photo_gets_every_format_at_every_width() {
     let bytes = jpeg(&photo(160, 120, 1));
     let c = small_config();

@@ -4,7 +4,41 @@
 //! work starts. Defaults follow `dev/PLAN.md` section 11.2; every value can
 //! be changed through [`crate::Config`].
 
-use crate::error::{Refusal, Result};
+use std::time::{Duration, Instant};
+
+use crate::error::{Error, Refusal, Result};
+
+/// A wall-time limit counted from the start of a job. Work checks it
+/// between steps: a step already running (one decode, one encode) is not
+/// interrupted, so a job can overrun by one step. Isolated decoders are
+/// stopped by their own timer.
+#[cfg_attr(not(feature = "hash"), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deadline {
+    end: Option<Instant>,
+    limit_ms: u64,
+}
+
+#[cfg_attr(not(feature = "hash"), allow(dead_code))]
+impl Deadline {
+    /// `limit_ms` from now.
+    pub(crate) fn after_ms(limit_ms: u64) -> Self {
+        Self {
+            end: Instant::now().checked_add(Duration::from_millis(limit_ms)),
+            limit_ms,
+        }
+    }
+
+    /// `Timeout` once the limit has passed.
+    pub(crate) fn check(&self) -> Result<()> {
+        match self.end {
+            Some(end) if Instant::now() >= end => Err(Error::Timeout {
+                limit_ms: self.limit_ms,
+            }),
+            _ => Ok(()),
+        }
+    }
+}
 
 /// Limits for one job. All values are inclusive maximums.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +89,9 @@ pub struct Limits {
     /// `Busy`. Default 64.
     pub queue_jobs: u32,
     /// Wall-time limit for one image job, in milliseconds. Default 120 s.
+    /// Checked between steps (each resize, each encode of the quality
+    /// search), so a job can overrun by one step; an isolated decode is
+    /// stopped at the limit.
     pub image_time_ms: u64,
     /// Wall-time limit for one video job, in milliseconds. Default 30 min.
     pub video_time_ms: u64,

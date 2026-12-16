@@ -1041,6 +1041,11 @@ mod tests {
             file_arg(Path::new("http://x")),
             std::ffi::OsString::from("file:http://x")
         );
+        // A relative name that looks like an option stays a file.
+        assert_eq!(
+            file_arg(Path::new("-i x.mp4")),
+            std::ffi::OsString::from("file:-i x.mp4")
+        );
     }
 
     #[test]
@@ -1140,8 +1145,15 @@ mod tests {
 
     #[test]
     fn test_found_ffmpeg_reports_its_version() {
-        let Ok(f) = Ffmpeg::find(None) else {
-            return; // ffmpeg is not installed here; CI installs it
+        let f = match Ffmpeg::find(None) {
+            Ok(f) => f,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("MEDIA_FORGE_REQUIRE_FFMPEG").is_none(),
+                    "ffmpeg required: {e}"
+                );
+                return;
+            }
         };
         assert!(f.version().starts_with("ffmpeg version"));
         // Bounded output: a 1-byte cap on a larger output is an error.
@@ -1228,8 +1240,15 @@ mod tests {
 
     #[test]
     fn test_slow_run_is_stopped_at_the_time_limit() {
-        let Ok(f) = Ffmpeg::find(None) else {
-            return; // ffmpeg is not installed here; CI installs it
+        let f = match Ffmpeg::find(None) {
+            Ok(f) => f,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("MEDIA_FORGE_REQUIRE_FFMPEG").is_none(),
+                    "ffmpeg required: {e}"
+                );
+                return;
+            }
         };
         let args: Vec<String> = [
             "-re",

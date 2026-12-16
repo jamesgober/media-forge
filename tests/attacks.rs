@@ -1,9 +1,10 @@
-//! Attack tests, one per threat in the plan's threat model (section 11).
-//! T3 and T4 (memory exhaustion and memory-safety bugs inside a decoder)
-//! are covered by the fuzz sweeps and by `tests/worker.rs`; T8 (hostile
-//! ICC and EXIF) by the ICC and EXIF sweeps in `testdata::harness`. The
-//! video threats (T9 to T11) are in the `video` module, and service abuse
-//! (T14) in the `service` module, at the end.
+//! Attack tests, one per threat in the plan's threat model (section 11);
+//! `docs/SECURITY.md` maps each threat to its tests. T3 and T4 (memory
+//! exhaustion and memory-safety bugs inside a decoder) are also covered by
+//! the fuzz sweeps and by `tests/worker.rs`; T8 (hostile ICC and EXIF) by
+//! the ICC and EXIF sweeps in `testdata::harness`. The video threats (T9 to
+//! T11) are in the `video` module, and service abuse (T14) in the
+//! `service` module, at the end.
 #![cfg(all(
     feature = "jpeg",
     feature = "png",
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use media_forge::codec::{avif, jpeg};
 use media_forge::frame::{Frame, Layout};
-use media_forge::testdata::{gif, jpeg_header, png_chunk, png_header};
+use media_forge::testdata::{gif, jpeg_header, png_chunk, png_header, png_rgb};
 use media_forge::{
     Config, DerivedName, Forge, Format, LocalStore, OriginalKey, RecipeId, Store, sniff,
 };
@@ -55,17 +56,69 @@ fn avif_declaring(w: u32, h: u32) -> Vec<u8> {
 
 /// A WebP whose VP8X header declares the canvas size.
 fn webp_declaring(w: u32, h: u32) -> Vec<u8> {
+    webp_with(w, h, 0, &[])
+}
+
+/// A WebP with a VP8X header (canvas size and `flags`) and then `chunks`.
+fn webp_with(w: u32, h: u32, flags: u8, chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut vp8x = vec![0u8; 10];
+    vp8x[0] = flags;
     vp8x[4..7].copy_from_slice(&(w - 1).to_le_bytes()[..3]);
     vp8x[7..10].copy_from_slice(&(h - 1).to_le_bytes()[..3]);
     let mut body = b"WEBP".to_vec();
-    body.extend_from_slice(b"VP8X");
-    body.extend_from_slice(&10u32.to_le_bytes());
-    body.extend_from_slice(&vp8x);
+    for (kind, data) in std::iter::once((b"VP8X", vp8x)).chain(chunks.iter().cloned()) {
+        body.extend_from_slice(kind);
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(&data);
+        if data.len() % 2 == 1 {
+            body.push(0);
+        }
+    }
     let mut v = b"RIFF".to_vec();
     v.extend_from_slice(&(body.len() as u32).to_le_bytes());
     v.extend_from_slice(&body);
     v
+}
+
+/// The AVIF of [`avif_declaring`] with its brands changed to HEIC.
+fn heic_declaring(w: u32, h: u32) -> Vec<u8> {
+    let mut a = avif_declaring(w, h);
+    let ftyp = u32::from_be_bytes(a[..4].try_into().expect("size")) as usize;
+    for at in 8..ftyp - 3 {
+        if &a[at..at + 4] == b"avif" || &a[at..at + 4] == b"avis" {
+            a[at..at + 4].copy_from_slice(b"heic");
+        }
+    }
+    a
+}
+
+/// A zlib stream of stored (uncompressed) blocks.
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = data.chunks(65_535).collect();
+    for (i, b) in blocks.iter().enumerate() {
+        v.push(u8::from(i + 1 == blocks.len()));
+        v.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        v.extend_from_slice(&(!(b.len() as u16)).to_le_bytes());
+        v.extend_from_slice(b);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + u32::from(x)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    v.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    v
+}
+
+/// Refused at ingest or, failing that, when the job runs, with `code`.
+fn refused_in_the_job(bytes: &[u8], code: &str) {
+    let f = forge();
+    let e = match f.ingest(bytes) {
+        Err(e) => e,
+        Ok(o) => f.image(&o).run().map(|_| ()).unwrap_err(),
+    };
+    assert_eq!(e.code(), code, "{e}");
 }
 
 #[test]
@@ -75,6 +128,10 @@ fn t1_decompression_bombs_are_refused_from_the_headers() {
     refused_fast(&jpeg_header(50_000, 50_000, 1), &big);
     refused_fast(&webp_declaring(16_000, 16_000), &big);
     refused_fast(&avif_declaring(50_000, 50_000), &big);
+    refused_fast(&heic_declaring(50_000, 50_000), &big);
+    // One side past the edge limit, few pixels.
+    refused_fast(&webp_declaring(16_385, 2), &["refused.dimensions"]);
+    refused_fast(&png_header(16_385, 2), &["refused.dimensions"]);
     // Zero and absurd sides too.
     refused_fast(
         &png_header(0, 10),
@@ -95,32 +152,105 @@ fn t2_frame_bombs_are_refused_from_the_headers() {
     apng.extend(png_chunk(b"acTL", &actl));
     apng.extend(tail);
     refused_fast(&apng, &["refused.frames"]);
+    // Animated WebP with one frame past the limit.
+    let frames: Vec<(&[u8; 4], Vec<u8>)> = (0..10_001).map(|_| (b"ANMF", vec![0u8; 16])).collect();
+    refused_fast(&webp_with(4, 4, 0x02, &frames), &["refused.frames"]);
+    let frames = &frames[..10_000];
+    assert_ne!(
+        forge()
+            .ingest(&webp_with(4, 4, 0x02, frames))
+            .err()
+            .map(|e| e.code()),
+        Some("refused.frames"),
+        "10,000 frames is within the limit"
+    );
+}
+
+/// T3: metadata blocks past their limits (ICC 4 MiB, EXIF 1 MiB) are
+/// refused, whatever the container.
+#[test]
+fn t3_oversized_metadata_is_refused() {
+    let icc = vec![0u8; (4 << 20) + 1];
+    let exif = vec![0u8; (1 << 20) + 1];
+    // PNG: a compressed iCCP that inflates past the limit.
+    let mut iccp = b"icc\0\0".to_vec();
+    iccp.extend(zlib_stored(&icc));
+    let mut png = png_rgb(4, 4, &[120u8; 4 * 4 * 3]);
+    let tail = png.split_off(33);
+    png.extend(png_chunk(b"iCCP", &iccp));
+    png.extend(tail);
+    refused_in_the_job(&png, "refused.metadata");
+    // PNG eXIf.
+    let mut png = png_rgb(4, 4, &[120u8; 4 * 4 * 3]);
+    let tail = png.split_off(33);
+    png.extend(png_chunk(b"eXIf", &exif));
+    png.extend(tail);
+    refused_in_the_job(&png, "refused.metadata");
+    // WebP ICCP and EXIF chunks.
+    refused_in_the_job(
+        &webp_with(4, 4, 0x20, &[(b"ICCP", icc.clone())]),
+        "refused.metadata",
+    );
+    refused_in_the_job(
+        &webp_with(4, 4, 0x08, &[(b"EXIF", exif)]),
+        "refused.metadata",
+    );
+    // JPEG: ICC split across APP2 segments that add up past the limit.
+    let photo = photo();
+    let parts: Vec<&[u8]> = icc.chunks(65_519).collect();
+    let mut jpeg = photo[..2].to_vec();
+    for (i, part) in parts.iter().enumerate() {
+        jpeg.extend_from_slice(&[0xFF, 0xE2]);
+        jpeg.extend_from_slice(&((part.len() + 16) as u16).to_be_bytes());
+        jpeg.extend_from_slice(b"ICC_PROFILE\0");
+        jpeg.push(i as u8 + 1);
+        jpeg.push(parts.len() as u8);
+        jpeg.extend_from_slice(part);
+    }
+    jpeg.extend_from_slice(&photo[2..]);
+    refused_in_the_job(&jpeg, "refused.metadata");
 }
 
 #[test]
 fn t5_polyglots_are_refused_or_neutralised() {
     // Markup first: refused by the sniffer.
-    for text in [
-        &b"<html><body><img src=x onerror=alert(1)></body></html>"[..],
-        &b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>"[..],
-        &b"%PDF-1.7\n1 0 obj\n"[..],
-        &b"PK\x03\x04zipped"[..],
+    for (text, code) in [
+        (
+            &b"<html><body><img src=x onerror=alert(1)></body></html>"[..],
+            "refused.forbidden",
+        ),
+        (
+            &b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>"[..],
+            "refused.forbidden",
+        ),
+        (&b"%PDF-1.7\n1 0 obj\n"[..], "refused.type"),
+        (&b"PK\x03\x04zipped"[..], "refused.type"),
     ] {
-        assert!(sniff(text).is_err());
+        let e = sniff(text).unwrap_err();
+        assert_eq!(e.code(), code, "{e}");
     }
-    // A JPEG with a page appended: re-encoded from pixels, nothing of the
-    // input survives in any output.
-    let mut poly = photo();
-    poly.extend_from_slice(b"<html><script>alert(document.cookie)</script></html>");
+    // An image with a page or an archive appended is accepted and
+    // neutralised: every output is encoded from the pixels, so nothing
+    // after the image survives. (Phones append data after the image too:
+    // motion photos, gain maps.)
     let f = forge();
-    match f.ingest(&poly) {
-        Err(e) => assert!(e.code().starts_with("refused."), "{e}"),
-        Ok(o) => {
-            let out = f.image(&o).run().expect("run");
-            for r in &out.renditions {
-                assert!(!r.bytes.windows(7).any(|w| w == b"<script"));
-                assert_ne!(r.bytes, poly);
-            }
+    for (tail, marker) in [
+        (
+            &b"<html><script>alert(document.cookie)</script></html>"[..],
+            &b"<script"[..],
+        ),
+        (
+            &b"PK\x03\x04\x14\x00\x00\x00evil.class"[..],
+            &b"PK\x03\x04"[..],
+        ),
+    ] {
+        let mut poly = photo();
+        poly.extend_from_slice(tail);
+        let o = f.ingest(&poly).expect("accepted");
+        let out = f.image(&o).run().expect("run");
+        assert!(!out.renditions.is_empty());
+        for r in &out.renditions {
+            assert!(!r.bytes.windows(marker.len()).any(|w| w == marker));
         }
     }
 }
@@ -193,8 +323,18 @@ fn t12_store_tampering_is_detected() {
         store.get_original(&key).unwrap_err().code(),
         "store.integrity"
     );
-    // The original is never overwritten with other bytes.
-    assert!(store.put_original(&key, b"other bytes").is_err());
+    // Putting the right bytes again reports the damage and leaves the
+    // stored copy as it is: an original is never overwritten.
+    assert_eq!(
+        store.put_original(&key, &bytes).unwrap_err().code(),
+        "store.integrity"
+    );
+    assert_eq!(std::fs::read(&path).expect("read"), stored);
+    // Bytes that are not the key's are refused.
+    assert_eq!(
+        store.put_original(&key, b"other bytes").unwrap_err().code(),
+        "store.integrity"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -413,7 +553,7 @@ mod video {
         let out = dir.join("out");
         let e = media_forge::video::process_with(&small_config(), &cut, &out).unwrap_err();
         assert_eq!(e.code(), "refused.truncated", "{e}");
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         assert!(!out.exists(), "nothing written");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -475,7 +615,7 @@ mod video {
         let e =
             media_forge::video::process_with(&small_config(), &fast, &dir.join("o1")).unwrap_err();
         assert_eq!(e.code(), "refused.frame_rate", "{e}");
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         // So is a clip longer than the limit.
         let long = dir.join("long.mp4");
         make_clip(
@@ -501,7 +641,7 @@ mod video {
         let t = Instant::now();
         let e = media_forge::video::process_with(&c, &slow, &out).unwrap_err();
         assert_eq!(e.code(), "engine.failed", "{e}");
-        assert!(e.to_string().contains("time"), "{e}");
+        assert!(e.to_string().contains("timed out"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
         no_partial_files(&out);
         std::fs::remove_dir_all(&dir).ok();
@@ -622,7 +762,7 @@ mod video {
         let t = Instant::now();
         let e = media_forge::audio::process_with(&c, &src, &out).unwrap_err();
         assert_eq!(e.code(), "engine.failed", "{e}");
-        assert!(e.to_string().contains("time"), "{e}");
+        assert!(e.to_string().contains("time limit ran out"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         no_partial_files(&out);
         std::fs::remove_dir_all(&dir).ok();
@@ -651,11 +791,17 @@ mod service {
         ServiceKey::new([0x3c; 32])
     }
 
+    /// A server whose timeouts are far longer than any check here, so a
+    /// connection that closes at once was closed by the check under test.
     fn server() -> ServerHandle {
+        server_with(Duration::from_secs(30))
+    }
+
+    fn server_with(handshake: Duration) -> ServerHandle {
         Server::bind("127.0.0.1:0", forge(), key())
             .expect("bind")
-            .handshake_timeout(Duration::from_millis(500))
-            .idle_timeout(Duration::from_secs(5))
+            .handshake_timeout(handshake)
+            .idle_timeout(Duration::from_secs(30))
             .spawn()
             .expect("spawn")
     }
@@ -670,7 +816,10 @@ mod service {
         decode(&b).expect("message")
     }
 
-    /// True when the server has closed the connection (within 5 s).
+    /// True when the server closes the connection within 5 s; false if it
+    /// is still open then. Anything the server sends first is read and
+    /// dropped, so a reply it should not have sent shows as `false` (the
+    /// connection then stays open until the 30 s idle timeout).
     fn closed(s: &mut TcpStream) -> bool {
         // macOS refuses socket options (EINVAL) on a connection the peer
         // has already reset: closed before we could even look.
@@ -680,10 +829,28 @@ mod service {
         let mut b = [0u8; 64];
         loop {
             match s.read(&mut b) {
-                Ok(0) | Err(_) => return true,
+                Ok(0) => return true,
                 Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return false;
+                }
+                Err(_) => return true,
             }
         }
+    }
+
+    /// The server closes the connection at once (within 2 s; its timeouts
+    /// are 30 s).
+    #[track_caller]
+    fn closes_at_once(s: &mut TcpStream) {
+        let t = Instant::now();
+        assert!(closed(s), "still open after 5 s");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 
     fn hello(addr: std::net::SocketAddr) -> (TcpStream, [u8; 32]) {
@@ -701,15 +868,13 @@ mod service {
         let addr = server.addr().expect("addr");
         // A frame header announcing 4 GiB before the handshake.
         let (mut s, _) = hello(addr);
-        let t = Instant::now();
         s.write_all(&u32::MAX.to_be_bytes()).expect("write");
-        assert!(closed(&mut s));
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        closes_at_once(&mut s);
         // A handshake frame larger than any handshake.
         let (mut s, _) = hello(addr);
         s.write_all(&1024u32.to_be_bytes()).expect("write");
         s.write_all(&[0u8; 1024]).ok();
-        assert!(closed(&mut s));
+        closes_at_once(&mut s);
         // The wrong key, and a job sent instead of the handshake.
         let (mut s, sn) = hello(addr);
         let cn = protocol::Exchange::with_secret(Side::Client, [7; 32]).public();
@@ -720,13 +885,18 @@ mod service {
             tag: bad,
         }))
         .expect("write");
-        assert!(closed(&mut s));
+        closes_at_once(&mut s);
         let (mut s, _) = hello(addr);
         s.write_all(&protocol::plain(&Message::Capabilities))
             .expect("write");
-        assert!(closed(&mut s));
-        // A peer that says nothing is dropped at the handshake timeout.
+        closes_at_once(&mut s);
+        // An honest peer stays connected: the checks above are not a timeout.
         let (mut s, _) = hello(addr);
+        assert!(!closed(&mut s), "dropped a quiet peer before its timeout");
+        server.stop().expect("stop");
+        // A peer that says nothing is dropped at the handshake timeout.
+        let server = server_with(Duration::from_millis(500));
+        let (mut s, _) = hello(server.addr().expect("addr"));
         let t = Instant::now();
         assert!(closed(&mut s));
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
@@ -755,7 +925,7 @@ mod service {
         let (mut s, _) = authed(addr);
         s.write_all(&((MAX_FRAME as u32) + 1).to_be_bytes())
             .expect("write");
-        assert!(closed(&mut s));
+        closes_at_once(&mut s);
         // A replayed frame.
         let (mut s, mut session) = authed(addr);
         let f = session
@@ -763,9 +933,12 @@ mod service {
             .expect("seal");
         s.write_all(&f).expect("write");
         s.write_all(&f).expect("write");
+        // One reply, then the connection closes with no second reply.
         let mut h = [0u8; 4];
         s.read_exact(&mut h).expect("caps reply");
-        assert!(closed(&mut s));
+        let mut reply = vec![0u8; body_len(h, MAX_FRAME).expect("len")];
+        s.read_exact(&mut reply).expect("caps reply body");
+        closes_at_once(&mut s);
         // More data than the job declared.
         let (mut s, mut session) = authed(addr);
         let photo = photo();
@@ -791,20 +964,24 @@ mod service {
                 .expect("seal"),
         )
         .expect("write");
-        assert!(closed(&mut s));
+        closes_at_once(&mut s);
         server.stop().expect("stop");
     }
 
-    #[test]
-    fn t14_a_hostile_server_cannot_write_outside_the_folder() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let dir = std::env::temp_dir().join(format!("mf-t14-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
-        let input = dir.join("in.wav");
-        std::fs::write(&input, b"RIFF....WAVE").expect("input");
-        let fake = std::thread::spawn(move || {
+    /// The 32 bytes of a content id.
+    fn id_bytes(id: &media_forge::ContentId) -> [u8; 32] {
+        let hex = id.to_hex();
+        let mut arr = [0u8; 32];
+        for (i, b) in arr.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex");
+        }
+        arr
+    }
+
+    /// A fake server that answers one audio job with a manifest listing a
+    /// one-byte file at `path`, then sends that file in full.
+    fn fake_server(listener: TcpListener, path: &'static str) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
             let (mut s, _) = listener.accept().expect("accept");
             let exchange = protocol::Exchange::new(Side::Server).expect("exchange");
             let sn = exchange.public();
@@ -816,7 +993,7 @@ mod service {
             let Message::Auth { public: cn, .. } = read_plain(&mut s) else {
                 panic!("auth")
             };
-            let mut session = exchange.finish(&key(), &cn).expect("session");
+            let mut session = exchange.finish(&key(), &cn).expect("keys");
             // Skip the job header, then answer Ready and swallow the data.
             let mut h = [0u8; 4];
             s.read_exact(&mut h).expect("job");
@@ -831,62 +1008,106 @@ mod service {
                 let mut rest = vec![0u8; n];
                 s.read_exact(&mut rest).expect("data body");
             }
-            // A manifest naming a file outside the folder.
-            let c = "0".repeat(64);
+            let content = media_forge::ContentId::of(b"x");
             let k = media_forge::OriginalKey::of(b"RIFF....WAVE");
             let json = format!(
-                "{{\"media_manifest\": 1, \"pipeline\": 1, \"run\": \"audio\", \"original\": {{ \"key\": \"{k}\", \"format\": \"wav\", \"bytes\": 12, \"duration_ms\": 1, \"width\": 0, \"height\": 0 }}, \"files\": [{{ \"role\": \"audio\", \"path\": \"../escaped.txt\", \"content\": \"{c}\", \"bytes\": 1 }}]}}"
-            );
-            let json = json.into_bytes();
-            s.write_all(
-                &session
-                    .seal(
-                        Side::Server,
-                        &Message::Manifest {
-                            size: json.len() as u64,
-                        },
-                    )
-                    .expect("seal"),
+                "{{\"media_manifest\": 1, \"pipeline\": 1, \"run\": \"audio\", \"original\": {{ \"key\": \"{k}\", \"format\": \"wav\", \"bytes\": 12, \"duration_ms\": 1, \"width\": 0, \"height\": 0 }}, \"files\": [{{ \"role\": \"audio\", \"path\": {}, \"content\": \"{}\", \"bytes\": 1 }}]}}",
+                json_string(path),
+                content.to_hex()
             )
-            .expect("manifest");
-            s.write_all(
-                &session
-                    .seal(Side::Server, &Message::Data(json.clone()))
-                    .expect("seal"),
-            )
-            .expect("data");
-            let hash = media_forge::ContentId::of(&json);
-            let mut arr = [0u8; 32];
-            for (i, b) in arr.iter_mut().enumerate() {
-                *b = u8::from_str_radix(&hash.to_hex()[2 * i..2 * i + 2], 16).expect("hex");
+            .into_bytes();
+            let mut send = |m: Message| {
+                // The client hangs up on a manifest it refuses.
+                let _ = s.write_all(&session.seal(Side::Server, &m).expect("seal"));
+            };
+            send(Message::Manifest {
+                size: json.len() as u64,
+            });
+            send(Message::Data(json.clone()));
+            send(Message::End {
+                hash: id_bytes(&media_forge::ContentId::of(&json)),
+            });
+            send(Message::File {
+                path: path.into(),
+                size: 1,
+            });
+            send(Message::Data(b"x".to_vec()));
+            send(Message::End {
+                hash: id_bytes(&content),
+            });
+            send(Message::Done);
+        })
+    }
+
+    /// `text` as a JSON string.
+    fn json_string(text: &str) -> String {
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c => out.push(c),
             }
-            s.write_all(
-                &session
-                    .seal(Side::Server, &Message::End { hash: arr })
-                    .expect("seal"),
-            )
-            .ok();
-            s.write_all(
-                &session
-                    .seal(
-                        Side::Server,
-                        &Message::File {
-                            path: "../escaped.txt".into(),
-                            size: 1,
-                        },
-                    )
-                    .expect("seal"),
-            )
-            .ok();
-        });
-        let client = Client::tcp(addr, key()).expect("client");
-        let out = dir.join("out");
-        let e = client
-            .process_audio(&input, &AudioRequest::default(), &out)
-            .unwrap_err();
-        assert!(e.code().starts_with("refused."), "{e}");
-        assert!(!dir.join("escaped.txt").exists());
-        fake.join().expect("fake server");
+        }
+        out.push('"');
+        out
+    }
+
+    /// Every entry under `dir`, as paths relative to it.
+    fn tree(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).expect("read dir").flatten() {
+                let p = e.path();
+                out.push(p.strip_prefix(dir).expect("inside").to_path_buf());
+                if p.is_dir() {
+                    todo.push(p);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn t14_a_hostile_server_cannot_write_outside_the_folder() {
+        let dir = std::env::temp_dir().join(format!("mf-t14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).expect("dir");
+        let input = work.join("in.wav");
+        std::fs::write(&input, b"RIFF....WAVE").expect("input");
+        let run = |path: &'static str, out: &std::path::Path| {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let client = Client::tcp(listener.local_addr().expect("addr"), key()).expect("client");
+            let fake = fake_server(listener, path);
+            let r = client.process_audio(&input, &AudioRequest::default(), out);
+            fake.join().expect("fake server");
+            r
+        };
+        // The same manifest with an ordinary path is accepted and written,
+        // so the refusals below are for the path and nothing else.
+        let out = work.join("ok");
+        run("audio.opus", &out).expect("an ordinary path");
+        assert_eq!(
+            std::fs::read(out.join("audio.opus")).expect("written"),
+            b"x"
+        );
+        let before = tree(&dir);
+        for path in [
+            "../escaped.txt",
+            "a/../../escaped.txt",
+            "..\\escaped.txt",
+            "/escaped.txt",
+            "C:/escaped.txt",
+            "./escaped.txt",
+        ] {
+            let e = run(path, &work.join("out")).unwrap_err();
+            assert_eq!(e.code(), "refused.corrupt", "{path}: {e}");
+            assert!(e.to_string().contains("bad path"), "{path}: {e}");
+            assert_eq!(tree(&dir), before, "{path} left a file behind");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

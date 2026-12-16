@@ -1,0 +1,75 @@
+# Security
+
+media-forge takes files from people who may be hostile: anyone who can
+upload an image, video or audio file. This page lists what it defends
+against, how, the test that shows each defence works, and the gaps that
+remain. The threat model and its reasoning are in `dev/PLAN.md` section 11;
+the isolation of decoders and ffmpeg is described in `docs/API.md`
+section 10.
+
+---
+
+## Threats, defences and tests
+
+Tests named `tN_` are in `tests/attacks.rs`. Fuzz targets are in
+`fuzz/fuzz_targets`; CI runs `strip`, `icc`, `exif`, `media` and `font`
+on every push.
+
+| | Threat | Defence | Shown by |
+|---|---|---|---|
+| T1 | Decompression bomb: a small file declaring a huge image | Width, height and pixel count read from the headers and checked against `limits` before any decode; a memory estimate checked against the job budget | `t1_decompression_bombs_are_refused_from_the_headers`: PNG, JPEG, WebP, AVIF and HEIC headers declaring 50,000 x 50,000, and one side past the edge limit, refused within 50 ms |
+| T2 | Frame bomb: an animation declaring many frames | Frames counted from the headers; over 10,000 refused; only the first frame is ever decoded | `t2_frame_bombs_are_refused_from_the_headers`: GIF, APNG and animated WebP, with 10,000 frames accepted and 10,001 refused |
+| T3 | Memory exhaustion inside a decoder | ICC (4 MiB) and EXIF (1 MiB) size caps, checked before the block is read or inflated; the job memory budget; isolated decoders run under a memory limit | `t3_oversized_metadata_is_refused` (PNG iCCP and eXIf, WebP ICCP and EXIF, JPEG ICC across APP2 segments); `tests/worker.rs` `test_memory_limit_holds`; fuzzing with an RSS cap |
+| T4 | Memory-safety bug in a decoder | Pure Rust decoders in process; C and heavy-`unsafe` decoders (AV1) in a sandboxed worker process, one per decode; ffmpeg always in its own process | `tests/worker.rs` (`test_hostile_avif_fails_only_its_job`, `test_sandbox_stops_files_processes_and_executable_memory`); `tests/small_stack.rs`; the `decode` and `media` fuzz targets |
+| T5 | Polyglot files (an image that is also HTML, a ZIP or a PDF) | Formats are sniffed from magic bytes against an allowlist; markup, SVG, PDF and archives are refused; input bytes are never served, every output is encoded from pixels | `t5_polyglots_are_refused_or_neutralised`: markup and documents refused with their codes; a JPEG with HTML or a ZIP appended is accepted and no byte of the tail reaches any output |
+| T6 | Type confusion (a lying extension or MIME type) | The type comes from the bytes only; a declared type that disagrees can be refused | `t6_type_confusion_is_refused` |
+| T7 | Privacy leak (GPS, serial numbers) | Images are encoded from pixels with only the metadata the policy keeps; video and audio metadata, chapters and location atoms are dropped and every output is probed | `t7_no_metadata_leaves_in_any_output`; the video module's rotated HDR clip test scans every output file (renditions, preview, sprite, poster, CMAF segments and manifests) for the source's location |
+| T8 | Hostile ICC or EXIF (offset loops, overflows) | Bounded parsers, checked arithmetic, size caps, no recursion past a fixed depth | the ICC and EXIF sweeps in `testdata::harness`; the `icc` and `exif` fuzz targets |
+| T9 | Hostile video or audio containers | Our own container header check first; then ffprobe in a contained process with limits | `t9_hostile_containers_are_refused_from_the_headers`, `t9_ffmpeg_never_sees_what_the_probe_refuses`, `t9_audio_length_and_layout_are_checked_from_the_sound`; the `media` fuzz target |
+| T10 | Command injection through ffmpeg arguments | Arguments built from typed values; no shell; every input path passed as `file:` plus the path, so it is never read as an option, a protocol or a URL; user text never enters a filter graph (watermark text is drawn by us to a PNG) | `t10_paths_and_titles_never_become_arguments`, `t10_audio_paths_and_tags_never_become_arguments`; unit tests of the argument builder |
+| T11 | CPU exhaustion (slow inputs, pathological encodes) | A wall-time limit per job (`limits.image_time_ms`, `video_time_ms`, `audio_time_ms`); ffmpeg and isolated decoders are stopped at the limit; workers have a CPU time limit | `t11_slow_and_pathological_inputs_are_stopped`, `t11_audio_runs_are_stopped_at_the_time_limit`; the image module's `test_image_jobs_stop_at_their_wall_time_limit` |
+| T12 | Store tampering or bit rot | Content ids are checked on every read; scrubbing; an original is never overwritten | `t12_store_tampering_is_detected`; `tests/crash.rs` (power cuts during writes) |
+| T13 | Path traversal through ids | Ids are generated hex only, and the store refuses anything else | `t13_ids_cannot_name_paths` |
+| T14 | Service abuse | Nothing is read past the handshake until the client proves the shared key; per-connection X25519 keys; every frame sealed and bound to its side and order; size limits; a connection cap; a client refuses manifests that name paths outside its folder | `t14_unauthenticated_peers_are_dropped_at_once`, `t14_oversized_replayed_and_overlong_frames_drop_the_connection` (each closed at once, against server timeouts of 30 s), `t14_a_hostile_server_cannot_write_outside_the_folder`; the `service` fuzz target |
+| T15 | Watermark removal by cropping | Tiled watermarks; perceptual hashes to recognise a re-upload | the watermark tiling and placeholder hash tests. Not a guarantee: a watermark can always be cropped or painted out |
+
+## Isolation per OS
+
+| Control | Linux | Windows | macOS |
+|---|---|---|---|
+| Separate process per isolated decode | yes | yes | yes |
+| Memory limit | `RLIMIT_AS` | job object committed-memory limit | physical footprint watched by the parent (D-049); macOS refuses a useful `RLIMIT_AS` |
+| CPU time | `RLIMIT_CPU` | job object CPU limit | `RLIMIT_CPU` |
+| Wall time | parent stops the worker | parent stops the worker | parent stops the worker |
+| No new processes | seccomp, no new privileges | job object, one process | not yet |
+| System calls | seccomp-bpf allowlist | process mitigation policies | not yet |
+| Files | no file opened (seccomp); no writes (`RLIMIT_FSIZE` 0) | not restricted yet | no writes (`RLIMIT_FSIZE` 0) |
+| Network | denied by seccomp | not restricted yet | not yet |
+
+ffmpeg and ffprobe run in a kill-on-close job object on Windows and in
+their own process group with resource limits on Linux and macOS.
+
+## Known gaps
+
+- **macOS has no sandbox profile yet.** Workers there have resource
+  limits and the footprint watch, but no system call or file restriction.
+  Linux is the production platform.
+- **Windows workers are not in an AppContainer**, so their file and
+  network access is not restricted. The job object and the mitigation
+  policies apply.
+- **An image job's time limit is checked between steps.** Each resize and
+  each encode of the quality search is a step; a step already running is
+  not interrupted, so a job can overrun by one step. Isolated decoders are
+  stopped at the limit itself.
+- **Data after an image is accepted, not refused.** Phones append data
+  after the image (motion photos, gain maps), and outputs are always
+  encoded from pixels, so the tail never reaches an output. A host that
+  serves originals as uploaded should not serve them from the same origin
+  as its pages.
+- **AVIF image sequences are not frame-counted.** Only the primary image
+  is decoded, so a long sequence costs no more than one frame.
+- **Worker crash containment is shown with mutated AVIF files**, not with
+  a forced crash, so how many mutations end a worker depends on the
+  decoder's own bugs.
+- **The service key is a shared key.** Forward secrecy comes from X25519
+  per connection; a post-quantum hybrid is not in place yet.

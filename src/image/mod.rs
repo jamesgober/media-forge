@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::error::{Error, Refusal, Result};
 use crate::ids::{ContentId, DerivedName, OriginalKey, PIPELINE_VERSION, RecipeId};
-use crate::limits::Limits;
+use crate::limits::{Deadline, Limits};
 use crate::manifest::{self, Entry, Manifest};
 use crate::metadata::GpsPosition;
 use crate::plan::{self, Planned, Request};
@@ -256,13 +256,14 @@ pub fn convert(bytes: &[u8], format: Format) -> Result<Rendition> {
         eager: true,
         ..Request::default()
     };
+    let deadline = Deadline::after_ms(config.limits.image_time_ms);
     let m = master(&original, &config)?;
     let plan = plan::plan(&config, &m.source, &request)?;
     let p = plan
         .outputs
         .first()
         .ok_or_else(|| Error::invalid("convert", "the plan made no file"))?;
-    build(&m, p, &original.key, &config, &BTreeMap::new())
+    build(&m, p, &original.key, &config, &BTreeMap::new(), &deadline)
 }
 
 /// The request with the content ids of the registered marks filled in.
@@ -275,13 +276,15 @@ pub(crate) fn with_marks(request: &Request, marks: &BTreeMap<String, Watermark>)
     r
 }
 
-/// The whole job: decode, plan, build every eager rendition.
+/// The whole job: decode, plan, build every eager rendition, within
+/// `limits.image_time_ms`.
 pub(crate) fn run(
     config: &Config,
     marks: &BTreeMap<String, Watermark>,
     original: &Original,
     request: &Request,
 ) -> Result<ImageOutput> {
+    let deadline = Deadline::after_ms(config.limits.image_time_ms);
     let m = master(original, config)?;
     let plan = plan::plan(config, &m.source, &with_marks(request, marks))?;
     let key = &original.key;
@@ -310,13 +313,14 @@ pub(crate) fn run(
                 // The previous frame goes before the next is made, so only
                 // one is held at a time.
                 drop(last.take());
+                deadline.check()?;
                 last = Some((p.crop, p.width, p.height, render::sized(&m, p)?));
             }
             let sized = last
                 .as_ref()
                 .map(|l| &l.3)
                 .ok_or_else(|| Error::invalid("image", "rendition frame"))?;
-            let r = finish_build(sized, p, key, config, marks)?;
+            let r = finish_build(sized, p, key, config, marks, &deadline)?;
             entry.built = Some(manifest::Built {
                 content: r.content.to_hex(),
                 bytes: r.bytes.len() as u64,
@@ -364,6 +368,7 @@ pub(crate) fn build_recipe(
     requests: &[Request],
     recipe: &RecipeId,
 ) -> Result<Option<Rendition>> {
+    let deadline = Deadline::after_ms(config.limits.image_time_ms);
     let m = master(original, config)?;
     let key = &original.key;
     for request in requests {
@@ -374,7 +379,7 @@ pub(crate) fn build_recipe(
             continue;
         };
         if let Some(p) = plan.outputs.iter().find(|p| p.recipe(key) == *recipe) {
-            return build(&m, p, key, config, marks).map(Some);
+            return build(&m, p, key, config, marks, &deadline).map(Some);
         }
     }
     Ok(None)
@@ -386,8 +391,10 @@ fn build(
     key: &OriginalKey,
     config: &Config,
     marks: &BTreeMap<String, Watermark>,
+    deadline: &Deadline,
 ) -> Result<Rendition> {
-    finish_build(&render::sized(m, p)?, p, key, config, marks)
+    deadline.check()?;
+    finish_build(&render::sized(m, p)?, p, key, config, marks, deadline)
 }
 
 /// A rendition from its resized frame (see [`render::sized`]).
@@ -397,8 +404,9 @@ fn finish_build(
     key: &OriginalKey,
     config: &Config,
     marks: &BTreeMap<String, Watermark>,
+    deadline: &Deadline,
 ) -> Result<Rendition> {
-    let b = render::finish(sized, p, config, marks)?;
+    let b = render::finish(sized, p, config, marks, deadline)?;
     Ok(Rendition {
         name: p.name(key)?,
         content: ContentId::of(&b.bytes),
