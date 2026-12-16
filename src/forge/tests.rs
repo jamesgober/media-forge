@@ -408,4 +408,38 @@ fn test_capabilities() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Forge>();
     send_sync::<ImageJob>();
+    if std::env::var_os("MEDIA_FORGE_REQUIRE_FFMPEG").is_some() {
+        assert!(
+            caps.ffmpeg.is_some(),
+            "ffmpeg is required but was not found"
+        );
+    }
+}
+
+#[test]
+fn test_capabilities_probe_ffmpeg_once_until_refreshed() {
+    // A program name of its own, so no other test shares its kept answer.
+    let program = std::path::PathBuf::from("media-forge-test-no-such-ffmpeg");
+    let mut c = config();
+    c.video.ffmpeg = Some(program.clone());
+    let probes = || {
+        crate::ffmpeg::PROBES
+            .lock()
+            .unwrap()
+            .get(&program)
+            .copied()
+            .unwrap_or(0)
+    };
+    let forge = Forge::new(c.clone()).unwrap();
+    assert_eq!(forge.capabilities().ffmpeg, None);
+    assert_eq!(forge.capabilities().ffmpeg, None);
+    assert_eq!(probes(), 1);
+    // Kept for the process, not for one Forge.
+    let other = Forge::new(c).unwrap();
+    assert!(!other.capabilities().decoders.contains(&Format::Heic));
+    assert_eq!(probes(), 1);
+    assert_eq!(other.refresh_capabilities().ffmpeg, None);
+    assert_eq!(probes(), 2);
+    assert_eq!(forge.capabilities().ffmpeg, None);
+    assert_eq!(probes(), 2);
 }

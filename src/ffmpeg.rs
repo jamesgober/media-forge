@@ -322,6 +322,46 @@ impl Progress {
     }
 }
 
+/// The version line of each ffmpeg program asked for, `None` when it could
+/// not be run: probed once per process, since each probe starts a process.
+#[cfg(feature = "hash")]
+static VERSIONS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Option<String>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Probes started by [`version`], per program, for the tests.
+#[cfg(all(test, feature = "hash"))]
+pub(crate) static PROBES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The version line of the configured ffmpeg (or `ffmpeg` on the `PATH`),
+/// or `None` when it cannot be run. The first call for a program probes it
+/// and the answer is kept for the process; `refresh` probes again, after
+/// ffmpeg is installed, moved or upgraded.
+#[cfg(feature = "hash")]
+pub(crate) fn version(configured: Option<&Path>, refresh: bool) -> Option<String> {
+    let program = configured.map_or_else(|| PathBuf::from("ffmpeg"), Path::to_path_buf);
+    // Held across the probe, so callers at the same moment share one.
+    let mut known = VERSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !refresh && let Some(v) = known.get(&program) {
+        return v.clone();
+    }
+    #[cfg(test)]
+    {
+        *PROBES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(program.clone())
+            .or_default() += 1;
+    }
+    let v = Ffmpeg::find(Some(&program))
+        .ok()
+        .map(|f| f.version().to_string());
+    known.insert(program, v.clone());
+    v
+}
+
 /// A file input for ffmpeg or ffprobe: `file:` in front, so a path is never
 /// read as a protocol or a URL, whatever it starts with.
 pub(crate) fn file_arg(path: &Path) -> std::ffi::OsString {

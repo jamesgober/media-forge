@@ -11,6 +11,12 @@
 
 ## [Unreleased]
 
+### Changed
+- `Forge::capabilities` looks for ffmpeg once per process and keeps the
+  answer, instead of starting ffmpeg on every call (about 35 ms each).
+  `Forge::refresh_capabilities` looks again, after ffmpeg is installed,
+  moved or upgraded.
+
 ### Fixed
 - Image jobs now stop at `limits.image_time_ms` with `limit.time`. The
   limit was applied to isolated decodes only; it is now checked between
@@ -23,6 +29,10 @@
 - `docs/PERFORMANCE.md`: service mode overhead on loopback (0.75 ms per
   job, a new connection and handshake included), and how close the 51
   photos come to the peak-memory bound.
+- The peak-memory bound allows 56 bytes per pixel of the largest
+  rendition, up from 48, so photos unlike the 51 measured do not fail it.
+  `bench-compare --memory --baseline <file>` also fails a job whose peak
+  grows more than 10% over its recorded one.
 
 ---
 

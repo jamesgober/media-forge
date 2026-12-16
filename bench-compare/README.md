@@ -43,12 +43,14 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
   quality-search probes per output, one job at a time (default 51 files).
   It exits with status 1 if any job breaks the bound in plan section 12.1:
   3.5 times the 8-bit decoded input (3 bytes a pixel, 4 with alpha) plus
-  48 bytes per pixel of the largest rendition.
+  56 bytes per pixel of the largest rendition. `--record-baseline <file>`
+  writes each job's peak, keyed by a hash of the photo's bytes and the
+  settings; `--baseline <file>` also exits with status 1 if any job's
+  peak is more than 10% over its recorded one.
 - `-- --service <folder> [files] [runs]`: the same image job through a
   server on loopback and in process, in turn, median of `runs` (default
   200) for a small generated photo and a fifth of that for each corpus
-  file (default 3) at one 320 px JPEG; then a new connection with a
-  capabilities reply, and the X25519 exchange alone. Each service call
+  file (default 3) at one 320 px JPEG; then the X25519 exchange alone. Each service call
   opens its own connection, so the difference includes the handshake.
 
 Both scale modes need `--cap-gb N`: the process puts itself under a hard

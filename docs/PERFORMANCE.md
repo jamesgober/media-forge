@@ -238,12 +238,15 @@ scorer; the rest is turning photos upright before the 16-bit copy.
 
 Plan section 12.1 first asked for at most 2.5x the 8-bit decoded input,
 below the floor of the stages before encoding in a 16-bit pipeline. It
-now asks for at most 3.5x the 8-bit decoded input plus 48 bytes per pixel
+now asks for at most 3.5x the 8-bit decoded input plus 56 bytes per pixel
 of the largest rendition (D-051), and `bench-compare --memory` fails any
-job that breaks that bound. On the 51 photos every job is within it: 71%
-of the bound on average and 99% at most. The tight cases are wide photos
-near 4 megapixels, where encoding and scoring the 2560 px rendition costs
-46 to 47 bytes per pixel of it; the margin there is small.
+job that breaks that bound. The tight cases are wide photos near 4
+megapixels, where encoding and scoring the 2560 px rendition costs 46 to
+47 bytes per pixel of it; 56 leaves about 20% for photos unlike these. On
+the 51 photos every job is within it: 66% of the bound on average and 87%
+at most. With `--baseline`, it also fails any job whose peak is more than
+10% over the peak recorded for the same photo and settings, which catches
+a regression well before the bound does.
 
 ## Quality search
 

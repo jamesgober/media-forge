@@ -123,6 +123,7 @@ let manifest = out.manifest();                   // what was built and what is d
 | `build_deferred(&Original, &RecipeId)` | `Result<Rendition>` | builds one deferred rendition exactly as planned (the 404 path), byte for byte what an eager run makes; looks in the plans of the manifest's presets, every configured preset and the default ladder (a job with other overrides uses `ImageJob::build`) |
 | `reprocess(&Original, preset: &str)` | `Result<ImageOutput>` | after a config or engine change; old names stay valid until the host deletes them |
 | `capabilities()` | `Capabilities` | `decoders`, `encoders` (format and engine), `ffmpeg` (version line when found) |
+| `refresh_capabilities()` | `Capabilities` | the same, looking for ffmpeg again; `capabilities()` looks once per process and keeps the answer |
 | `manifest(&OriginalKey)` | `Result<Option<Manifest>>` | the stored manifest, when there is a store |
 | `submit(ImageJob)` | `Result<Ticket>` | `Ticket::wait()`, `try_wait()` |
 

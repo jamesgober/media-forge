@@ -243,9 +243,23 @@ fn main() {
         return;
     }
     if args.get(1).is_some_and(|a| a == "--memory") {
+        let mut flag = |name: &str| {
+            args.iter().position(|a| a == name).map(|i| {
+                let Some(v) = args.get(i + 1).cloned() else {
+                    eprintln!("{name} needs a file");
+                    std::process::exit(2);
+                };
+                args.drain(i..=i + 1);
+                PathBuf::from(v)
+            })
+        };
+        let baseline = Baseline {
+            check: flag("--baseline"),
+            record: flag("--record-baseline"),
+        };
         let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
         let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(51);
-        if !memory(&corpus(&dir, n), args.get(4).map(String::as_str)) {
+        if !memory(&corpus(&dir, n), args.get(4).map(String::as_str), &baseline) {
             std::process::exit(1);
         }
         return;
@@ -1034,10 +1048,22 @@ fn service(files: &[PathBuf], runs: usize) {
     server.stop().expect("stop");
 }
 
+/// Where `--memory` reads and writes per-photo peaks.
+struct Baseline {
+    /// Fail a job whose peak is more than [`GROWTH_LIMIT`] over this file's.
+    check: Option<PathBuf>,
+    /// Write this run's peaks here.
+    record: Option<PathBuf>,
+}
+
+/// How far a job's peak may grow over its recorded baseline: 10%.
+const GROWTH_LIMIT: f64 = 1.10;
+
 /// Peak heap per whole job against the 8-bit decoded size of the input,
 /// and quality-search probes per output, one job at a time. False if any
-/// job breaks the bound in plan section 12.1.
-fn memory(files: &[PathBuf], formats: Option<&str>) -> bool {
+/// job breaks the bound in plan section 12.1, or grows more than 10% over
+/// its recorded baseline.
+fn memory(files: &[PathBuf], formats: Option<&str>, baseline: &Baseline) -> bool {
     let mut config = Config::default();
     if let Ok(w) = std::env::var("BENCH_WIDTHS") {
         config.set("image.widths", &w).expect("widths");
@@ -1058,8 +1084,14 @@ fn memory(files: &[PathBuf], formats: Option<&str>) -> bool {
     let mut shares = Vec::new();
     let mut misses: Vec<(String, u32, u32, u32, f32)> = Vec::new();
     let mut probes: std::collections::BTreeMap<String, (u64, u64, u64)> = Default::default();
+    // Photos are keyed by a hash of their bytes and the settings, never by
+    // name, so a baseline file says nothing about whose photos they are.
+    let settings = format!("{:?} {:?}", config.image.widths, config.image.formats);
+    let recorded = baseline.check.as_deref().map(|p| read_baseline(p, &settings));
+    let mut keys = Vec::new();
     for f in files {
         let bytes = std::fs::read(f).expect("read");
+        keys.push(fnv1a(&bytes));
         let header = image::ImageReader::new(std::io::Cursor::new(&bytes))
             .with_guessed_format()
             .expect("format")
@@ -1142,7 +1174,7 @@ fn memory(files: &[PathBuf], formats: Option<&str>) -> bool {
         stage_ratios.iter().copied().fold(0.0, f64::max)
     );
     println!(
-        "| share of the bound (3.5x the input plus 48 bytes per pixel of the largest rendition) | {:.0}% | {:.0}% |",
+        "| share of the bound (3.5x the input plus 56 bytes per pixel of the largest rendition) | {:.0}% | {:.0}% |",
         shares.iter().sum::<f64>() / n * 100.0,
         shares.iter().copied().fold(0.0, f64::max) * 100.0
     );
@@ -1171,17 +1203,74 @@ fn memory(files: &[PathBuf], formats: Option<&str>) -> bool {
             shares.len()
         );
     }
+    let mut grown = 0;
+    if let Some(recorded) = &recorded {
+        let mut compared = 0;
+        let mut worst = 0.0f64;
+        for (key, &peak) in keys.iter().zip(&peaks) {
+            let Some(&before) = recorded.get(key) else {
+                continue;
+            };
+            compared += 1;
+            let growth = peak as f64 / before.max(1) as f64;
+            worst = worst.max(growth);
+            if growth > GROWTH_LIMIT {
+                grown += 1;
+            }
+        }
+        println!(
+            "\nAgainst the baseline: {compared} of {} jobs compared, largest change {:+.1}%.",
+            peaks.len(),
+            (worst - 1.0) * 100.0
+        );
+        if grown > 0 {
+            println!("\n**{grown} jobs grew more than 10% over their baseline peak.**");
+        }
+    }
+    if let Some(path) = &baseline.record {
+        let mut text = format!("# media-forge peak heap baseline\nsettings {settings}\n");
+        for (key, peak) in keys.iter().zip(&peaks) {
+            text.push_str(&format!("{key:016x} {peak}\n"));
+        }
+        std::fs::write(path, text).expect("write the baseline");
+        eprintln!("recorded {} peaks", peaks.len());
+    }
     if !misses.is_empty() {
         below_target(&misses);
     }
-    over == 0
+    over == 0 && grown == 0
+}
+
+/// Recorded peaks by photo, from a file `--record-baseline` wrote with the
+/// same settings.
+fn read_baseline(path: &Path, settings: &str) -> std::collections::HashMap<u64, u64> {
+    let text = std::fs::read_to_string(path).expect("read the baseline");
+    let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+    let recorded_settings = lines.next().and_then(|l| l.strip_prefix("settings "));
+    if recorded_settings != Some(settings) {
+        eprintln!("the baseline was recorded with other settings; record it again");
+        std::process::exit(2);
+    }
+    lines
+        .filter_map(|l| {
+            let (key, peak) = l.split_once(' ')?;
+            Some((u64::from_str_radix(key, 16).ok()?, peak.parse().ok()?))
+        })
+        .collect()
+}
+
+/// 64-bit FNV-1a, to key a photo by its bytes.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// The peak-memory bound for one image job (plan section 12.1): 3.5 times
-/// the 8-bit decoded input, plus 48 bytes per pixel of the largest
+/// the 8-bit decoded input, plus 56 bytes per pixel of the largest
 /// rendition, which is encoded and scored while the master is held.
 fn bound(decoded: u64, largest_rendition_pixels: u64) -> u64 {
-    decoded * 7 / 2 + largest_rendition_pixels * 48
+    decoded * 7 / 2 + largest_rendition_pixels * 56
 }
 
 /// The table of renditions below their quality target.

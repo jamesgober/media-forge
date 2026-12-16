@@ -412,12 +412,23 @@ impl Forge {
         }
     }
 
-    /// Engines compiled in and whether ffmpeg was found.
+    /// Engines compiled in and whether ffmpeg was found. ffmpeg is looked
+    /// for once per process and the answer kept; after installing, moving
+    /// or upgrading it, call [`Forge::refresh_capabilities`].
     #[must_use]
     pub fn capabilities(&self) -> Capabilities {
-        let ffmpeg = crate::ffmpeg::Ffmpeg::find(self.inner.config.video.ffmpeg.as_deref())
-            .ok()
-            .map(|f| f.version().to_string());
+        self.capabilities_with(false)
+    }
+
+    /// [`Forge::capabilities`], looking for ffmpeg again rather than using
+    /// the kept answer, which the new one replaces for the whole process.
+    #[must_use]
+    pub fn refresh_capabilities(&self) -> Capabilities {
+        self.capabilities_with(true)
+    }
+
+    fn capabilities_with(&self, refresh: bool) -> Capabilities {
+        let ffmpeg = crate::ffmpeg::version(self.inner.config.video.ffmpeg.as_deref(), refresh);
         let decoders = [
             (Format::Jpeg, cfg!(feature = "jpeg")),
             (Format::Png, cfg!(feature = "png")),
