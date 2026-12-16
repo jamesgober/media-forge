@@ -34,7 +34,18 @@ fn decode(original: &Original, config: &Config) -> Result<codec::Image> {
     crate::worker::decode(original.probe.format, &original.bytes, config)
 }
 
-/// Decode, convert to 16-bit sRGB, turn upright, drop an unused alpha
+/// Turn the decoded pixels upright, then convert them to 16-bit sRGB.
+/// Turning first, at the decoder's sample size, means a rotated photo never
+/// holds two 16-bit copies at once; the result is the same either way.
+fn upright_srgb16(image: codec::Image, config: &Config) -> Result<Frame<u16>> {
+    let (pixels, orientation) = (image.pixels, image.orientation);
+    match pixels {
+        Pixels::U8(f) => color::to_srgb16(&f.oriented(orientation)?, &config.limits),
+        Pixels::U16(f) => color::to_srgb16(&f.oriented(orientation)?, &config.limits),
+    }
+}
+
+/// Decode, turn upright, convert to 16-bit sRGB, drop an unused alpha
 /// channel and cap the long edge.
 pub(crate) fn master(original: &Original, config: &Config) -> Result<Master> {
     if config.metadata.keep_copyright || config.metadata.keep_artist {
@@ -51,12 +62,7 @@ pub(crate) fn master(original: &Original, config: &Config) -> Result<Master> {
         config.image.master_max_edge,
     ))?;
     let image = decode(original, config)?;
-    let srgb = match &image.pixels {
-        Pixels::U8(f) => color::to_srgb16(f, &config.limits)?,
-        Pixels::U16(f) => color::to_srgb16(f, &config.limits)?,
-    };
-    drop(image.pixels);
-    let mut frame = srgb.oriented(image.orientation)?;
+    let mut frame = upright_srgb16(image, config)?;
     if frame.layout().has_alpha() {
         let n = frame.layout().channels();
         if frame
@@ -169,7 +175,7 @@ pub(crate) fn finish(
     };
 
     if planned.lossless {
-        let bytes = encode(planned.format, true, &px, 100, config)?;
+        let bytes = encode(planned.format, true, false, &px, 100, config)?;
         return Ok(Built {
             bytes,
             score: None,
@@ -182,7 +188,7 @@ pub(crate) fn finish(
     // Too small for the metric: one encode at the starting quality.
     let target = planned.target.unwrap_or(config.quality.target_large);
     if px.width() < 8 || px.height() < 8 {
-        let bytes = encode(planned.format, false, &px, first, config)?;
+        let bytes = encode(planned.format, false, false, &px, first, config)?;
         return Ok(Built {
             bytes,
             score: None,
@@ -193,13 +199,29 @@ pub(crate) fn finish(
     }
     let search =
         Search::new(target, config.quality.tolerance, config.quality.max_probes).starting_at(first);
-    let found = quality::search(&search, |q| {
-        let bytes = encode(planned.format, false, &px, q, config)?;
-        let back = decode_u8(planned.format, &bytes, config)?;
-        let back = match_layout(back, px.layout())?;
-        let score = quality::ssimulacra2(&px, &back)?;
-        Ok((bytes, score))
-    })?;
+    let run = |full_chroma: bool| {
+        quality::search(&search, |q| {
+            let bytes = encode(planned.format, false, full_chroma, &px, q, config)?;
+            let back = decode_u8(planned.format, &bytes, config)?;
+            let back = match_layout(back, px.layout())?;
+            let score = quality::ssimulacra2(&px, &back)?;
+            Ok((bytes, score))
+        })
+    };
+    let mut found = run(false)?;
+    // JPEG keeps colour at half resolution (4:2:0) by default, and on fine
+    // colour detail no quality makes up for it. When the target is missed,
+    // search again at full colour resolution (4:4:4) and keep that if it
+    // meets the target or scores higher. Only the pixels decide, so a
+    // deferred build makes the same choice.
+    if planned.format == Format::Jpeg && !found.met {
+        let full = run(true)?;
+        let probes = found.probes + full.probes;
+        if full.met || full.score > found.score {
+            found = full;
+        }
+        found.probes = probes;
+    }
     Ok(Built {
         bytes: found.bytes,
         score: Some(found.score as f32),
@@ -357,6 +379,7 @@ fn match_layout(f: Frame<u8>, want: Layout) -> Result<Frame<u8>> {
 fn encode(
     format: Format,
     lossless: bool,
+    full_chroma: bool,
     px: &Frame<u8>,
     quality: u8,
     config: &Config,
@@ -367,6 +390,11 @@ fn encode(
             px,
             &codec::jpeg::EncodeOptions {
                 quality,
+                chroma: if full_chroma {
+                    codec::jpeg::Chroma::S444
+                } else {
+                    codec::jpeg::Chroma::S420
+                },
                 ..Default::default()
             },
         ),
@@ -438,16 +466,20 @@ pub(crate) fn stages(original: &Original, config: &Config) -> Result<super::Stag
     let t = Instant::now();
     let image = decode(original, config)?;
     let decode = t.elapsed();
+    // Upright first, in the decoder's own sample size, as `master` does.
     let t = Instant::now();
-    let srgb = match &image.pixels {
+    let pixels = match image.pixels {
+        Pixels::U8(f) => Pixels::U8(f.oriented(image.orientation)?),
+        Pixels::U16(f) => Pixels::U16(f.oriented(image.orientation)?),
+    };
+    let orient = t.elapsed();
+    let t = Instant::now();
+    let mut frame = match &pixels {
         Pixels::U8(f) => color::to_srgb16(f, &config.limits)?,
         Pixels::U16(f) => color::to_srgb16(f, &config.limits)?,
     };
     let srgb16 = t.elapsed();
-    drop(image.pixels);
-    let t = Instant::now();
-    let mut frame = srgb.oriented(image.orientation)?;
-    let orient = t.elapsed();
+    drop(pixels);
     let t = Instant::now();
     let edge = config.image.master_max_edge.max(1);
     let (mw, mh) = resize::fit_within(frame.width(), frame.height(), edge, edge);

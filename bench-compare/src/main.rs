@@ -74,12 +74,137 @@ mod heap {
 #[global_allocator]
 static HEAP: heap::Counting = heap::Counting;
 
+/// A hard cap on this process's committed memory, and below-normal
+/// priority: a Windows job object holding only this process. Past the cap
+/// an allocation fails and the run stops, instead of the machine running
+/// short. Elsewhere: the address-space limit (Unix) and `nice`.
+mod cap {
+    #[cfg(windows)]
+    pub fn apply(bytes: u64) -> std::io::Result<()> {
+        use std::ffi::c_void;
+        #[repr(C)]
+        #[derive(Default)]
+        struct Basic {
+            per_process_user_time: i64,
+            per_job_user_time: i64,
+            limit_flags: u32,
+            minimum_working_set: usize,
+            maximum_working_set: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct Extended {
+            basic: Basic,
+            io: [u64; 6],
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory: usize,
+            peak_job_memory: usize,
+        }
+        const JOB_OBJECT_LIMIT_PRIORITY_CLASS: u32 = 0x20;
+        const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x200;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+        const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        unsafe extern "system" {
+            fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(
+                job: *mut c_void,
+                class: i32,
+                info: *const c_void,
+                len: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+            fn GetCurrentProcess() -> *mut c_void;
+        }
+        let info = Extended {
+            basic: Basic {
+                limit_flags: JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+                priority_class: BELOW_NORMAL_PRIORITY_CLASS,
+                ..Basic::default()
+            },
+            job_memory_limit: usize::try_from(bytes).unwrap_or(usize::MAX),
+            ..Extended::default()
+        };
+        // SAFETY: plain Win32 calls with a struct laid out as
+        // JOBOBJECT_EXTENDED_LIMIT_INFORMATION; the job handle stays open
+        // for the life of the process, which keeps the limits.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null()
+                || SetInformationJobObject(
+                    job,
+                    EXTENDED_LIMIT_INFORMATION,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<Extended>() as u32,
+                ) == 0
+                || AssignProcessToJobObject(job, GetCurrentProcess()) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn apply(bytes: u64) -> std::io::Result<()> {
+        #[repr(C)]
+        struct RLimit {
+            cur: u64,
+            max: u64,
+        }
+        unsafe extern "C" {
+            fn setrlimit(resource: i32, limit: *const RLimit) -> i32;
+            fn nice(inc: i32) -> i32;
+        }
+        #[cfg(target_os = "linux")]
+        const RLIMIT_AS: i32 = 9;
+        #[cfg(not(target_os = "linux"))]
+        const RLIMIT_AS: i32 = 5;
+        let l = RLimit {
+            cur: bytes,
+            max: bytes,
+        };
+        // SAFETY: setrlimit reads a valid rlimit; nice takes an integer.
+        unsafe {
+            if setrlimit(RLIMIT_AS, &raw const l) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            nice(10);
+        }
+        Ok(())
+    }
+}
+
 /// The spike's ladder (section 2 of its results).
 const WIDTHS: [u32; 7] = [320, 480, 768, 1080, 1440, 1920, 2560];
 const RUNS: usize = 3;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    // `--cap-gb N` anywhere: a hard memory cap for this process and low
+    // priority, set before any work. Required for the scale modes.
+    let cap = args.iter().position(|a| a == "--cap-gb").map(|i| {
+        let gb: u64 = args
+            .get(i + 1)
+            .and_then(|v| v.parse().ok())
+            .expect("--cap-gb needs a whole number of GiB");
+        args.drain(i..=i + 1);
+        gb
+    });
+    if let Some(gb) = cap {
+        cap::apply(gb << 30).expect("memory cap");
+        eprintln!("capped at {gb} GiB of committed memory, below-normal priority");
+    } else if args
+        .get(1)
+        .is_some_and(|a| a == "--throughput" || a == "--memory")
+    {
+        eprintln!("{} needs --cap-gb N: scale runs are always capped", args[1]);
+        std::process::exit(2);
+    }
     if args.get(1).is_some_and(|a| a == "--resize") {
         resize_only();
         return;
@@ -99,7 +224,7 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "--memory") {
         let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
         let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(51);
-        memory(&corpus(&dir, n));
+        memory(&corpus(&dir, n), args.get(4).map(String::as_str));
         return;
     }
     if args.get(1).is_some_and(|a| a == "--metric") {
@@ -173,10 +298,13 @@ fn main() {
     println!(
         "\nmedia-forge takes {:.2}x the spike's time ({}).\n",
         o_total / s_total,
-        if o_total <= s_total * 0.8 {
-            "meets the target of at least 20% faster"
+        // Section 12.1 as restated (D-047): at most 2.5x at 0.6, 1.5x by 1.0.
+        if o_total <= s_total * 1.5 {
+            "meets both targets: at most 2.5x at 0.6 and 1.5x by 1.0"
+        } else if o_total <= s_total * 2.5 {
+            "meets the 0.6 target of at most 2.5x; 1.0 asks for 1.5x"
         } else {
-            "misses the target of at least 20% faster"
+            "misses the 0.6 target of at most 2.5x"
         }
     );
 
@@ -771,11 +899,25 @@ fn throughput(files: &[PathBuf], threads: Option<usize>) {
 
 /// Peak heap per whole job against the 8-bit decoded size of the input,
 /// and quality-search probes per output, one job at a time.
-fn memory(files: &[PathBuf]) {
-    let config = Config::default();
+fn memory(files: &[PathBuf], formats: Option<&str>) {
+    let mut config = Config::default();
+    if let Ok(w) = std::env::var("BENCH_WIDTHS") {
+        config.set("image.widths", &w).expect("widths");
+        let top = config.image.widths.iter().copied().max().unwrap_or(1);
+        config.image.deferred.retain(|&(_, w)| w <= top);
+    }
+    if let Some(f) = formats {
+        config.set("image.formats", f).expect("formats");
+        config
+            .image
+            .deferred
+            .retain(|(f, _)| config.image.formats.contains(f));
+    }
     let mut ratios = Vec::new();
     let mut peaks = Vec::new();
     let mut times = Vec::new();
+    let mut stage_ratios = Vec::new();
+    let mut misses: Vec<(String, u32, u32, u32, f32)> = Vec::new();
     let mut probes: std::collections::BTreeMap<String, (u64, u64, u64)> = Default::default();
     for f in files {
         let bytes = std::fs::read(f).expect("read");
@@ -785,6 +927,10 @@ fn memory(files: &[PathBuf]) {
             .into_dimensions()
             .expect("dimensions");
         let decoded = u64::from(w) * u64::from(h) * 3;
+        // The stages before encoding alone, then the whole job.
+        let base = heap::reset();
+        std::hint::black_box(media_forge::image::bench_stages(&bytes, &config).expect("stages"));
+        stage_ratios.push((heap::peak() - base) as f64 / decoded as f64);
         let base = heap::reset();
         let t = Instant::now();
         let out = media_forge::image::bench_process(&bytes, &config, true).expect("process");
@@ -792,11 +938,30 @@ fn memory(files: &[PathBuf]) {
         let peak = (heap::peak() - base) as u64;
         peaks.push(peak);
         ratios.push(peak as f64 / decoded as f64);
+        if std::env::var_os("BENCH_VERBOSE").is_some() {
+            eprintln!(
+                "file {}: {w}x{h}, {} outputs, peak {} MiB ({:.2}x), before encoding {:.2}x",
+                peaks.len(),
+                out.renditions.len(),
+                peak >> 20,
+                peak as f64 / decoded as f64,
+                stage_ratios.last().copied().unwrap_or(0.0)
+            );
+        }
         for r in &out.renditions {
             let e = probes.entry(format!("{:?}", r.format)).or_default();
             e.0 += 1;
             e.1 += u64::from(r.probes);
             e.2 += u64::from(r.target_met);
+            if let (false, Some(score), Some(target)) = (r.target_met, r.score, r.target) {
+                misses.push((
+                    format!("{:?}", r.format),
+                    r.width,
+                    r.encoder_quality,
+                    r.probes,
+                    target - score,
+                ));
+            }
         }
     }
     let n = ratios.len() as f64;
@@ -818,6 +983,11 @@ fn memory(files: &[PathBuf]) {
         ratios.iter().copied().fold(0.0, f64::max)
     );
     println!(
+        "| stages before encoding only, against the 8-bit input | {:.2}x | {:.2}x |",
+        stage_ratios.iter().sum::<f64>() / n,
+        stage_ratios.iter().copied().fold(0.0, f64::max)
+    );
+    println!(
         "| seconds per job | {:.2} | {:.2} |\n",
         times.iter().map(Duration::as_secs_f64).sum::<f64>() / n,
         times.iter().map(Duration::as_secs_f64).fold(0.0, f64::max)
@@ -835,4 +1005,34 @@ fn memory(files: &[PathBuf]) {
         all.1 as f64 / all.0.max(1) as f64,
         all.2
     );
+    if misses.is_empty() {
+        return;
+    }
+    println!("\n### Below target\n");
+    println!(
+        "| format | outputs | at quality 100 | probes used up below 100 | other | mean short by | most short by | widths |"
+    );
+    println!("|---|---|---|---|---|---|---|---|");
+    let mut names: Vec<&String> = misses.iter().map(|m| &m.0).collect();
+    names.dedup();
+    names.sort();
+    names.dedup();
+    for name in names {
+        let m: Vec<_> = misses.iter().filter(|m| &m.0 == name).collect();
+        let top = m.iter().filter(|m| m.2 >= 100).count();
+        let used = m.iter().filter(|m| m.2 < 100 && m.3 >= 6).count();
+        let short = m.iter().map(|m| f64::from(m.4)).sum::<f64>() / m.len() as f64;
+        let most = m.iter().map(|m| m.4).fold(0.0, f32::max);
+        let mut widths: std::collections::BTreeMap<u32, usize> = Default::default();
+        for x in &m {
+            *widths.entry(x.1).or_default() += 1;
+        }
+        let widths: Vec<String> = widths.iter().map(|(w, k)| format!("{w}:{k}")).collect();
+        println!(
+            "| {name} | {} | {top} | {used} | {} | {short:.2} | {most:.2} | {} |",
+            m.len(),
+            m.len() - top - used,
+            widths.join(" ")
+        );
+    }
 }

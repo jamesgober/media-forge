@@ -11,6 +11,23 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `PIPELINE_VERSION` is 2, so every derived name changes once. JPEG
+  renditions that miss their target with colour at half resolution
+  (4:2:0), even at quality 100, are searched again at full colour
+  resolution (4:4:4). On 51 stock photos 78 of 336 JPEG renditions missed
+  by 7 points on average before; now all 336 meet it.
+  `quality.max_probes` now bounds each search, so such a JPEG can take up
+  to twice as many encodes.
+- SSIMULACRA2 blurs and sums a row at a time instead of holding seven
+  full-size planes, and makes each smaller scale before converting the
+  current one in place. The scores are the same to the bit. With the
+  next change, mean peak memory per job on 51 stock photos falls from
+  348 to 263 MiB.
+- Photos are turned upright before the 16-bit conversion, so a rotated
+  photo no longer holds two 16-bit copies at once. Same output.
+
 ---
 
 ## [0.5.0] - 2026-12-15

@@ -216,56 +216,92 @@ impl Gaussian {
         }
     }
 
-    /// Blur `src` (w x h) into `dst`, using `tmp` for the horizontal pass.
-    fn blur(&self, src: &[f32], dst: &mut [f32], tmp: &mut [f32], w: usize, h: usize) {
+    /// The horizontal pass over one row.
+    fn horizontal(&self, row: &[f32], out: &mut [f32]) {
         let big_n = self.radius;
-        let at = |row: &[f32], i: isize| {
+        let at = |i: isize| {
             if i >= 0 && (i as usize) < row.len() {
                 f64::from(row[i as usize])
             } else {
                 0.0
             }
         };
-        for (row, out) in src.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
-            let mut prev = [0.0f64; 3];
-            let mut prev2 = [0.0f64; 3];
-            for n in 1 - big_n..w as isize {
-                let sum = at(row, n - big_n - 1) + at(row, n + big_n - 1);
-                let mut total = 0.0;
-                for k in 0..3 {
-                    let o = self.n2[k] * sum - self.d1[k] * prev[k] - prev2[k];
-                    prev2[k] = prev[k];
-                    prev[k] = o;
-                    total += o;
-                }
-                if n >= 0 {
-                    out[n as usize] = total as f32;
-                }
+        let mut prev = [0.0f64; 3];
+        let mut prev2 = [0.0f64; 3];
+        for n in 1 - big_n..row.len() as isize {
+            let sum = at(n - big_n - 1) + at(n + big_n - 1);
+            let mut total = 0.0;
+            for k in 0..3 {
+                let o = self.n2[k] * sum - self.d1[k] * prev[k] - prev2[k];
+                prev2[k] = prev[k];
+                prev[k] = o;
+                total += o;
+            }
+            if n >= 0 {
+                out[n as usize] = total as f32;
             }
         }
-        // Vertical: every column at once, a row at a time.
-        let mut prev = vec![[0.0f64; 3]; w];
-        let mut prev2 = vec![[0.0f64; 3]; w];
-        for n in 1 - big_n..h as isize {
-            let top = n - big_n - 1;
-            let bottom = n + big_n - 1;
-            let top_row = (top >= 0).then(|| &tmp[top as usize * w..][..w]);
-            let bottom_row = (bottom < h as isize).then(|| &tmp[bottom as usize * w..][..w]);
-            for x in 0..w {
-                let sum = f64::from(top_row.map_or(0.0, |r| r[x]))
-                    + f64::from(bottom_row.map_or(0.0, |r| r[x]));
-                let mut total = 0.0;
-                let (p, p2) = (&mut prev[x], &mut prev2[x]);
-                for k in 0..3 {
-                    let o = self.n2[k] * sum - self.d1[k] * p[k] - p2[k];
-                    p2[k] = p[k];
-                    p[k] = o;
-                    total += o;
-                }
-                if n >= 0 {
-                    dst[n as usize * w + x] = total as f32;
-                }
+    }
+
+    /// One step of the vertical pass, every column at once: `top` and
+    /// `bottom` are the horizontally blurred rows `n - N - 1` and
+    /// `n + N - 1` where they are inside the image. Writes output row `n`
+    /// into `out` when given (rows before the first only prime the state).
+    fn vertical_step(
+        &self,
+        top: Option<&[f32]>,
+        bottom: Option<&[f32]>,
+        state: &mut VerticalState,
+        out: Option<&mut [f32]>,
+    ) {
+        let w = state.prev.len();
+        let mut out = out;
+        for x in 0..w {
+            let sum =
+                f64::from(top.map_or(0.0, |r| r[x])) + f64::from(bottom.map_or(0.0, |r| r[x]));
+            let mut total = 0.0;
+            let (p, p2) = (&mut state.prev[x], &mut state.prev2[x]);
+            for k in 0..3 {
+                let o = self.n2[k] * sum - self.d1[k] * p[k] - p2[k];
+                p2[k] = p[k];
+                p[k] = o;
+                total += o;
             }
+            if let Some(out) = out.as_deref_mut() {
+                out[x] = total as f32;
+            }
+        }
+    }
+
+    /// Blur `src` (w x h) into `dst`, using `tmp` for the horizontal pass.
+    #[cfg(test)]
+    fn blur(&self, src: &[f32], dst: &mut [f32], tmp: &mut [f32], w: usize, h: usize) {
+        for (row, out) in src.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
+            self.horizontal(row, out);
+        }
+        let big_n = self.radius;
+        let mut state = VerticalState::new(w);
+        for n in 1 - big_n..h as isize {
+            let (top, bottom) = (n - big_n - 1, n + big_n - 1);
+            let top = (top >= 0).then(|| &tmp[top as usize * w..][..w]);
+            let bottom = (bottom < h as isize).then(|| &tmp[bottom as usize * w..][..w]);
+            let out = (n >= 0).then(|| &mut dst[n as usize * w..][..w]);
+            self.vertical_step(top, bottom, &mut state, out);
+        }
+    }
+}
+
+/// The vertical pass's filter state, per column.
+struct VerticalState {
+    prev: Vec<[f64; 3]>,
+    prev2: Vec<[f64; 3]>,
+}
+
+impl VerticalState {
+    fn new(w: usize) -> Self {
+        Self {
+            prev: vec![[0.0; 3]; w],
+            prev2: vec![[0.0; 3]; w],
         }
     }
 }
@@ -290,84 +326,29 @@ struct ScaleSums {
 
 fn score(mut a: [Vec<f32>; 3], mut b: [Vec<f32>; 3], mut w: usize, mut h: usize) -> f64 {
     let gauss = Gaussian::new();
-    let n = w * h;
-    let mut tmp = vec![0.0f32; n];
-    let mut mu1 = vec![0.0f32; n];
-    let mut mu2 = vec![0.0f32; n];
-    let mut s11 = vec![0.0f32; n];
-    let mut s22 = vec![0.0f32; n];
-    let mut s12 = vec![0.0f32; n];
-    let mut prod = vec![0.0f32; n];
     let mut sums = Vec::with_capacity(SCALES);
-    for scale in 0..SCALES {
-        if w < 8 || h < 8 {
+    // A scale is scored when the one above it was at least 8 x 8 (the
+    // first always is): the reference's stopping rule.
+    let (mut above_w, mut above_h) = (w, h);
+    for _ in 0..SCALES {
+        if above_w < 8 || above_h < 8 {
             break;
         }
-        if scale > 0 {
-            let (na, nw, nh) = downscale(&a, w, h);
-            let (nb, _, _) = downscale(&b, w, h);
-            (a, b, w, h) = (na, nb, nw, nh);
-        }
-        // The next scale is made from linear light, so convert copies.
-        let mut xa = a.clone();
-        let mut xb = b.clone();
+        // The next scale is made from linear light: make it first, then
+        // convert this scale in place (a quarter-size copy instead of two
+        // full-size ones; the same values either way).
+        let (na, nw, nh) = downscale(&a, w, h);
+        let (nb, _, _) = downscale(&b, w, h);
+        let (mut xa, mut xb) = (a, b);
         to_positive_xyb(&mut xa);
         to_positive_xyb(&mut xb);
-        let n = w * h;
-        let (tmp, mu1, mu2, s11, s22, s12, prod) = (
-            &mut tmp[..n],
-            &mut mu1[..n],
-            &mut mu2[..n],
-            &mut s11[..n],
-            &mut s22[..n],
-            &mut s12[..n],
-            &mut prod[..n],
-        );
-        let per_pixel = 1.0 / n as f64;
         let mut s = ScaleSums {
             ssim: [0.0; 6],
             edge: [0.0; 12],
         };
         for c in 0..3 {
-            let (p1, p2) = (&xa[c], &xb[c]);
-            for (o, v) in prod.iter_mut().zip(p1) {
-                *o = v * v;
-            }
-            gauss.blur(prod, s11, tmp, w, h);
-            for (o, v) in prod.iter_mut().zip(p2) {
-                *o = v * v;
-            }
-            gauss.blur(prod, s22, tmp, w, h);
-            for ((o, v1), v2) in prod.iter_mut().zip(p1).zip(p2) {
-                *o = v1 * v2;
-            }
-            gauss.blur(prod, s12, tmp, w, h);
-            gauss.blur(p1, mu1, tmp, w, h);
-            gauss.blur(p2, mu2, tmp, w, h);
-
-            const C2: f32 = 0.0009;
-            let mut ssim = [0.0f64; 2];
-            let mut edge = [0.0f64; 4];
-            for i in 0..n {
-                let (m1, m2) = (mu1[i], mu2[i]);
-                let diff = m1 - m2;
-                let num_m = 1.0 - diff * diff;
-                let num_s = 2.0 * (s12[i] - m1 * m2) + C2;
-                let denom_s = (s11[i] - m1 * m1) + (s22[i] - m2 * m2) + C2;
-                let d = (1.0 - f64::from(num_m * num_s / denom_s)).max(0.0);
-                ssim[0] += d;
-                ssim[1] += d.powi(4);
-
-                let d1 = (1.0 + f64::from((p2[i] - m2).abs()))
-                    / (1.0 + f64::from((p1[i] - m1).abs()))
-                    - 1.0;
-                let artifact = d1.max(0.0);
-                let lost = (-d1).max(0.0);
-                edge[0] += artifact;
-                edge[1] += artifact.powi(4);
-                edge[2] += lost;
-                edge[3] += lost.powi(4);
-            }
+            let (ssim, edge) = channel_sums(&gauss, &xa[c], &xb[c], w, h);
+            let per_pixel = 1.0 / (w * h) as f64;
             s.ssim[c * 2] = per_pixel * ssim[0];
             s.ssim[c * 2 + 1] = (per_pixel * ssim[1]).sqrt().sqrt();
             s.edge[c * 4] = per_pixel * edge[0];
@@ -376,8 +357,93 @@ fn score(mut a: [Vec<f32>; 3], mut b: [Vec<f32>; 3], mut w: usize, mut h: usize)
             s.edge[c * 4 + 3] = (per_pixel * edge[3]).sqrt().sqrt();
         }
         sums.push(s);
+        drop((xa, xb));
+        (above_w, above_h) = (w, h);
+        (a, b, w, h) = (na, nb, nw, nh);
     }
     combine(&sums)
+}
+
+/// One channel of one scale: the SSIM sums (`d` and `d^4`) and the edge
+/// sums (artifact, artifact^4, lost detail, lost^4) over every pixel.
+///
+/// The five blurred planes (the two means, the two variances' second
+/// moments and the cross moment) are made a row at a time: output row `n`
+/// of the vertical pass needs only the horizontally blurred rows `n - N - 1`
+/// and `n + N - 1` and the per-column state, so a ring of `2N + 1` rows
+/// holds all it reads. Each finished row is summed at once, in the order a
+/// pass over whole planes would sum it, so the result is the same.
+fn channel_sums(g: &Gaussian, p1: &[f32], p2: &[f32], w: usize, h: usize) -> ([f64; 2], [f64; 4]) {
+    const C2: f32 = 0.0009;
+    // mu1, mu2, s11, s22, s12.
+    const PLANES: usize = 5;
+    let big_n = g.radius;
+    let ring = 2 * big_n as usize + 1;
+    let mut rows = vec![0.0f32; PLANES * ring * w];
+    let mut states: Vec<VerticalState> = (0..PLANES).map(|_| VerticalState::new(w)).collect();
+    let mut out = vec![0.0f32; PLANES * w];
+    let mut prod = vec![0.0f32; w];
+    let mut ssim = [0.0f64; 2];
+    let mut edge = [0.0f64; 4];
+    // Where row `y` of plane `k` sits in the ring.
+    let at = |k: usize, y: usize| -> std::ops::Range<usize> {
+        let start = (k * ring + y % ring) * w;
+        start..start + w
+    };
+    for n in 1 - big_n..h as isize {
+        let bottom = n + big_n - 1;
+        if bottom < h as isize {
+            // Horizontally blur input row `bottom` of every plane into the
+            // ring, over the row `bottom - ring`, which nothing reads now.
+            let y = bottom as usize;
+            let (r1, r2) = (&p1[y * w..][..w], &p2[y * w..][..w]);
+            for (k, src) in [r1, r2].into_iter().enumerate() {
+                let range = at(k, y);
+                g.horizontal(src, &mut rows[range]);
+            }
+            let products: [fn(f32, f32) -> f32; 3] =
+                [|v1, _| v1 * v1, |_, v2| v2 * v2, |v1, v2| v1 * v2];
+            for (k, f) in products.into_iter().enumerate() {
+                for ((o, &v1), &v2) in prod.iter_mut().zip(r1).zip(r2) {
+                    *o = f(v1, v2);
+                }
+                let range = at(2 + k, y);
+                g.horizontal(&prod, &mut rows[range]);
+            }
+        }
+        let top = n - big_n - 1;
+        for (k, (state, o)) in states.iter_mut().zip(out.chunks_exact_mut(w)).enumerate() {
+            let top = (top >= 0).then(|| &rows[at(k, top as usize)]);
+            let bottom = (bottom < h as isize).then(|| &rows[at(k, bottom as usize)]);
+            g.vertical_step(top, bottom, state, (n >= 0).then_some(o));
+        }
+        if n < 0 {
+            continue;
+        }
+        let y = n as usize;
+        let (r1, r2) = (&p1[y * w..][..w], &p2[y * w..][..w]);
+        let [mu1, mu2, s11, s22, s12] = [0, 1, 2, 3, 4].map(|k| &out[k * w..][..w]);
+        for i in 0..w {
+            let (m1, m2) = (mu1[i], mu2[i]);
+            let diff = m1 - m2;
+            let num_m = 1.0 - diff * diff;
+            let num_s = 2.0 * (s12[i] - m1 * m2) + C2;
+            let denom_s = (s11[i] - m1 * m1) + (s22[i] - m2 * m2) + C2;
+            let d = (1.0 - f64::from(num_m * num_s / denom_s)).max(0.0);
+            ssim[0] += d;
+            ssim[1] += d.powi(4);
+
+            let d1 =
+                (1.0 + f64::from((r2[i] - m2).abs())) / (1.0 + f64::from((r1[i] - m1).abs())) - 1.0;
+            let artifact = d1.max(0.0);
+            let lost = (-d1).max(0.0);
+            edge[0] += artifact;
+            edge[1] += artifact.powi(4);
+            edge[2] += lost;
+            edge[3] += lost.powi(4);
+        }
+    }
+    (ssim, edge)
 }
 
 /// The published weights, in order: channel, scale, norm, then SSIM,

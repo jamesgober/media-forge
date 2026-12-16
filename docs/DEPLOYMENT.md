@@ -9,10 +9,16 @@ except HEIC input, which needs ffmpeg. Video and audio need ffmpeg.
 
 ### Version
 
-- **Required: ffmpeg 8.x**, with `ffprobe` from the same build in the same
-  folder (it is found beside the configured `ffmpeg`).
-- Tested with 8.1.1 (gyan.dev full build on Windows). Older majors are
-  untested and not supported.
+- **Required: ffmpeg 8 or newer**, with `ffprobe` from the same build in
+  the same folder (it is found beside the configured `ffmpeg`).
+- Tested with 8.0.1 (Ubuntu 26.04), 8.1.1 (gyan.dev full build on
+  Windows) and 9.1 (Homebrew on macOS, Chocolatey on Windows). Older
+  majors are untested and not supported.
+- Packaged builds differ in what they include. Ubuntu's has no libvmaf
+  (per-title search uses SSIMULACRA2), Homebrew's has no zimg (HDR
+  sources are refused with `engine.missing`), and Chocolatey's has no
+  SVT-AV1 (AV1 uses libaom, which is slower). The table below says what
+  each pipeline needs.
 - Point the config at it with `video.ffmpeg = "/path/to/ffmpeg"`, or leave
   it unset to use `ffmpeg` on the `PATH`.
 

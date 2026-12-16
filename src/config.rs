@@ -144,7 +144,9 @@ pub struct QualityConfig {
     pub target_small: f32,
     /// The widest "small" width. Default 768.
     pub small_max_width: u32,
-    /// Encodes tried per output at most. Default 6.
+    /// Encodes tried per search at most. Default 6. A JPEG that misses its
+    /// target with colour at half resolution is searched again at full
+    /// colour resolution, so it can take up to twice this.
     pub max_probes: u32,
     /// Stop once a score is at or above the target and within this much of
     /// it. Default 1.5.

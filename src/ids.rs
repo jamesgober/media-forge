@@ -156,7 +156,7 @@ pub struct RecipeId([u8; 32]);
 /// Version of the pipeline's output rules. Bumped whenever a change in this
 /// crate could change output bytes for the same recipe and engines, so every
 /// derived name changes with it.
-pub const PIPELINE_VERSION: u32 = 1;
+pub const PIPELINE_VERSION: u32 = 2;
 
 impl RecipeId {
     /// The 32 bytes.

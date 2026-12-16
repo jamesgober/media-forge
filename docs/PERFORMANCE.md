@@ -2,7 +2,7 @@
 
 Measured numbers for media-forge, how they were taken, and what is not
 measured yet. Targets are in `dev/PLAN.md` section 12.1; decisions taken
-from these numbers are D-032 and D-044 to D-047 there.
+from these numbers are D-032, D-044 to D-047 and D-050 there.
 
 ---
 
@@ -16,9 +16,13 @@ from these numbers are D-032 and D-044 to D-047 there.
   the AVX2 kernels are picked at run time (D-047).
 - **Harness:** `bench-compare/` in the repository, its own workspace,
   never published. Single thread, best of three runs per file.
-- **Corpus:** 12 licensed stock JPEG photos spread evenly through a local
-  folder of 51, mean 26.0 megapixels. They are not in the repository. The
-  plan's corpus of real uploads and the reference Linux box come later.
+- **Corpus:** a local folder of 51 licensed stock photos, mean 20.6
+  megapixels, not in the repository. Tables marked "12 photos" used 12 of
+  them spread evenly through the folder (mean 26.0 megapixels). The plan's
+  corpus of real uploads and the reference Linux box come later.
+- **Memory caps:** whole-job and throughput runs set a hard cap on
+  committed memory (`--cap-gb`: a job object on Windows, `RLIMIT_AS` on
+  Unix) and run at below-normal priority, one run at a time.
 - **Ladder:** widths 320, 480, 768, 1080, 1440, 1920 and 2560.
 
 ## Non-encode image stages against the spike pipeline
@@ -29,7 +33,20 @@ sRGB (gamma) space with integer SIMD. media-forge decodes, converts to
 16-bit sRGB, makes a 4096 px master, and resizes each width from the
 master in linear light with f32 arithmetic, then dithers to 8 bits.
 
-Mean ms per file:
+All 51 photos, mean ms per file (0.6):
+
+| stage | media-forge | spike |
+|---|---|---|
+| decode | 69.8 | 78.9 |
+| to 16-bit sRGB | 22.3 | - |
+| orient | 0.0 | - |
+| master resize (long edge 4096) | 97.3 | - |
+| ladder resize, 7 widths | 238.0 | 102.1 |
+| quantise to 8 bits, 7 widths | 32.4 | - |
+| **total** | **459.9** | **181.0** |
+| against the spike | 2.54x | 1x |
+
+12 photos, mean ms per file, as the work went:
 
 | stage | 0.5 | plain loops | AVX2 kernels | spike |
 |---|---|---|---|---|
@@ -50,10 +67,12 @@ the spike's in the same run, as the last row does.
 for at least 20% faster than the spike (0.8x). The spike resizes 8-bit
 gamma-encoded pixels with integer arithmetic; media-forge resizes 16-bit
 linear light in `f32`, which the plan chose for quality and keeps as the
-default. Section 12.1 now asks for at most 2.5x at 0.6 (met: 2.42x) and
-at most 1.5x by 1.0 single-threaded, with the remaining steps listed
-below. Every change leaves the output bytes as they were (D-044, D-047),
-so `PIPELINE_VERSION` stays 1.
+default. Section 12.1 now asks for at most 2.5x at 0.6 and at most 1.5x
+by 1.0 single-threaded, with the remaining steps listed below. The 12
+photos met it at 2.42x; all 51, which include more photos near 4
+megapixels where the fixed cost of the master weighs more, are at 2.54x,
+just over. Every change to the resize path leaves the output bytes as
+they were (D-044, D-047).
 
 In a real eager job the gap is smaller than this table shows: each width
 is now resized once and shared by its formats (AVIF, WebP and JPEG by
@@ -131,9 +150,15 @@ Ways to close the gap that were measured and rejected, or not taken:
 
 1080 px photo against its JPEG quality 60 round trip, mean ms:
 
-| ours | `ssimulacra2` 0.5 | ratio |
-|---|---|---|
-| 152.3 | 310.4 | 0.49x |
+| photos | ours | `ssimulacra2` 0.5 | ratio |
+|---|---|---|---|
+| 12 | 152.3 | 310.4 | 0.49x |
+| 51, row at a time (0.6) | 125.0 | 272.5 | 0.46x |
+
+Since 0.6 the scorer blurs and sums one row at a time, holding 11 rows
+per plane instead of seven full-size planes, and gives the same scores to
+the bit (checked against the full-plane version at sizes from 8 x 8 to
+640 x 480, odd and lopsided ones included).
 
 Speed target met (at least 20% faster). The scores agree within 0.05 up
 to 257 x 129 (unit test against the crate), but differ more as pictures
@@ -158,8 +183,24 @@ it has not been compared.
 
 ## Throughput with several jobs at once
 
-What a service sees: several images in flight, one per thread, 48 jobs
-(the 12 files four times each). With AVX2 kernels:
+What a service sees: several images in flight, one per thread.
+
+All 32 hardware threads, 204 jobs (the 51 files four times each), capped
+at 24 GiB of committed memory:
+
+| work, 32 threads | wall s | images per hour |
+|---|---|---|
+| non-encode stages, media-forge | 11.2 | 65,308 |
+| non-encode stages, spike | 6.5 | 113,383 |
+| whole job, JPEG ladder of 7 widths searched to target | 128.9 | 5,698 |
+| whole job, default ladder (AVIF, WebP, JPEG), AVIF 1440 px and up deferred | 372.4 | 1,972 |
+| whole job, default ladder, nothing deferred | 1139.8 | 644 |
+
+Deferring the large AVIF renditions, the default, triples the rate at
+which a photo gets its first renditions. AVIF's search is most of the
+eager job's time.
+
+An earlier run, 48 jobs (the 12 photos four times each), AVX2 kernels:
 
 | work, 4 threads | wall s | images per hour |
 |---|---|---|
@@ -167,13 +208,58 @@ What a service sees: several images in flight, one per thread, 48 jobs
 | non-encode stages, spike | 4.8 | 36,375 |
 | whole eager job, JPEG ladder of 7 widths, each searched to its SSIMULACRA2 target | 109.9 | 1,573 |
 
-Only four threads: the machine had about 7 GB of memory left to commit
-while other work ran, a 26 megapixel job peaks near a gigabyte, and runs
-with 32 and even 1 thread failed to allocate. These numbers are a floor
-for this hardware, not its capacity; the full-core run and NFR-7's photos
-per hour belong on the reference box. In the whole job the encoder and
-its quality search take about nine tenths of the time, so the resize
-work above matters less to throughput than the encode settings do.
+Only four threads then: the machine had about 7 GB of memory left to
+commit while other work ran. NFR-7's photos per hour still belong on the
+reference box. In the whole job the encoder and its quality search take
+about nine tenths of the time, so the resize work above matters less to
+throughput than the encode settings do.
+
+## Peak memory per job
+
+Peak heap of one whole job (default ladder, nothing deferred), one job at
+a time, 51 photos, against the 8-bit decoded size of the input:
+
+| | before 0.6 | 0.6 |
+|---|---|---|
+| peak heap, mean MiB | 348 | 263 |
+| peak heap, highest MiB | 666 | 665 |
+| against the 8-bit input, mean | 8.12x | 5.87x |
+| against the 8-bit input, highest | 24.27x | 15.90x |
+| stages before encoding only, mean | 3.23x | 3.23x |
+| stages before encoding only, highest | 4.76x | 4.76x |
+
+The stages before encoding hold the 8-bit decode and its 16-bit copy at
+once, so 3x the 8-bit input is their floor. Large inputs now peak there
+(the highest, an 11648 x 6528 photo, at 3.06x). Small inputs peak later,
+while the largest rendition is encoded and scored: that peak follows the
+2560 px rendition, not the input, so a 4 megapixel photo can reach 16x
+its own decoded size. Most of the fall in the mean is the row-at-a-time
+scorer; the rest is turning photos upright before the 16-bit copy.
+
+Plan section 12.1 asks for at most 2.5x the 8-bit decoded input. With a
+16-bit pipeline that is below the floor of the stages before encoding,
+so the target needs restating; that is open.
+
+## Quality search
+
+Renditions at or above their SSIMULACRA2 target (85, or 80 at 768 px and
+below), 51 photos, default formats:
+
+| format | renditions | before 0.6 | 0.6 | encodes per rendition, 0.6 |
+|---|---|---|---|---|
+| AVIF | 336 | 336 | 336 | 4.10 |
+| JPEG | 336 | 258 | 336 | 4.05 |
+| PNG | 21 | 21 | 21 | 1.00 |
+| WebP | 357 | 341 | 341 | 2.85 |
+
+Every miss was at quality 100, so more encodes would not have helped.
+The JPEG misses (7.3 points short on average, 24.7 at most) came from
+colour at half resolution (4:2:0): from 0.6 a JPEG that misses is
+searched again at full colour resolution (4:4:4), which met every
+target, at the cost of more encodes per JPEG (3.24 before). This changed
+output bytes, so `PIPELINE_VERSION` is 2. WebP's lossy mode has no 4:4:4,
+and 16 of its renditions stay under target, by 1.55 points on average and
+3.32 at most.
 
 ## Isolation workers
 
@@ -194,9 +280,9 @@ default). Workers stay one process per decode (D-046).
 
 - libvips, sharp and ImageMagick: not installed on this machine and not
   downloaded; `bench-compare` runs them when they are on `PATH`.
-- Bytes at equal SSIMULACRA2 against sharp's defaults, peak memory, and
-  photos per hour on the reference box (NFR-7).
+- Bytes at equal SSIMULACRA2 against sharp's defaults, and photos per
+  hour on the reference box (NFR-7).
 - Video against ffmpeg presets: needs the test footage.
 - Loudness against the `ebur128` crate.
 - Worker start-up on Linux.
-- Throughput on all cores (see above), and the AVIF and WebP ladders.
+- The corpus of real phone uploads, for every number above.

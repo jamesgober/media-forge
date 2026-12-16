@@ -38,9 +38,14 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
   with a JPEG ladder, the default ladder with large AVIF deferred, and the
   default ladder with nothing deferred. Each thread holds one job, about a
   gigabyte at its peak for 26 megapixels.
-- `-- --memory <folder> [files]`: peak heap of each whole job (default
+- `-- --memory <folder> [files] [formats]`: peak heap of each whole job (default
   ladder, nothing deferred) against the input's 8-bit decoded size, and
   quality-search probes per output, one job at a time (default 51 files).
+
+Both scale modes need `--cap-gb N`: the process puts itself under a hard
+cap on committed memory (a Windows job object; the address-space limit
+elsewhere) at below-normal priority, so a run can fail but never takes
+the machine down with it. A cap can go with any mode.
 
 AVIF is built without rav1e's assembly here (`avif-asm` needs NASM), so
 AVIF times are slower than a production build's.

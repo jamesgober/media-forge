@@ -111,7 +111,9 @@ fn test_a_photo_gets_every_format_at_every_width() {
             (score - 80.0).abs() <= 1.5 || score > 80.0,
             "{r:?}"
         );
-        assert!(r.probes >= 1 && r.probes <= c.quality.max_probes);
+        // JPEG may search twice: at 4:2:0, then at 4:4:4.
+        let searches = if r.format == Format::Jpeg { 2 } else { 1 };
+        assert!(r.probes >= 1 && r.probes <= searches * c.quality.max_probes);
         assert_eq!(r.content, ContentId::of(&r.bytes));
         assert_eq!(r.name.original(), original.key());
         assert!(r.file_name().starts_with(&format!("default-{}-", r.width)));
