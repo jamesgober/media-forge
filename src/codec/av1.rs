@@ -69,15 +69,67 @@ fn engine(what: &str, code: i32) -> Error {
     Error::engine("rav1d", format!("{what} failed ({code})"))
 }
 
-/// Decode one AV1 still frame (the OBUs of an AVIF item), on its own stack.
-pub(crate) fn decode(obu: &[u8], limits: &Limits) -> Result<Yuv> {
-    super::on_own_stack("rav1d", || decode_here(obu, limits))
-}
+/// The most frames an image item may carry: a layered (progressive) still
+/// has one frame per layer, and AVIF allows up to four layers.
+const MAX_FRAMES: usize = 4;
 
-fn decode_here(obu: &[u8], limits: &Limits) -> Result<Yuv> {
+/// Decode one AV1 still frame (the OBUs of an AVIF item), on its own stack.
+/// `max_pixels` is the size the container declares for this item: no
+/// frame larger than it is decoded, so the cost of a decode follows the
+/// declared size that admission checked, whatever the bitstream claims.
+pub(crate) fn decode(obu: &[u8], max_pixels: u64, limits: &Limits) -> Result<Yuv> {
     if obu.is_empty() {
         return Err(Error::corrupt("av1: empty item"));
     }
+    if frames(obu) > MAX_FRAMES {
+        return Err(Error::corrupt("av1: more frames than an image item holds"));
+    }
+    let max_pixels = max_pixels.min(limits.image_pixels);
+    if max_pixels == 0 {
+        return Err(Error::corrupt("av1: item has no declared size"));
+    }
+    super::on_own_stack("rav1d", || decode_here(obu, max_pixels, limits))
+}
+
+/// Frame and frame header OBUs in an item, counted from the OBU headers
+/// alone. An OBU without a size field runs to the end of the data.
+fn frames(data: &[u8]) -> usize {
+    const FRAME_HEADER: u8 = 3;
+    const FRAME: u8 = 6;
+    let mut at = 0usize;
+    let mut count = 0;
+    while let Some(&header) = data.get(at) {
+        let kind = (header >> 3) & 0x0f;
+        let extension = header & 0x04 != 0;
+        let has_size = header & 0x02 != 0;
+        at += 1 + usize::from(extension);
+        if kind == FRAME_HEADER || kind == FRAME {
+            count += 1;
+        }
+        if !has_size {
+            break;
+        }
+        // leb128 size, at most 8 bytes.
+        let mut size = 0u64;
+        let mut done = false;
+        for i in 0..8 {
+            let Some(&b) = data.get(at) else { break };
+            at += 1;
+            size |= u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            break;
+        }
+        at = at.saturating_add(usize::try_from(size).unwrap_or(usize::MAX));
+    }
+    count
+}
+
+fn decode_here(obu: &[u8], max_pixels: u64, limits: &Limits) -> Result<Yuv> {
     let mut settings = std::mem::MaybeUninit::<Dav1dSettings>::uninit();
     // SAFETY: dav1d_default_settings writes a complete settings struct.
     unsafe { dav1d::dav1d_default_settings(NonNull::new_unchecked(settings.as_mut_ptr())) };
@@ -87,7 +139,9 @@ fn decode_here(obu: &[u8], limits: &Limits) -> Result<Yuv> {
     settings.n_threads = 1;
     settings.max_frame_delay = 1;
     settings.all_layers = 0;
-    settings.frame_size_limit = u32::try_from(limits.image_pixels).unwrap_or(u32::MAX);
+    // rav1d refuses a frame over this many pixels when it parses the
+    // frame header, before it allocates the frame.
+    settings.frame_size_limit = u32::try_from(max_pixels).unwrap_or(u32::MAX);
 
     let mut ctx = Context(None);
     // SAFETY: both pointers are valid for the call; on success rav1d writes

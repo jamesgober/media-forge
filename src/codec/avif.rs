@@ -54,7 +54,9 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
     };
     if let Some(alpha_id) = item.alpha {
         let obu = heif.item_data(alpha_id, limits.image_bytes)?;
-        rgb = attach_alpha(rgb, &av1::decode(&obu, limits)?)?;
+        // Alpha covers the image: no frame larger than the image.
+        let max = u64::from(item.width) * u64::from(item.height);
+        rgb = attach_alpha(rgb, &av1::decode(&obu, max, limits)?)?;
     }
     let pixels = finish(rgb, item.crop)?;
     Ok(Image {
@@ -65,9 +67,15 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
 
 /// Decode one AV1 item to YUV, with the container's colour description
 /// taking precedence over the bitstream's.
-fn decode_yuv(heif: &Heif<'_>, id: u32, item: &ImageItem, limits: &Limits) -> Result<Yuv> {
+fn decode_yuv(
+    heif: &Heif<'_>,
+    id: u32,
+    item: &ImageItem,
+    max_pixels: u64,
+    limits: &Limits,
+) -> Result<Yuv> {
     let obu = heif.item_data(id, limits.image_bytes)?;
-    let mut yuv = av1::decode(&obu, limits)?;
+    let mut yuv = av1::decode(&obu, max_pixels, limits)?;
     if let Some(ColorInfo::Nclx {
         primaries,
         transfer,
@@ -84,7 +92,8 @@ fn decode_yuv(heif: &Heif<'_>, id: u32, item: &ImageItem, limits: &Limits) -> Re
 }
 
 fn decode_item(heif: &Heif<'_>, id: u32, item: &ImageItem, limits: &Limits) -> Result<Rgb> {
-    let yuv = decode_yuv(heif, id, item, limits)?;
+    let max = u64::from(item.width) * u64::from(item.height);
+    let yuv = decode_yuv(heif, id, item, max, limits)?;
     if (yuv.width, yuv.height) != (item.width, item.height) {
         return Err(Error::corrupt("avif: coded size differs from ispe"));
     }
@@ -96,11 +105,19 @@ fn decode_grid(heif: &Heif<'_>, item: &ImageItem, limits: &Limits) -> Result<Rgb
         .grid
         .as_ref()
         .ok_or_else(|| Error::corrupt("avif: grid without layout"))?;
+    // Every tile has the first tile's declared size (checked by the
+    // container parser), and no tile frame may be larger.
+    let first = *grid
+        .tiles
+        .first()
+        .ok_or_else(|| Error::corrupt("avif: empty grid"))?;
+    let tile = heif.image_item(first)?;
+    let max = u64::from(tile.width) * u64::from(tile.height);
     let mut canvas = Canvas::new(grid.width, grid.height);
     for (k, &tile_id) in grid.tiles.iter().enumerate() {
         let col = k as u32 % grid.columns;
         let row = k as u32 / grid.columns;
-        let yuv = decode_yuv(heif, tile_id, item, limits)?;
+        let yuv = decode_yuv(heif, tile_id, item, max, limits)?;
         let (tw, th) = (yuv.width, yuv.height);
         canvas.put(yuv.to_rgb()?, col * tw, row * th)?;
     }
@@ -373,6 +390,32 @@ mod tests {
             })
             .unwrap();
         assert_eq!(small.join().unwrap().unwrap(), 64);
+    }
+
+    /// A bitstream frame larger than the container declares is refused by
+    /// rav1d while it parses the frame header, not decoded and then
+    /// compared: a small file cannot buy a large decode.
+    #[test]
+    fn test_frames_larger_than_declared_are_refused_before_decoding() {
+        let big = encode(&pattern(256, 192, Layout::Rgb), &EncodeOptions::default()).unwrap();
+        let limits = Limits::default();
+        assert_eq!(decode(&big, &limits).unwrap().pixels.width(), 256);
+        let at = big.windows(4).position(|w| w == b"ispe").unwrap();
+        let mut lying = big.clone();
+        lying[at + 8..at + 16].copy_from_slice(&[0, 0, 0, 16, 0, 0, 0, 12]);
+        let e = decode(&lying, &limits).unwrap_err();
+        assert_eq!(e.code(), "refused.corrupt", "{e}");
+        // Refused at the frame header, not after a full decode.
+        assert!(!e.to_string().contains("coded size differs"), "{e}");
+        assert!(super::av1::decode(&[], 1, &limits).is_err());
+    }
+
+    #[test]
+    fn test_items_with_too_many_frames_are_refused() {
+        // Five empty frame OBUs, each with a size field.
+        let five = [0x32u8, 0x00].repeat(5);
+        let e = super::av1::decode(&five, 64, &Limits::default()).unwrap_err();
+        assert!(e.to_string().contains("more frames"), "{e}");
     }
 
     #[test]

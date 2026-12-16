@@ -33,6 +33,12 @@
   non-exhaustive.
 
 ### Fixed
+- AVIF: an AV1 frame larger than the size its item declares is refused
+  while rav1d reads the frame header, before the frame is allocated. It
+  was decoded first and refused after, so a few hundred bytes declaring a
+  small image could make the decoder build a 100 megapixel frame, once
+  per grid tile. An item with more than four frames (the most a layered
+  still has) is refused before decoding.
 - AVIF decoding no longer leaks 48 bytes a picture. rav1d 1.1's
   `dav1d_picture_unref` leaves a new allocation in the picture it resets;
   the decoder adapter now frees it. With the default isolation the decode
