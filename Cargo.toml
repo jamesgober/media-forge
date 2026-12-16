@@ -35,7 +35,7 @@ authors = ["James Gober <me@jamesgober.com>"]
 exclude = [".github/", ".dev/", ".claude/", "dev/", "fuzz/", "bench-compare/", "tests/data/"]
 
 [package.metadata.docs.rs]
-all-features = true
+features = ["images", "service", "jxl"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
@@ -85,6 +85,12 @@ heic = []
 
 # JPEG XL input through jxl-rs (pure Rust).
 jxl = ["dep:jxl", "dep:bytemuck"]
+
+# FOR TESTS ONLY. The isolation worker obeys two extra requests, crash and
+# hang, so tests can show that a failing worker fails only its own job.
+# The library and the worker print a warning when it is compiled in. Never
+# enable it in a build that takes uploads.
+test-hooks = []
 
 
 # The isolation worker: decoders the policy isolates run in this program

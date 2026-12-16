@@ -1,6 +1,8 @@
 //! The isolation worker as a real process: it decodes what the library
 //! decodes, a hostile file fails one job and never the caller, its memory
-//! limit holds, and the pipeline sends AVIF through it by default.
+//! limit holds, and the pipeline sends AVIF through it by default. With the
+//! `test-hooks` feature, a forced crash and a forced hang each fail only
+//! their own request.
 #![cfg(all(
     feature = "avif",
     feature = "jpeg",
@@ -177,4 +179,62 @@ fn test_worker_start_up_cost() {
         worker.as_secs_f64() * 1e3,
         local.as_secs_f64() * 1e3
     );
+}
+
+/// A forced crash (the `test-hooks` abort request, made after the worker
+/// has limited and sandboxed itself) fails that request and nothing else:
+/// pipeline jobs through workers beside it finish, and so does the next.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn test_worker_crash_fails_only_its_job() {
+    use media_forge::worker::crash_worker;
+    let limits = Limits::default();
+    let seed = avif_seed();
+    let mut c = Config::default();
+    c.set("image.widths", "40").expect("set");
+    c.set("worker_program", WORKER).expect("set");
+    let forge = Forge::new(c).expect("forge");
+    let o = forge.ingest(&seed).expect("ingest");
+    let crashes = std::thread::spawn(move || {
+        (0..4)
+            .map(|_| crash_worker(std::path::Path::new(WORKER), &limits).unwrap_err())
+            .collect::<Vec<_>>()
+    });
+    let beside = forge.image(&o).run().expect("a job beside the crashes");
+    for e in crashes.join().expect("the crashing side returns") {
+        assert_eq!(e.code(), "worker.failed", "{e}");
+        // Ended by the crash, not refused as an unknown request (exit 2).
+        let crashed = if cfg!(windows) {
+            "0xc0000409"
+        } else {
+            "signal"
+        };
+        assert!(e.to_string().contains(crashed), "{e}");
+    }
+    let after = forge.image(&o).run().expect("the next job");
+    assert_eq!(after, beside);
+}
+
+/// A forced hang (the `test-hooks` spin request) is stopped at the time
+/// limit and fails only that request; a job beside it finishes.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn test_worker_hang_is_stopped_at_the_time_limit() {
+    use media_forge::worker::hang_worker;
+    use std::time::{Duration, Instant};
+    let mut limits = Limits::default();
+    limits.image_time_ms = 1000;
+    let t = Instant::now();
+    let hang = std::thread::spawn(move || hang_worker(std::path::Path::new(WORKER), &limits));
+    let seed = avif_seed();
+    decode_with_worker(WORKER, Format::Avif, &seed, &Limits::default()).expect("a job beside it");
+    let e = hang.join().expect("the hanging side returns").unwrap_err();
+    let took = t.elapsed();
+    assert_eq!(e.code(), "worker.failed", "{e}");
+    // Stopped at the limit (wall time, or CPU time on Unix), not long
+    // after it, and not refused at once as an unknown request.
+    let m = e.to_string();
+    assert!(m.contains("timed out") || m.contains("signal"), "{m}");
+    assert!(took >= Duration::from_millis(500), "{took:?}");
+    assert!(took < Duration::from_secs(15), "{took:?}");
 }

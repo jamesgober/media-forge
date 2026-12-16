@@ -81,7 +81,7 @@ pub enum Error {
 }
 
 /// Every code `Error::code` can return.
-pub const CODES: [&str; 30] = [
+pub const CODES: [&str; 29] = [
     "busy",
     "config.invalid",
     "engine.failed",
@@ -99,7 +99,6 @@ pub const CODES: [&str; 30] = [
     "refused.memory",
     "refused.metadata",
     "refused.pixels",
-    "refused.polyglot",
     "refused.streams",
     "refused.truncated",
     "refused.type",
@@ -207,11 +206,6 @@ pub enum Refusal {
     /// The structure is invalid.
     Corrupt {
         /// What was wrong, in a few words.
-        reason: &'static str,
-    },
-    /// The file carries another format after or inside itself.
-    Polyglot {
-        /// What was found.
         reason: &'static str,
     },
 }
@@ -360,7 +354,6 @@ impl Refusal {
             Refusal::MetadataTooLarge { .. } => "refused.metadata",
             Refusal::Truncated { .. } => "refused.truncated",
             Refusal::Corrupt { .. } => "refused.corrupt",
-            Refusal::Polyglot { .. } => "refused.polyglot",
         }
     }
 }
@@ -481,7 +474,6 @@ impl fmt::Display for Refusal {
             }
             Refusal::Truncated { at } => write!(f, "data ends early in {at}"),
             Refusal::Corrupt { reason } => write!(f, "corrupt: {reason}"),
-            Refusal::Polyglot { reason } => write!(f, "file carries another format: {reason}"),
         }
     }
 }
@@ -575,7 +567,6 @@ mod tests {
             }),
             Error::Refused(Refusal::Truncated { at: "x" }),
             Error::Refused(Refusal::Corrupt { reason: "x" }),
-            Error::Refused(Refusal::Polyglot { reason: "x" }),
             Error::unsupported("format", "x"),
             Error::EngineMissing {
                 engine: "ffmpeg",

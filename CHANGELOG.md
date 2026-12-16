@@ -17,6 +17,21 @@
   `Forge::refresh_capabilities` looks again, after ffmpeg is installed,
   moved or upgraded.
 
+### Added
+- The `test-hooks` feature, for tests only: the isolation worker crashes
+  or hangs on request, so the tests show that a crashed or hung worker
+  fails only its own job while jobs beside it finish. Off by default; the
+  library and the worker print a warning when it is compiled in, and CI
+  checks that no other feature, the published package or the release
+  worker has it.
+
+### Removed
+- `Refusal::Polyglot` and the `refused.polyglot` code. Nothing raised
+  them: data after an image is accepted (phones append motion photos and
+  gain maps) and never reaches an output, as `docs/SECURITY.md` says. A
+  strict mode that refuses it would add a new variant; `Refusal` is
+  non-exhaustive.
+
 ### Fixed
 - Image jobs now stop at `limits.image_time_ms` with `limit.time`. The
   limit was applied to isolated decodes only; it is now checked between

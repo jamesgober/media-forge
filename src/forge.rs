@@ -69,6 +69,7 @@ impl ForgeBuilder {
 
     /// Validate the config and the marks it names, and build.
     pub fn build(self) -> Result<Forge> {
+        crate::worker::warn_test_hooks();
         self.config.validate()?;
         let mut problems = Vec::new();
         for name in self.marks.keys() {

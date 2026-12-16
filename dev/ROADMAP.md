@@ -85,3 +85,6 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 
 ## v0.9.0 - Beta and release candidates
 - [ ] API review against the simplicity rule; docs complete; freeze.
+
+## Later
+- [ ] Strict input mode for hosts that serve originals: refuse data after the image and files that also read as another format, with a new `Refusal` variant (the enum is non-exhaustive, so adding one breaks no one).

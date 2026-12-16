@@ -116,6 +116,28 @@ jobs:
           cargo fuzz run --target x86_64-unknown-linux-gnu service -- -max_total_time=60 -rss_limit_mb=2048
           cargo fuzz run --target x86_64-unknown-linux-gnu simd -- -max_total_time=60 -rss_limit_mb=2048
 
+  release:
+    name: Release build and package leave test-hooks off
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: No feature but test-hooks itself turns it on
+        run: python3 .github/check-test-hooks.py Cargo.toml
+      - name: The published package leaves it off
+        run: |
+          cargo package --no-verify --allow-dirty
+          tar -xzf target/package/media-forge-*.crate -C target/package
+          python3 .github/check-test-hooks.py target/package/media-forge-*/Cargo.toml
+      - name: The release worker has no test hooks
+        run: |
+          cargo build --release --bin media-forge-worker
+          if grep -q "test-hooks" target/release/media-forge-worker; then
+            echo "the release worker was built with test-hooks"
+            exit 1
+          fi
+
   security:
     name: Security (audit + deny)
     runs-on: ubuntu-latest

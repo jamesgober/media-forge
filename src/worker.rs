@@ -43,6 +43,33 @@ const HEADER: usize = 4 + 1 + 1 + 10 * 8;
 const KIND_DECODE: u8 = 1;
 const KIND_ALLOCATE: u8 = 2;
 const KIND_PROBE: u8 = 3;
+/// Test request (`test-hooks` only): abort the worker.
+#[cfg(feature = "test-hooks")]
+const KIND_CRASH: u8 = 4;
+/// Test request (`test-hooks` only): spin until stopped.
+#[cfg(feature = "test-hooks")]
+const KIND_HANG: u8 = 5;
+
+/// The warning printed once per process when the `test-hooks` feature is
+/// compiled in: the worker in such a build crashes or hangs on request.
+#[cfg(feature = "test-hooks")]
+#[allow(
+    clippy::print_stderr,
+    reason = "the warning must reach whoever runs the build"
+)]
+pub(crate) fn warn_test_hooks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "WARNING: media-forge was built with the `test-hooks` feature. Its isolation \
+             worker crashes or hangs on request, for tests. Never use this build for real \
+             uploads."
+        );
+    });
+}
+
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) fn warn_test_hooks() {}
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
@@ -68,6 +95,7 @@ pub fn run_if_worker() {
 /// reply (a frame or an error) was written, 2 when the request itself was
 /// unreadable.
 pub fn main() -> i32 {
+    warn_test_hooks();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     match serve(&mut input, &mut output) {
@@ -159,6 +187,14 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
             let detail = probe(&controls);
             output.write_all(&error_reply(&Error::Isolation { detail }))
         }
+        // Test requests, after the limits and the sandbox are in place, as
+        // a decoder's crash or hang would be.
+        #[cfg(feature = "test-hooks")]
+        KIND_CRASH => std::process::abort(),
+        #[cfg(feature = "test-hooks")]
+        KIND_HANG => loop {
+            std::hint::spin_loop();
+        },
         _ => Err(io::Error::from(io::ErrorKind::InvalidData)),
     }
 }
@@ -714,6 +750,30 @@ pub fn probe_worker(program: &Path, limits: &Limits) -> Result<String> {
             detail: "probe: unexpected image".into(),
         }),
     }
+}
+
+/// Ask a worker to crash: it aborts after limiting and sandboxing itself.
+/// Always an error, `worker.failed` (tests of crash containment;
+/// `test-hooks` only).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn crash_worker(program: &Path, limits: &Limits) -> Result<()> {
+    test_request(program, KIND_CRASH, limits)
+}
+
+/// Ask a worker to hang: it spins until the time limit stops it. Always an
+/// error, `worker.failed` (tests of the time limit; `test-hooks` only).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn hang_worker(program: &Path, limits: &Limits) -> Result<()> {
+    test_request(program, KIND_HANG, limits)
+}
+
+#[cfg(feature = "test-hooks")]
+fn test_request(program: &Path, kind: u8, limits: &Limits) -> Result<()> {
+    let request = header(kind, Format::Avif, limits);
+    let reply = exchange(program, &request, limits)?;
+    parse_reply(&reply, &Limits::default()).map(|_| ())
 }
 
 /// Decode in a worker from `program` (tests and tools; the pipeline goes

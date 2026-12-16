@@ -463,7 +463,7 @@ let local: Box<dyn Processor> = Box::new(Forge::new(config)?);  // same calls ei
 
 | Variant | `code()` | Means | What to do |
 |---|---|---|---|
-| `Refused(Refusal)` | `refused.type`, `refused.type_mismatch`, `refused.forbidden`, `refused.empty`, `refused.bytes`, `refused.pixels`, `refused.dimensions`, `refused.frames`, `refused.duration`, `refused.streams`, `refused.frame_rate`, `refused.memory`, `refused.metadata`, `refused.truncated`, `refused.corrupt`, `refused.polyglot` | the input broke a limit or is not what it claims | tell the uploader; retrying fails the same way |
+| `Refused(Refusal)` | `refused.type`, `refused.type_mismatch`, `refused.forbidden`, `refused.empty`, `refused.bytes`, `refused.pixels`, `refused.dimensions`, `refused.frames`, `refused.duration`, `refused.streams`, `refused.frame_rate`, `refused.memory`, `refused.metadata`, `refused.truncated`, `refused.corrupt` | the input broke a limit or is not what it claims | tell the uploader; retrying fails the same way |
 | `Unsupported` | `unsupported` | valid, but this build or config does not handle it | enable the feature named in the message, or convert first |
 | `EngineMissing` | `engine.missing` | a program or capability is missing | install what the message names |
 | `Engine` | `engine.failed` | an engine failed on input that passed every check | report the file; the original is kept |
@@ -502,5 +502,6 @@ let local: Box<dyn Processor> = Box::new(Forge::new(config)?);  // same calls ei
 | `avif-asm` | no | rav1e x86_64 assembly (needs NASM) |
 | `heic` | via `images` | our HEIF container; HEVC tiles through ffmpeg |
 | `jxl` | no | jxl-rs decode |
+| `test-hooks` | no | for tests only: the worker crashes or hangs on request; the library and the worker print a warning when it is compiled in. Never in a build that takes uploads |
 
 With no features the crate has no dependencies and offers sniffing, probing, limits, frames and config.
