@@ -71,7 +71,8 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 
 ## v0.6.0 - Optimisation
 - [ ] Full comparison against libvips, sharp, ImageMagick and ffmpeg presets at equal perceptual quality; `docs/PERFORMANCE.md`.
-  - Harness `bench-compare/`; spike pipeline and SSIMULACRA2 measured; resize faster with the same bytes (D-044, D-047); non-encode stages 2.4x the spike, target restated (D-047).
+  - Harness `bench-compare/`; spike pipeline and SSIMULACRA2 measured; resize faster with the same bytes (D-044, D-047); non-encode stages 2.4x the spike on 12 photos and 2.54x on all 51, target restated (D-047).
+  - Throughput on all 32 threads, peak memory per job and the quality search measured on 51 photos; every JPEG rendition now meets its target and mean peak memory fell a quarter (D-050). The peak-memory target needs restating for a 16-bit pipeline.
   - libvips, sharp, ImageMagick, real uploads, video footage and the reference box still to come.
 - [x] Shrink-on-load and SIMD decisions (O-6) made from measurements.
   - Shrink-on-load: not at 0.6 (D-045). Worker reuse: no (D-046). SIMD: kernels in `src/sys` (D-047).
