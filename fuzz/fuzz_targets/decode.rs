@@ -17,12 +17,17 @@
 //! - `MEDIA_FORGE_FUZZ_SAVE_PANICS=<folder>` writes each panicking input,
 //!   and where it panicked, to that folder from the panic hook, which runs
 //!   before the abort, so those crashes can be told apart.
+//! - `MEDIA_FORGE_FUZZ_CURRENT_INPUT=<folder>` writes each input to
+//!   `current-input-<process id>` in that folder before decoding it and
+//!   removes the file after. A file left behind is the input a process
+//!   died on, however it died (an abort that skips every hook included).
 #![no_main]
 
 use std::sync::{Mutex, Once, OnceLock};
 
 static SKIP_AV1: OnceLock<bool> = OnceLock::new();
 static SAVE_PANICS: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+static CURRENT_INPUT: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
 static CURRENT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static HOOK: Once = Once::new();
 
@@ -40,7 +45,20 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             c.extend_from_slice(data);
         }
     }
+    let current = CURRENT_INPUT.get_or_init(|| {
+        std::env::var_os("MEDIA_FORGE_FUZZ_CURRENT_INPUT").map(|dir| {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            dir.join(format!("current-input-{}", std::process::id()))
+        })
+    });
+    if let Some(path) = current {
+        let _ = std::fs::write(path, data);
+    }
     media_forge::testdata::harness::fuzz_decode(data);
+    if let Some(path) = current {
+        let _ = std::fs::remove_file(path);
+    }
 });
 
 /// Chain a panic hook that saves the input being decoded, then runs the
