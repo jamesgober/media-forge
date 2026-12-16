@@ -703,7 +703,13 @@ impl Config {
             "job_memory" => l.job_memory = parse_size(key, v)?,
             "memory_total" => l.memory_total = parse_size(key, v)?,
             "queue_jobs" => l.queue_jobs = parse_u32(key, v)?,
-            "image_time_ms" => l.image_time_ms = parse_duration_ms(key, v)?,
+            "image_time_ms" => {
+                l.image_time_ms = if v.trim() == "auto" {
+                    None
+                } else {
+                    Some(parse_duration_ms(key, v)?)
+                };
+            }
             "video_time_ms" => l.video_time_ms = parse_duration_ms(key, v)?,
             "audio_time_ms" => l.audio_time_ms = parse_duration_ms(key, v)?,
             _ => return Err(Error::Config(vec![format!("unknown key {key:?}")])),
@@ -878,7 +884,7 @@ impl Config {
             ("limits.job_memory", l.job_memory),
             ("limits.memory_total", l.memory_total),
             ("limits.queue_jobs", u64::from(l.queue_jobs)),
-            ("limits.image_time_ms", l.image_time_ms),
+            ("limits.image_time_ms", l.image_time_ms.unwrap_or(1)),
             ("limits.video_time_ms", l.video_time_ms),
             ("limits.audio_time_ms", l.audio_time_ms),
         ] {
@@ -1011,6 +1017,18 @@ mod tests {
             panic!("expected config problems")
         };
         assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn test_image_time_limit_is_auto_or_set() {
+        let mut c = Config::default();
+        assert_eq!(c.limits.image_time_ms, None);
+        c.set("limits.image_time_ms", "90s").unwrap();
+        assert_eq!(c.limits.image_time_ms, Some(90_000));
+        c.set("limits.image_time_ms", "auto").unwrap();
+        assert_eq!(c.limits.image_time_ms, None);
+        c.limits.image_time_ms = Some(0);
+        assert!(c.validate().is_err());
     }
 
     #[test]

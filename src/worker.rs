@@ -111,7 +111,7 @@ fn os_limits(limits: &Limits) -> (u64, u64) {
     let slack: u64 = if cfg!(windows) { 256 << 20 } else { 1 << 30 };
     (
         limits.job_memory.saturating_add(slack),
-        limits.image_time_ms,
+        limits.image_time_ms_for(limits.image_pixels),
     )
 }
 
@@ -247,9 +247,10 @@ pub(crate) fn isolated(policy: Isolation, format: Format) -> bool {
     }
 }
 
-/// Decode an untrusted file as the config's isolation policy says.
+/// Decode an untrusted file as the config's isolation policy says. A
+/// worker gets the job's time limit for `pixels`, the declared size.
 #[cfg_attr(not(feature = "hash"), allow(dead_code))]
-pub(crate) fn decode(format: Format, data: &[u8], config: &Config) -> Result<Image> {
+pub(crate) fn decode(format: Format, data: &[u8], pixels: u64, config: &Config) -> Result<Image> {
     if !isolated(config.isolation, format) {
         return decode_in_process(format, data, &config.limits, config.video.ffmpeg.as_deref());
     }
@@ -272,7 +273,9 @@ pub(crate) fn decode(format: Format, data: &[u8], config: &Config) -> Result<Ima
             });
         }
     };
-    decode_isolated(&program, format, data, &config.limits)
+    let mut limits = config.limits.clone();
+    limits.image_time_ms = Some(limits.image_time_ms_for(pixels));
+    decode_isolated(&program, format, data, &limits)
 }
 
 /// Decode in a worker started from `program`.
@@ -296,7 +299,7 @@ fn exchange(program: &Path, request: &[u8], limits: &Limits) -> Result<Vec<u8>> 
     let mut cmd = Command::new(program);
     cmd.arg(FLAG).env(ENV, "1");
     let max_out = max_reply(limits);
-    let timeout = Duration::from_millis(limits.image_time_ms.max(1));
+    let timeout = Duration::from_millis(limits.image_time_ms_for(limits.image_pixels).max(1));
     // The worker limits itself; where it cannot bound its memory (macOS),
     // this side stops it past the same budget.
     let child = crate::sys::ChildLimits {
@@ -403,7 +406,7 @@ fn header(kind: u8, format: Format, l: &Limits) -> Vec<u8> {
         u64::from(l.heif_items),
         u64::from(l.heif_tiles),
         l.job_memory,
-        l.image_time_ms,
+        l.image_time_ms_for(l.image_pixels),
     ] {
         v.extend_from_slice(&w.to_le_bytes());
     }
@@ -440,7 +443,7 @@ fn parse_header(h: &[u8; HEADER]) -> io::Result<(u8, Format, Limits)> {
         heif_items: u32w(6)?,
         heif_tiles: u32w(7)?,
         job_memory: w(8),
-        image_time_ms: w(9),
+        image_time_ms: Some(w(9)),
         ..Limits::default()
     };
     Ok((h[4], format, limits))

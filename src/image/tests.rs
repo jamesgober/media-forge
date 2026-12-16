@@ -84,13 +84,29 @@ fn test_image_jobs_stop_at_their_wall_time_limit() {
     let out = run(&c, &BTreeMap::new(), &original, &request).unwrap();
     let recipe = out.renditions[0].recipe;
     // A limit already passed stops the job between steps.
-    c.limits.image_time_ms = 0;
+    c.limits.image_time_ms = Some(0);
     let e = run(&c, &BTreeMap::new(), &original, &request).unwrap_err();
     assert_eq!(e.code(), "limit.time", "{e}");
     let e = build_recipe(&c, &BTreeMap::new(), &original, &[request], &recipe).unwrap_err();
     assert_eq!(e.code(), "limit.time", "{e}");
     // The longest limit never fires.
     assert!(Deadline::after_ms(u64::MAX).check().is_ok());
+}
+
+#[test]
+fn test_image_jobs_get_a_time_limit_from_their_declared_size() {
+    use crate::limits::{IMAGE_TIME_BASE_MS, IMAGE_TIME_PER_MEGAPIXEL_MS};
+    let bytes = jpeg(&photo(160, 120, 1));
+    let mut c = small_config();
+    let original = Original::new(&bytes, &c.limits).unwrap();
+    c.limits.image_time_ms = None;
+    // 19,200 pixels: the base and one started megapixel.
+    assert_eq!(
+        time_ms(&c.limits, &original),
+        IMAGE_TIME_BASE_MS + IMAGE_TIME_PER_MEGAPIXEL_MS
+    );
+    c.limits.image_time_ms = Some(7);
+    assert_eq!(time_ms(&c.limits, &original), 7);
 }
 
 #[test]

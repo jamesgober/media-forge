@@ -12,6 +12,12 @@
 ## [Unreleased]
 
 ### Changed
+- The image time limit follows the image: 30 s plus 27 s for each
+  megapixel its headers declare, at most 15 min, for the job and its
+  isolated decode alike. `limits.image_time_ms` is now an `Option`: `None`
+  (the default, or `auto` in a config file) for this, or a figure that
+  applies to every image, up or down. It was a fixed 120 s, which stopped
+  large photos once jobs checked it between steps.
 - `Forge::capabilities` looks for ffmpeg once per process and keeps the
   answer, instead of starting ffmpeg on every call (about 35 ms each).
   `Forge::refresh_capabilities` looks again, after ffmpeg is installed,
@@ -39,6 +45,9 @@
   small image could make the decoder build a 100 megapixel frame, once
   per grid tile. An item with more than four frames (the most a layered
   still has) is refused before decoding.
+- HEIC: ffmpeg's decoder is told the largest picture a tile may be
+  (`-max_pixels`), so an HEVC picture larger than its item declares is
+  refused before it is decoded rather than after.
 - HEIF grids (AVIF and HEIC): a tile side may be at most twice the
   image's, or 2048 pixels. With a single row or column the tile size was
   not bounded, so a grid declaring a small image could make each tile

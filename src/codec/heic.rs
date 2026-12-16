@@ -280,9 +280,14 @@ fn decode_tiles(
         .ok_or_else(|| Error::corrupt("heic: tile sizes overflow"))?;
     limits.check_memory(canvas_bytes.saturating_add(expected as u64))?;
 
+    // The decoder refuses any picture larger than a declared tile, before
+    // it decodes it.
+    let tile_pixels = (u64::from(width) * u64::from(height)).to_string();
     let args: Vec<String> = [
         "-protocol_whitelist",
         "pipe",
+        "-max_pixels",
+        &tile_pixels,
         "-f",
         "hevc",
         "-i",
@@ -302,7 +307,10 @@ fn decode_tiles(
     .iter()
     .map(|s| (*s).to_string())
     .collect();
-    let timeout = Duration::from_millis(limits.image_time_ms);
+    let pixels = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(ids.len() as u64);
+    let timeout = Duration::from_millis(limits.image_time_ms_for(pixels));
     let raw = ffmpeg.run(&args, &annex_b, expected, timeout)?;
     if raw.len() != expected {
         return Err(Error::corrupt(
@@ -386,6 +394,29 @@ mod tests {
         assert_eq!((f.width(), f.height(), f.layout()), (64, 64, Layout::Rgb));
         let e = mean_error(&f, 64, 64);
         assert!(e < 3.0, "mean error {e}");
+    }
+
+    /// A 64 x 64 HEVC tile in an item that declares 32 x 32: ffmpeg's
+    /// decoder refuses the larger picture itself (`-max_pixels`), so a
+    /// small declared size cannot buy a large decode.
+    #[test]
+    fn test_heic_tiles_larger_than_declared_are_refused() {
+        let Some(ff) = ffmpeg() else { return };
+        let (cfg, pics) = to_items(TILES8, 1, 8);
+        let items = vec![ItemSpec {
+            id: 1,
+            kind: *b"hvc1",
+            data: pics[0].clone(),
+            props: vec![hvcc(&cfg), ispe(32, 32)],
+        }];
+        let f = file(b"heic", 1, &items, &[]);
+        let e = decode_with(&f, &Limits::default(), &ff)
+            .unwrap_err()
+            .to_string();
+        // Refused when the decoder opened, not after decoding the frame and
+        // writing more than a 32 x 32 tile.
+        assert!(!e.contains("more output than expected"), "{e}");
+        assert!(e.contains("max pixel"), "{e}");
     }
 
     #[test]

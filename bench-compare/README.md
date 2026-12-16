@@ -38,6 +38,11 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
   with a JPEG ladder, the default ladder with large AVIF deferred, and the
   default ladder with nothing deferred. Each thread holds one job, about a
   gigabyte at its peak for 26 megapixels.
+- `-- --job-times <folder> [threads] [files]`: how long each whole job
+  takes with default settings and every thread busy (default 51 files,
+  each four times), in seconds and in seconds per megapixel of input, at
+  p50, p90, p99 and the maximum. The image time limit's rate per
+  megapixel comes from this (plan D-054).
 - `-- --memory <folder> [files] [formats]`: peak heap of each whole job (default
   ladder, nothing deferred) against the input's 8-bit decoded size, and
   quality-search probes per output, one job at a time (default 51 files).

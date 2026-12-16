@@ -31,7 +31,9 @@ pub(crate) struct Master {
 /// Decode `original` as the isolation policy says (in a worker for the
 /// engines it names).
 fn decode(original: &Original, config: &Config) -> Result<codec::Image> {
-    crate::worker::decode(original.probe.format, &original.bytes, config)
+    let p = &original.probe;
+    let pixels = u64::from(p.width) * u64::from(p.height);
+    crate::worker::decode(p.format, &original.bytes, pixels, config)
 }
 
 /// Turn the decoded pixels upright, then convert them to 16-bit sRGB.

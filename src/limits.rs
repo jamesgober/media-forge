@@ -88,15 +88,44 @@ pub struct Limits {
     /// Jobs `Forge::submit` holds waiting at most; past that it answers
     /// `Busy`. Default 64.
     pub queue_jobs: u32,
-    /// Wall-time limit for one image job, in milliseconds. Default 120 s.
-    /// Checked between steps (each resize, each encode of the quality
-    /// search), so a job can overrun by one step; an isolated decode is
-    /// stopped at the limit.
-    pub image_time_ms: u64,
+    /// Wall-time limit for one image job, in milliseconds. `None` (the
+    /// default) sets it from the input's declared size, once the limits
+    /// above have accepted it: 30 s plus 27 s a megapixel, at most 15 min
+    /// (see [`Limits::image_time_ms_for`]). A
+    /// value set here applies to every image, up or down. Checked between
+    /// steps (each resize, each encode of the quality search), so a job can
+    /// overrun by one step; an isolated decode is stopped at the limit.
+    pub image_time_ms: Option<u64>,
     /// Wall-time limit for one video job, in milliseconds. Default 30 min.
     pub video_time_ms: u64,
     /// Wall-time limit for one audio job, in milliseconds. Default 10 min.
     pub audio_time_ms: u64,
+}
+
+/// The size-based image time limit: this much for any image, in ms.
+pub(crate) const IMAGE_TIME_BASE_MS: u64 = 30_000;
+/// The size-based image time limit: this much more per megapixel, in ms
+/// (twice the slowest one in a hundred jobs measured at full load; plan
+/// D-054).
+pub(crate) const IMAGE_TIME_PER_MEGAPIXEL_MS: u64 = 27_000;
+/// The size-based image time limit is never more than this, in ms.
+pub(crate) const IMAGE_TIME_CAP_MS: u64 = 900_000;
+
+impl Limits {
+    /// The wall-time limit for an image whose headers declare `pixels`:
+    /// `image_time_ms` when it is set, otherwise 30 s plus 27 s for each
+    /// started megapixel, at most 15 min. Pass the declared
+    /// size only after the pixel limits have accepted it, so a small file
+    /// cannot claim a large allowance.
+    #[must_use]
+    pub fn image_time_ms_for(&self, pixels: u64) -> u64 {
+        self.image_time_ms.unwrap_or_else(|| {
+            IMAGE_TIME_PER_MEGAPIXEL_MS
+                .saturating_mul(pixels.div_ceil(1_000_000))
+                .saturating_add(IMAGE_TIME_BASE_MS)
+                .min(IMAGE_TIME_CAP_MS)
+        })
+    }
 }
 
 impl Default for Limits {
@@ -122,7 +151,7 @@ impl Default for Limits {
             job_memory: 1 << 30,
             memory_total: 4 << 30,
             queue_jobs: 64,
-            image_time_ms: 120_000,
+            image_time_ms: None,
             video_time_ms: 1_800_000,
             audio_time_ms: 600_000,
         }
@@ -346,6 +375,31 @@ pub fn estimate_image_memory(width: u32, height: u32, channels: u32, master_edge
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_image_time_limit_follows_the_declared_size() {
+        let l = Limits::default();
+        assert_eq!(l.image_time_ms, None);
+        let per = IMAGE_TIME_PER_MEGAPIXEL_MS;
+        assert_eq!(l.image_time_ms_for(0), IMAGE_TIME_BASE_MS);
+        assert_eq!(l.image_time_ms_for(1), IMAGE_TIME_BASE_MS + per);
+        assert_eq!(
+            l.image_time_ms_for(30_000_000),
+            IMAGE_TIME_BASE_MS + 30 * per
+        );
+        assert_eq!(l.image_time_ms_for(u64::MAX), IMAGE_TIME_CAP_MS);
+        // A set limit applies to every size, up or down.
+        let set = Limits {
+            image_time_ms: Some(5),
+            ..Limits::default()
+        };
+        assert_eq!(set.image_time_ms_for(100_000_000), 5);
+        let set = Limits {
+            image_time_ms: Some(3_600_000),
+            ..Limits::default()
+        };
+        assert_eq!(set.image_time_ms_for(1), 3_600_000);
+    }
     use crate::error::Error;
 
     #[test]

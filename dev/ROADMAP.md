@@ -87,4 +87,5 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 - [ ] API review against the simplicity rule; docs complete; freeze.
 
 ## Later
+- [ ] Whole-job speed: a 30 MP photo with nothing deferred takes about 104 s on one thread, nearly all of it AVIF's quality search.
 - [ ] Strict input mode for hosts that serve originals: refuse data after the image and files that also read as another format, with a new `Refusal` variant (the enum is non-exhaustive, so adding one breaks no one).

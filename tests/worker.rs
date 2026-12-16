@@ -223,7 +223,7 @@ fn test_worker_hang_is_stopped_at_the_time_limit() {
     use media_forge::worker::hang_worker;
     use std::time::{Duration, Instant};
     let mut limits = Limits::default();
-    limits.image_time_ms = 1000;
+    limits.image_time_ms = Some(1000);
     let t = Instant::now();
     let hang = std::thread::spawn(move || hang_worker(std::path::Path::new(WORKER), &limits));
     let seed = avif_seed();

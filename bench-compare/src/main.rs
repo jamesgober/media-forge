@@ -198,10 +198,9 @@ fn main() {
     if let Some(gb) = cap {
         cap::apply(gb << 30).expect("memory cap");
         eprintln!("capped at {gb} GiB of committed memory, below-normal priority");
-    } else if args
-        .get(1)
-        .is_some_and(|a| a == "--throughput" || a == "--memory" || a == "--exec")
-    {
+    } else if args.get(1).is_some_and(|a| {
+        a == "--throughput" || a == "--memory" || a == "--exec" || a == "--job-times"
+    }) {
         eprintln!("{} needs --cap-gb N: scale runs are always capped", args[1]);
         std::process::exit(2);
     }
@@ -233,6 +232,13 @@ fn main() {
         let threads = args.get(3).and_then(|t| t.parse().ok());
         let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(12);
         throughput(&corpus(&dir, n), threads);
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--job-times") {
+        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let threads = args.get(3).and_then(|t| t.parse().ok());
+        let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(51);
+        job_times(&corpus(&dir, n), threads);
         return;
     }
     if args.get(1).is_some_and(|a| a == "--service") {
@@ -892,14 +898,14 @@ fn throughput(files: &[PathBuf], threads: Option<usize>) {
         t.elapsed()
     };
     let per_hour = |d: Duration| jobs as f64 / d.as_secs_f64() * 3600.0;
-    let config = Config::default();
+    let config = untimed();
     let ours = run(&|b| {
         std::hint::black_box(media_forge::image::bench_stages(b, &config).expect("stages"));
     });
     let spike = run(&|b| {
         std::hint::black_box(spike_stages(b));
     });
-    let mut jpeg = Config::default();
+    let mut jpeg = untimed();
     jpeg.image.formats = vec![media_forge::Format::Jpeg];
     jpeg.image.deferred.clear();
     let job = |config: &Config, eager: bool| {
@@ -934,6 +940,101 @@ fn throughput(files: &[PathBuf], threads: Option<usize>) {
     ] {
         println!("| {name} | {:.1} | {:.0} |", d.as_secs_f64(), per_hour(d));
     }
+}
+
+/// Seconds per megapixel of each whole job as a service runs it: default
+/// settings (large AVIF deferred), every thread busy, each file four
+/// times. The image time limit is lifted so the slowest jobs are measured
+/// rather than stopped.
+fn job_times(files: &[PathBuf], threads: Option<usize>) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let threads =
+        threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let data: Vec<(Vec<u8>, f64)> = files
+        .iter()
+        .map(|p| {
+            let bytes = std::fs::read(p).expect("read");
+            let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                .with_guessed_format()
+                .expect("format")
+                .into_dimensions()
+                .expect("dimensions");
+            let mp = f64::from(w) * f64::from(h) / 1e6;
+            (bytes, mp)
+        })
+        .collect();
+    const REPEAT: usize = 4;
+    let jobs = data.len() * REPEAT;
+    let config = untimed();
+    let next = AtomicUsize::new(0);
+    let times = Mutex::new(Vec::new());
+    let t = Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= jobs {
+                        break;
+                    }
+                    let (bytes, mp) = &data[i % data.len()];
+                    let start = Instant::now();
+                    std::hint::black_box(
+                        media_forge::image::bench_process(bytes, &config, false).expect("process"),
+                    );
+                    let secs = start.elapsed().as_secs_f64();
+                    times.lock().expect("times").push((secs, *mp));
+                }
+            });
+        }
+    });
+    let wall = t.elapsed().as_secs_f64();
+    let times = times.into_inner().expect("times");
+    let mut per_mp: Vec<f64> = times.iter().map(|(s, mp)| s / mp).collect();
+    per_mp.sort_by(f64::total_cmp);
+    let mut over: Vec<f64> = times
+        .iter()
+        .map(|(s, mp)| (s - 30.0).max(0.0) / mp)
+        .collect();
+    over.sort_by(f64::total_cmp);
+    let mut secs: Vec<f64> = times.iter().map(|t| t.0).collect();
+    secs.sort_by(f64::total_cmp);
+    let at = |v: &[f64], q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    println!(
+        "## Whole-job times at full load, {threads} threads, {jobs} jobs ({} files, {REPEAT} times each), default settings\n",
+        data.len()
+    );
+    println!("Wall time {wall:.1} s.\n");
+    println!("| measure | p50 | p90 | p99 | max |");
+    println!("|---|---|---|---|---|");
+    println!(
+        "| seconds per job | {:.1} | {:.1} | {:.1} | {:.1} |",
+        at(&secs, 0.5),
+        at(&secs, 0.9),
+        at(&secs, 0.99),
+        at(&secs, 1.0)
+    );
+    println!(
+        "| seconds per megapixel of input | {:.2} | {:.2} | {:.2} | {:.2} |",
+        at(&per_mp, 0.5),
+        at(&per_mp, 0.9),
+        at(&per_mp, 0.99),
+        at(&per_mp, 1.0)
+    );
+    println!(
+        "| seconds per megapixel past the first 30 s | {:.2} | {:.2} | {:.2} | {:.2} |",
+        at(&over, 0.5),
+        at(&over, 0.9),
+        at(&over, 0.99),
+        at(&over, 1.0)
+    );
+    let mps: Vec<f64> = data.iter().map(|d| d.1).collect();
+    println!(
+        "\nInputs from {:.1} to {:.1} megapixels.",
+        mps.iter().copied().fold(f64::MAX, f64::min),
+        mps.iter().copied().fold(0.0, f64::max)
+    );
 }
 
 /// Service mode against in process: the same image job through a server
@@ -1064,7 +1165,7 @@ const GROWTH_LIMIT: f64 = 1.10;
 /// job breaks the bound in plan section 12.1, or grows more than 10% over
 /// its recorded baseline.
 fn memory(files: &[PathBuf], formats: Option<&str>, baseline: &Baseline) -> bool {
-    let mut config = Config::default();
+    let mut config = untimed();
     if let Ok(w) = std::env::var("BENCH_WIDTHS") {
         config.set("image.widths", &w).expect("widths");
         let top = config.image.widths.iter().copied().max().unwrap_or(1);
@@ -1087,7 +1188,10 @@ fn memory(files: &[PathBuf], formats: Option<&str>, baseline: &Baseline) -> bool
     // Photos are keyed by a hash of their bytes and the settings, never by
     // name, so a baseline file says nothing about whose photos they are.
     let settings = format!("{:?} {:?}", config.image.widths, config.image.formats);
-    let recorded = baseline.check.as_deref().map(|p| read_baseline(p, &settings));
+    let recorded = baseline
+        .check
+        .as_deref()
+        .map(|p| read_baseline(p, &settings));
     let mut keys = Vec::new();
     for f in files {
         let bytes = std::fs::read(f).expect("read");
@@ -1264,6 +1368,18 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// The default config without the per-job time limit: these runs build
+/// every rendition, deferred ones included, which takes longer than a
+/// served job is allowed, and they measure memory and throughput, not time
+/// limits.
+fn untimed() -> Config {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("the per-job image time limit is lifted for this run"));
+    let mut c = Config::default();
+    c.limits.image_time_ms = Some(24 * 3_600_000);
+    c
 }
 
 /// The peak-memory bound for one image job (plan section 12.1): 3.5 times

@@ -256,7 +256,7 @@ pub fn convert(bytes: &[u8], format: Format) -> Result<Rendition> {
         eager: true,
         ..Request::default()
     };
-    let deadline = Deadline::after_ms(config.limits.image_time_ms);
+    let deadline = Deadline::after_ms(time_ms(&config.limits, &original));
     let m = master(&original, &config)?;
     let plan = plan::plan(&config, &m.source, &request)?;
     let p = plan
@@ -276,15 +276,22 @@ pub(crate) fn with_marks(request: &Request, marks: &BTreeMap<String, Watermark>)
     r
 }
 
-/// The whole job: decode, plan, build every eager rendition, within
-/// `limits.image_time_ms`.
+/// The time limit for a job on `original`, from its declared size (which
+/// the limits have accepted) unless `limits.image_time_ms` is set.
+fn time_ms(limits: &crate::limits::Limits, original: &Original) -> u64 {
+    let p = &original.probe;
+    limits.image_time_ms_for(u64::from(p.width) * u64::from(p.height))
+}
+
+/// The whole job: decode, plan, build every eager rendition, within its
+/// time limit (`Limits::image_time_ms_for`).
 pub(crate) fn run(
     config: &Config,
     marks: &BTreeMap<String, Watermark>,
     original: &Original,
     request: &Request,
 ) -> Result<ImageOutput> {
-    let deadline = Deadline::after_ms(config.limits.image_time_ms);
+    let deadline = Deadline::after_ms(time_ms(&config.limits, original));
     let m = master(original, config)?;
     let plan = plan::plan(config, &m.source, &with_marks(request, marks))?;
     let key = &original.key;
@@ -368,7 +375,7 @@ pub(crate) fn build_recipe(
     requests: &[Request],
     recipe: &RecipeId,
 ) -> Result<Option<Rendition>> {
-    let deadline = Deadline::after_ms(config.limits.image_time_ms);
+    let deadline = Deadline::after_ms(time_ms(&config.limits, original));
     let m = master(original, config)?;
     let key = &original.key;
     for request in requests {
