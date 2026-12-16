@@ -39,6 +39,10 @@
   small image could make the decoder build a 100 megapixel frame, once
   per grid tile. An item with more than four frames (the most a layered
   still has) is refused before decoding.
+- HEIF grids (AVIF and HEIC): a tile side may be at most twice the
+  image's, or 2048 pixels. With a single row or column the tile size was
+  not bounded, so a grid declaring a small image could make each tile
+  decode at any size.
 - AVIF decoding no longer leaks 48 bytes a picture. rav1d 1.1's
   `dav1d_picture_unref` leaves a new allocation in the picture it resets;
   the decoder adapter now frees it. With the default isolation the decode

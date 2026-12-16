@@ -221,6 +221,14 @@ impl<'a> Heif<'a> {
                 .first()
                 .ok_or_else(|| Error::corrupt("heif: empty grid"))?;
             let tile = self.image_item(first)?;
+            // With one column or row, the overhang rule below does not bound
+            // the tile, and every tile is decoded in full before cropping.
+            // A tile side may be up to twice the image's, or 2048 pixels
+            // (a small photo stored as one 512 px tile is common).
+            let fits = |tile: u32, image: u32| u64::from(tile) <= (2 * u64::from(image)).max(2048);
+            if !fits(tile.width, grid.width) || !fits(tile.height, grid.height) {
+                return Err(Error::corrupt("heif: grid tiles far larger than the image"));
+            }
             // Every tile must use the same codec and the same coded size.
             for t in &grid.tiles {
                 let ti = self.image_item(*t)?;
@@ -940,6 +948,32 @@ mod tests {
         assert!(Heif::parse(&f, &Limits::new()).unwrap().primary().is_err());
     }
 
+    /// One column of tiles far wider than the image: the overhang rule
+    /// alone would let each tile be decoded at any width.
+    #[test]
+    fn test_grid_tiles_larger_than_the_image_are_refused() {
+        let items = vec![
+            ItemSpec {
+                id: 1,
+                kind: *b"grid",
+                data: grid_data(2, 1, 64, 1000),
+                props: vec![ispe(64, 1000)],
+            },
+            ItemSpec {
+                id: 2,
+                kind: *b"hvc1",
+                data: vec![2; 10],
+                props: vec![ispe(8192, 512), make_box_cfg()],
+            },
+        ];
+        let f = file(b"heic", 1, &items, &[(*b"dimg", 1, vec![2, 2])]);
+        let e = Heif::parse(&f, &Limits::new())
+            .unwrap()
+            .primary()
+            .unwrap_err();
+        assert!(e.to_string().contains("far larger than the image"), "{e}");
+    }
+
     #[test]
     fn test_grid_tile_limit() {
         let mut items = vec![ItemSpec {
@@ -984,8 +1018,8 @@ mod tests {
     #[test]
     fn test_hevc_alpha_aux_found() {
         for (urn, alpha) in [
-            (&b"urn:mpeg:hevc:2015:auxid:1 "[..], true),
-            (&b"urn:mpeg:hevc:2015:auxid:2 "[..], false),
+            (&b"urn:mpeg:hevc:2015:auxid:1\0"[..], true),
+            (&b"urn:mpeg:hevc:2015:auxid:2\0"[..], false),
         ] {
             let items = vec![
                 ItemSpec {
