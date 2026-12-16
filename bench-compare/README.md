@@ -41,6 +41,9 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
 - `-- --memory <folder> [files] [formats]`: peak heap of each whole job (default
   ladder, nothing deferred) against the input's 8-bit decoded size, and
   quality-search probes per output, one job at a time (default 51 files).
+  It exits with status 1 if any job breaks the bound in plan section 12.1:
+  3.5 times the 8-bit decoded input (3 bytes a pixel, 4 with alpha) plus
+  48 bytes per pixel of the largest rendition.
 
 Both scale modes need `--cap-gb N`: the process puts itself under a hard
 cap on committed memory (a Windows job object; the address-space limit

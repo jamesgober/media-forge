@@ -224,7 +224,9 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "--memory") {
         let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
         let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(51);
-        memory(&corpus(&dir, n), args.get(4).map(String::as_str));
+        if !memory(&corpus(&dir, n), args.get(4).map(String::as_str)) {
+            std::process::exit(1);
+        }
         return;
     }
     if args.get(1).is_some_and(|a| a == "--metric") {
@@ -514,8 +516,10 @@ fn metric_pair_at(bytes: &[u8], width: u32, timed: bool) -> Metric {
     let to_rgb = |f: &Frame<u8>| {
         let data = f
             .as_slice()
-            .chunks_exact(3)
-            .map(|p| [p[0], p[1], p[2]].map(|v| f32::from(v) / 255.0))
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| p.map(|v| f32::from(v) / 255.0))
             .collect();
         ssimulacra2::Rgb::new(
             data,
@@ -898,8 +902,9 @@ fn throughput(files: &[PathBuf], threads: Option<usize>) {
 }
 
 /// Peak heap per whole job against the 8-bit decoded size of the input,
-/// and quality-search probes per output, one job at a time.
-fn memory(files: &[PathBuf], formats: Option<&str>) {
+/// and quality-search probes per output, one job at a time. False if any
+/// job breaks the bound in plan section 12.1.
+fn memory(files: &[PathBuf], formats: Option<&str>) -> bool {
     let mut config = Config::default();
     if let Ok(w) = std::env::var("BENCH_WIDTHS") {
         config.set("image.widths", &w).expect("widths");
@@ -917,16 +922,23 @@ fn memory(files: &[PathBuf], formats: Option<&str>) {
     let mut peaks = Vec::new();
     let mut times = Vec::new();
     let mut stage_ratios = Vec::new();
+    let mut shares = Vec::new();
     let mut misses: Vec<(String, u32, u32, u32, f32)> = Vec::new();
     let mut probes: std::collections::BTreeMap<String, (u64, u64, u64)> = Default::default();
     for f in files {
         let bytes = std::fs::read(f).expect("read");
-        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        let header = image::ImageReader::new(std::io::Cursor::new(&bytes))
             .with_guessed_format()
             .expect("format")
-            .into_dimensions()
-            .expect("dimensions");
-        let decoded = u64::from(w) * u64::from(h) * 3;
+            .into_decoder()
+            .expect("header");
+        let (w, h) = image::ImageDecoder::dimensions(&header);
+        let lanes = if image::ImageDecoder::color_type(&header).has_alpha() {
+            4
+        } else {
+            3
+        };
+        let decoded = u64::from(w) * u64::from(h) * lanes;
         // The stages before encoding alone, then the whole job.
         let base = heap::reset();
         std::hint::black_box(media_forge::image::bench_stages(&bytes, &config).expect("stages"));
@@ -938,14 +950,23 @@ fn memory(files: &[PathBuf], formats: Option<&str>) {
         let peak = (heap::peak() - base) as u64;
         peaks.push(peak);
         ratios.push(peak as f64 / decoded as f64);
+        let largest = out
+            .renditions
+            .iter()
+            .map(|r| u64::from(r.width) * u64::from(r.height))
+            .max()
+            .unwrap_or(0);
+        let share = peak as f64 / bound(decoded, largest) as f64;
+        shares.push(share);
         if std::env::var_os("BENCH_VERBOSE").is_some() {
             eprintln!(
-                "file {}: {w}x{h}, {} outputs, peak {} MiB ({:.2}x), before encoding {:.2}x",
+                "file {}: {w}x{h}, {} outputs, peak {} MiB ({:.2}x), before encoding {:.2}x, {:.0}% of the bound",
                 peaks.len(),
                 out.renditions.len(),
                 peak >> 20,
                 peak as f64 / decoded as f64,
-                stage_ratios.last().copied().unwrap_or(0.0)
+                stage_ratios.last().copied().unwrap_or(0.0),
+                share * 100.0
             );
         }
         for r in &out.renditions {
@@ -988,6 +1009,11 @@ fn memory(files: &[PathBuf], formats: Option<&str>) {
         stage_ratios.iter().copied().fold(0.0, f64::max)
     );
     println!(
+        "| share of the bound (3.5x the input plus 48 bytes per pixel of the largest rendition) | {:.0}% | {:.0}% |",
+        shares.iter().sum::<f64>() / n * 100.0,
+        shares.iter().copied().fold(0.0, f64::max) * 100.0
+    );
+    println!(
         "| seconds per job | {:.2} | {:.2} |\n",
         times.iter().map(Duration::as_secs_f64).sum::<f64>() / n,
         times.iter().map(Duration::as_secs_f64).fold(0.0, f64::max)
@@ -1005,9 +1031,28 @@ fn memory(files: &[PathBuf], formats: Option<&str>) {
         all.1 as f64 / all.0.max(1) as f64,
         all.2
     );
-    if misses.is_empty() {
-        return;
+    let over = shares.iter().filter(|&&s| s > 1.0).count();
+    if over > 0 {
+        println!(
+            "\n**{over} of {} jobs broke the peak-memory bound.**",
+            shares.len()
+        );
     }
+    if !misses.is_empty() {
+        below_target(&misses);
+    }
+    over == 0
+}
+
+/// The peak-memory bound for one image job (plan section 12.1): 3.5 times
+/// the 8-bit decoded input, plus 48 bytes per pixel of the largest
+/// rendition, which is encoded and scored while the master is held.
+fn bound(decoded: u64, largest_rendition_pixels: u64) -> u64 {
+    decoded * 7 / 2 + largest_rendition_pixels * 48
+}
+
+/// The table of renditions below their quality target.
+fn below_target(misses: &[(String, u32, u32, u32, f32)]) {
     println!("\n### Below target\n");
     println!(
         "| format | outputs | at quality 100 | probes used up below 100 | other | mean short by | most short by | widths |"

@@ -2,7 +2,7 @@
 
 Measured numbers for media-forge, how they were taken, and what is not
 measured yet. Targets are in `dev/PLAN.md` section 12.1; decisions taken
-from these numbers are D-032, D-044 to D-047 and D-050 there.
+from these numbers are D-032, D-044 to D-047, D-050 and D-051 there.
 
 ---
 
@@ -236,9 +236,11 @@ while the largest rendition is encoded and scored: that peak follows the
 its own decoded size. Most of the fall in the mean is the row-at-a-time
 scorer; the rest is turning photos upright before the 16-bit copy.
 
-Plan section 12.1 asks for at most 2.5x the 8-bit decoded input. With a
-16-bit pipeline that is below the floor of the stages before encoding,
-so the target needs restating; that is open.
+Plan section 12.1 first asked for at most 2.5x the 8-bit decoded input,
+below the floor of the stages before encoding in a 16-bit pipeline. It
+now asks for at most 3.5x the 8-bit decoded input plus 48 bytes per pixel
+of the largest rendition (D-051), and `bench-compare --memory` fails any
+job that breaks that bound.
 
 ## Quality search
 
@@ -257,9 +259,15 @@ The JPEG misses (7.3 points short on average, 24.7 at most) came from
 colour at half resolution (4:2:0): from 0.6 a JPEG that misses is
 searched again at full colour resolution (4:4:4), which met every
 target, at the cost of more encodes per JPEG (3.24 before). This changed
-output bytes, so `PIPELINE_VERSION` is 2. WebP's lossy mode has no 4:4:4,
-and 16 of its renditions stay under target, by 1.55 points on average and
-3.32 at most.
+output bytes, so `PIPELINE_VERSION` is 2.
+
+**Known limit: lossy WebP.** WebP's lossy mode stores colour at half
+resolution (4:2:0) only, so a photo with fine colour detail can stay
+below its target even at quality 100. On the 51 photos that was 16 of
+357 WebP renditions, short by 1.55 points on average and 3.32 at most,
+all at 1080 px and up. Such a rendition is kept at quality 100 with
+`target_met` false, so a caller can see it; the AVIF and JPEG renditions
+of the same width meet their targets.
 
 ## Isolation workers
 

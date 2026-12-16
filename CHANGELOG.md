@@ -11,6 +11,14 @@
 
 ## [Unreleased]
 
+---
+
+## [0.6.0] - 2026-12-16
+
+Measurements on 51 stock photos, and the changes they led to. The
+comparison against libvips, sharp and ImageMagick, and the runs on real
+phone uploads and footage, are still to come.
+
 ### Changed
 
 - `PIPELINE_VERSION` is 2, so every derived name changes once. JPEG
@@ -27,6 +35,16 @@
   348 to 263 MiB.
 - Photos are turned upright before the 16-bit conversion, so a rotated
   photo no longer holds two 16-bit copies at once. Same output.
+- ffmpeg 8 or newer is supported, not only 8.x; tested with 8.0.1, 8.1.1
+  and 9.1. `docs/DEPLOYMENT.md` lists what each packaged build lacks.
+
+### Documentation
+- `docs/PERFORMANCE.md`: throughput on all cores, peak memory per job and
+  quality search results on 51 stock photos, and lossy WebP's limit at
+  quality 100.
+- The peak-memory target is restated for a 16-bit pipeline: at most 3.5x
+  the 8-bit decoded input plus 48 bytes per pixel of the largest
+  rendition. The benchmark harness fails a job that breaks it.
 
 ---
 
@@ -325,6 +343,7 @@ The scaffold and the plan. No functional code yet.
   API tiers, threats, performance targets, roadmap, open decisions, decision
   log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/media-forge/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/jamesgober/media-forge/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/jamesgober/media-forge/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jamesgober/media-forge/compare/v0.1.0...v0.5.0
 [0.1.0]: https://github.com/jamesgober/media-forge/releases/tag/v0.1.0
