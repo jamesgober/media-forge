@@ -51,6 +51,17 @@ impl Drop for Picture {
         // SAFETY: the picture is default-initialised or filled by
         // dav1d_get_picture; unref handles both, once.
         unsafe { dav1d::dav1d_picture_unref(Some(NonNull::from(&mut self.0))) };
+        // rav1d 1.1's unref writes a new default picture back, and that
+        // default holds a newly allocated (empty) ITU-T T.35 list that
+        // nothing frees: 48 bytes lost on every picture. Take it back.
+        self.0.itut_t35 = None;
+        self.0.n_itut_t35 = 0;
+        if let Some(raw) = self.0.itut_t35_ref.take() {
+            // SAFETY: unref made this reference with `RawArc::from_arc`
+            // just above, and it is taken out of the picture here, so it
+            // becomes its `Arc` again exactly once and is then dropped.
+            drop(unsafe { raw.into_arc() });
+        }
     }
 }
 

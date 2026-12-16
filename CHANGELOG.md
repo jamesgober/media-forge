@@ -33,6 +33,11 @@
   non-exhaustive.
 
 ### Fixed
+- AVIF decoding no longer leaks 48 bytes a picture. rav1d 1.1's
+  `dav1d_picture_unref` leaves a new allocation in the picture it resets;
+  the decoder adapter now frees it. With the default isolation the decode
+  runs in a worker that exits after it, so the loss was bounded; with
+  `isolation = "none"` it grew with every AVIF decoded.
 - Image jobs now stop at `limits.image_time_ms` with `limit.time`. The
   limit was applied to isolated decodes only; it is now checked between
   the steps of every job (each resize and each encode of the quality
