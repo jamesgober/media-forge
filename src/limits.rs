@@ -90,7 +90,7 @@ pub struct Limits {
     pub queue_jobs: u32,
     /// Wall-time limit for one image job, in milliseconds. `None` (the
     /// default) sets it from the input's declared size, once the limits
-    /// above have accepted it: 30 s plus 27 s a megapixel, at most 15 min
+    /// above have accepted it: 45 s plus 15 s a megapixel, at most 15 min
     /// (see [`Limits::image_time_ms_for`]). A
     /// value set here applies to every image, up or down. Checked between
     /// steps (each resize, each encode of the quality search), so a job can
@@ -103,17 +103,17 @@ pub struct Limits {
 }
 
 /// The size-based image time limit: this much for any image, in ms.
-pub(crate) const IMAGE_TIME_BASE_MS: u64 = 30_000;
+pub(crate) const IMAGE_TIME_BASE_MS: u64 = 45_000;
 /// The size-based image time limit: this much more per megapixel, in ms
-/// (twice the slowest one in a hundred jobs measured at full load; plan
-/// D-054).
-pub(crate) const IMAGE_TIME_PER_MEGAPIXEL_MS: u64 = 27_000;
+/// (about twice the p99 of what jobs measured at full load took per
+/// megapixel past their first 30 s; plan D-054).
+pub(crate) const IMAGE_TIME_PER_MEGAPIXEL_MS: u64 = 15_000;
 /// The size-based image time limit is never more than this, in ms.
 pub(crate) const IMAGE_TIME_CAP_MS: u64 = 900_000;
 
 impl Limits {
     /// The wall-time limit for an image whose headers declare `pixels`:
-    /// `image_time_ms` when it is set, otherwise 30 s plus 27 s for each
+    /// `image_time_ms` when it is set, otherwise 45 s plus 15 s for each
     /// started megapixel, at most 15 min. Pass the declared
     /// size only after the pixel limits have accepted it, so a small file
     /// cannot claim a large allowance.

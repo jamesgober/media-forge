@@ -12,7 +12,7 @@
 ## [Unreleased]
 
 ### Changed
-- The image time limit follows the image: 30 s plus 27 s for each
+- The image time limit follows the image: 45 s plus 15 s for each
   megapixel its headers declare, at most 15 min, for the job and its
   isolated decode alike. `limits.image_time_ms` is now an `Option`: `None`
   (the default, or `auto` in a config file) for this, or a figure that

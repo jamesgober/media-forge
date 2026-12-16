@@ -951,7 +951,7 @@ fn job_times(files: &[PathBuf], threads: Option<usize>) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let threads =
         threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-    let data: Vec<(Vec<u8>, f64)> = files
+    let data: Vec<(Vec<u8>, f64, u64)> = files
         .iter()
         .map(|p| {
             let bytes = std::fs::read(p).expect("read");
@@ -960,8 +960,8 @@ fn job_times(files: &[PathBuf], threads: Option<usize>) {
                 .expect("format")
                 .into_dimensions()
                 .expect("dimensions");
-            let mp = f64::from(w) * f64::from(h) / 1e6;
-            (bytes, mp)
+            let pixels = u64::from(w) * u64::from(h);
+            (bytes, pixels as f64 / 1e6, pixels)
         })
         .collect();
     const REPEAT: usize = 4;
@@ -978,24 +978,24 @@ fn job_times(files: &[PathBuf], threads: Option<usize>) {
                     if i >= jobs {
                         break;
                     }
-                    let (bytes, mp) = &data[i % data.len()];
+                    let (bytes, mp, pixels) = &data[i % data.len()];
                     let start = Instant::now();
                     std::hint::black_box(
                         media_forge::image::bench_process(bytes, &config, false).expect("process"),
                     );
                     let secs = start.elapsed().as_secs_f64();
-                    times.lock().expect("times").push((secs, *mp));
+                    times.lock().expect("times").push((secs, *mp, *pixels));
                 }
             });
         }
     });
     let wall = t.elapsed().as_secs_f64();
     let times = times.into_inner().expect("times");
-    let mut per_mp: Vec<f64> = times.iter().map(|(s, mp)| s / mp).collect();
+    let mut per_mp: Vec<f64> = times.iter().map(|(s, mp, _)| s / mp).collect();
     per_mp.sort_by(f64::total_cmp);
     let mut over: Vec<f64> = times
         .iter()
-        .map(|(s, mp)| (s - 30.0).max(0.0) / mp)
+        .map(|(s, mp, _)| (s - 30.0).max(0.0) / mp)
         .collect();
     over.sort_by(f64::total_cmp);
     let mut secs: Vec<f64> = times.iter().map(|t| t.0).collect();
@@ -1028,6 +1028,20 @@ fn job_times(files: &[PathBuf], threads: Option<usize>) {
         at(&over, 0.9),
         at(&over, 0.99),
         at(&over, 1.0)
+    );
+    // Each job against the library's default time limit for its size.
+    let limits = media_forge::Limits::default();
+    let mut share: Vec<f64> = times
+        .iter()
+        .map(|(s, _, px)| s * 1000.0 / limits.image_time_ms_for(*px) as f64)
+        .collect();
+    share.sort_by(f64::total_cmp);
+    println!(
+        "| share of the default time limit | {:.0}% | {:.0}% | {:.0}% | {:.0}% |",
+        at(&share, 0.5) * 100.0,
+        at(&share, 0.9) * 100.0,
+        at(&share, 0.99) * 100.0,
+        at(&share, 1.0) * 100.0
     );
     let mps: Vec<f64> = data.iter().map(|d| d.1).collect();
     println!(

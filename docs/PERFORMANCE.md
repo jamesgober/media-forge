@@ -200,18 +200,26 @@ Deferring the large AVIF renditions, the default, triples the rate at
 which a photo gets its first renditions. AVIF's search is most of the
 eager job's time.
 
-How long one job takes at that load, default settings, 32 threads, 204
-jobs (`--job-times`, two runs, the higher of each figure):
+How long one job takes, default settings, 204 jobs (`--job-times`):
 
-| measure | p50 | p90 | p99 | max |
+| measure, 32 threads | p50 | p90 | p99 | max |
 |---|---|---|---|---|
-| seconds per job | 51.1 | 85.0 | 101.4 | 105.9 |
-| seconds per megapixel of input | 2.88 | 6.31 | 13.42 | 14.26 |
+| seconds per job | 52.1 | 85.4 | 105.4 | 107.4 |
+| seconds per megapixel of input | 2.92 | 6.40 | 13.80 | 14.06 |
+| seconds per megapixel past the first 30 s | 1.14 | 3.74 | 7.49 | 7.75 |
+| share of the default time limit | 16% | 33% | 55% | 56% |
+
+| measure, 4 threads | p50 | p90 | p99 | max |
+|---|---|---|---|---|
+| seconds per job | 31.5 | 51.2 | 61.7 | 65.8 |
+| seconds per megapixel of input | 1.74 | 3.92 | 8.14 | 8.46 |
+| seconds per megapixel past the first 30 s | 0.05 | 1.36 | 2.69 | 2.87 |
+| share of the default time limit | 10% | 19% | 32% | 33% |
 
 The photos run from 4.1 to 76 megapixels. The highest seconds per
-megapixel come from the smallest photos, where the ladder's fixed work
-counts most. The default image time limit is 30 s plus twice the p99 a
-megapixel (27 s), at most 15 minutes.
+megapixel of the whole job come from the smallest photos, where the
+ladder's fixed work counts most, so the default image time limit is a base
+and a rate: 45 s plus 15 s a megapixel, at most 15 minutes (plan D-054).
 
 An earlier run, 48 jobs (the 12 photos four times each), AVX2 kernels:
 
