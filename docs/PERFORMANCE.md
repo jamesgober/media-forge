@@ -240,7 +240,10 @@ Plan section 12.1 first asked for at most 2.5x the 8-bit decoded input,
 below the floor of the stages before encoding in a 16-bit pipeline. It
 now asks for at most 3.5x the 8-bit decoded input plus 48 bytes per pixel
 of the largest rendition (D-051), and `bench-compare --memory` fails any
-job that breaks that bound.
+job that breaks that bound. On the 51 photos every job is within it: 71%
+of the bound on average and 99% at most. The tight cases are wide photos
+near 4 megapixels, where encoding and scoring the 2560 px rendition costs
+46 to 47 bytes per pixel of it; the margin there is small.
 
 ## Quality search
 
@@ -269,6 +272,24 @@ all at 1080 px and up. Such a rendition is kept at quality 100 with
 `target_met` false, so a caller can see it; the AVIF and JPEG renditions
 of the same width meet their targets.
 
+## Service mode
+
+The same image job through a server on loopback and in process, taken in
+turn (`bench-compare --service`, 2 GiB cap, below-normal priority). Each
+service call opens its own connection, so the difference includes the
+connection, the X25519 handshake and the framing.
+
+| job | runs | in process ms | service ms | more |
+|---|---|---|---|---|
+| 120 x 90 JPEG, one 64 px JPEG | 200 | 3.919 | 4.668 | 0.749 |
+
+The X25519 exchange and key derivation take 0.13 ms for both sides
+together. Plan section 12.1 asks for under 1 ms plus transfer time per
+job on a local network: met on loopback. Whole photos (1.4 to 5.4 MB in,
+one 320 px JPEG out) differed by -8 to +58 ms, within the spread of a
+350 to 420 ms job on this machine, so the transfer cost of large inputs
+is not resolved by this run; it belongs on the reference box's network.
+
 ## Isolation workers
 
 A decode in its own process (Windows, release build, best of 20):
@@ -292,5 +313,6 @@ default). Workers stay one process per decode (D-046).
   hour on the reference box (NFR-7).
 - Video against ffmpeg presets: needs the test footage.
 - Loudness against the `ebur128` crate.
+- Service mode across a real network, with large inputs.
 - Worker start-up on Linux.
 - The corpus of real phone uploads, for every number above.

@@ -44,11 +44,19 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
   It exits with status 1 if any job breaks the bound in plan section 12.1:
   3.5 times the 8-bit decoded input (3 bytes a pixel, 4 with alpha) plus
   48 bytes per pixel of the largest rendition.
+- `-- --service <folder> [files] [runs]`: the same image job through a
+  server on loopback and in process, in turn, median of `runs` (default
+  200) for a small generated photo and a fifth of that for each corpus
+  file (default 3) at one 320 px JPEG; then a new connection with a
+  capabilities reply, and the X25519 exchange alone. Each service call
+  opens its own connection, so the difference includes the handshake.
 
 Both scale modes need `--cap-gb N`: the process puts itself under a hard
 cap on committed memory (a Windows job object; the address-space limit
 elsewhere) at below-normal priority, so a run can fail but never takes
 the machine down with it. A cap can go with any mode.
+`--cap-gb N --exec <program> [args]` runs another program under the same
+cap, its child processes included (a fuzz campaign, say).
 
 AVIF is built without rav1e's assembly here (`avif-asm` needs NASM), so
 AVIF times are slower than a production build's.

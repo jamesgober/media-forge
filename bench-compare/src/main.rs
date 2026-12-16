@@ -200,10 +200,24 @@ fn main() {
         eprintln!("capped at {gb} GiB of committed memory, below-normal priority");
     } else if args
         .get(1)
-        .is_some_and(|a| a == "--throughput" || a == "--memory")
+        .is_some_and(|a| a == "--throughput" || a == "--memory" || a == "--exec")
     {
         eprintln!("{} needs --cap-gb N: scale runs are always capped", args[1]);
         std::process::exit(2);
+    }
+    // `--exec <program> [args]`: run another program under the same cap
+    // (child processes stay in the job, or inherit the limit), for scale
+    // runs such as fuzz campaigns.
+    if args.get(1).is_some_and(|a| a == "--exec") {
+        let Some(program) = args.get(2) else {
+            eprintln!("--exec needs a program");
+            std::process::exit(2);
+        };
+        let status = Command::new(program)
+            .args(&args[3..])
+            .status()
+            .expect("start the program");
+        std::process::exit(status.code().unwrap_or(1));
     }
     if args.get(1).is_some_and(|a| a == "--resize") {
         resize_only();
@@ -219,6 +233,13 @@ fn main() {
         let threads = args.get(3).and_then(|t| t.parse().ok());
         let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(12);
         throughput(&corpus(&dir, n), threads);
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--service") {
+        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3);
+        let runs: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(200);
+        service(&corpus(&dir, n), runs.max(5));
         return;
     }
     if args.get(1).is_some_and(|a| a == "--memory") {
@@ -899,6 +920,118 @@ fn throughput(files: &[PathBuf], threads: Option<usize>) {
     ] {
         println!("| {name} | {:.1} | {:.0} |", d.as_secs_f64(), per_hour(d));
     }
+}
+
+/// Service mode against in process: the same image job through a server
+/// on loopback and through the `Forge` directly, taken in turn so drift
+/// in the machine's load falls on both, median of `runs` each. Each
+/// service call opens its own connection, so the difference on the small
+/// job is the cost of a connection, its handshake and the framing. Then
+/// the X25519 exchange alone.
+fn service(files: &[PathBuf], runs: usize) {
+    use media_forge::service::protocol::{Exchange, Side};
+    use media_forge::service::{Client, Server, ServiceKey};
+    use media_forge::{Forge, Format, ImageRequest, Processor};
+
+    fn median(mut t: Vec<Duration>) -> f64 {
+        t.sort();
+        t[t.len() / 2].as_secs_f64() * 1e3
+    }
+    let key = ServiceKey::new([0x5a; 32]);
+    // One small JPEG per job, so the job itself takes about a millisecond
+    // and the service's own cost shows.
+    let mut config = Config::default();
+    config.set("image.formats", "jpeg").expect("formats");
+    config.set("image.widths", "64").expect("widths");
+    config.image.deferred.clear();
+    let forge = Forge::new(config).expect("forge");
+    let server = Server::bind("127.0.0.1:0", forge.clone(), key.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let client = Client::tcp(server.addr().expect("addr"), key.clone()).expect("client");
+
+    // A small generated photo with the default request (one rendition),
+    // then each corpus file at 320 px JPEG only.
+    let (w, h) = (120u32, 90u32);
+    let pixels: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            [(x * 2) as u8, (y * 2) as u8, ((x + y) % 256) as u8]
+        })
+        .collect();
+    let small = media_forge::codec::jpeg::encode(
+        &Frame::from_vec(w, h, Layout::Rgb, pixels).expect("frame"),
+        &media_forge::codec::jpeg::EncodeOptions::default(),
+    )
+    .expect("encode");
+    let thumb = ImageRequest {
+        widths: Some(vec![320]),
+        formats: Some(vec![Format::Jpeg]),
+        eager: true,
+        ..ImageRequest::default()
+    };
+    let mut jobs = vec![(
+        "120 x 90 generated JPEG, one 64 px JPEG".to_string(),
+        small,
+        ImageRequest::default(),
+        runs,
+    )];
+    for (i, f) in files.iter().enumerate() {
+        let bytes = std::fs::read(f).expect("read");
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .expect("format")
+            .into_dimensions()
+            .expect("dimensions");
+        jobs.push((
+            format!("photo {}, {w} x {h}, one 320 px JPEG", i + 1),
+            bytes,
+            thumb.clone(),
+            (runs / 5).max(5),
+        ));
+    }
+
+    println!("## Service mode over loopback against in process, median ms\n");
+    println!("| job | runs | bytes in | bytes out | in process | service | more |");
+    println!("|---|---|---|---|---|---|---|");
+    for (name, bytes, request, n) in &jobs {
+        let (mut local, mut remote) = (Vec::new(), Vec::new());
+        let mut out = 0;
+        for _ in 0..*n {
+            let t = Instant::now();
+            std::hint::black_box(forge.process_image(bytes, request).expect("in process"));
+            local.push(t.elapsed());
+            let t = Instant::now();
+            let r = client.process_image(bytes, request).expect("service");
+            remote.push(t.elapsed());
+            out = r.files.iter().map(|f| f.bytes.len()).sum::<usize>();
+        }
+        let (l, r) = (median(local), median(remote));
+        println!(
+            "| {name} | {n} | {} | {out} | {l:.3} | {r:.3} | {:.3} |",
+            bytes.len(),
+            r - l
+        );
+    }
+
+    let exchange = median(
+        (0..runs)
+            .map(|_| {
+                let t = Instant::now();
+                let s = Exchange::new(Side::Server).expect("server key");
+                let c = Exchange::new(Side::Client).expect("client key");
+                let (sp, cp) = (s.public(), c.public());
+                std::hint::black_box(s.finish(&key, &cp).expect("server keys"));
+                std::hint::black_box(c.finish(&key, &sp).expect("client keys"));
+                t.elapsed()
+            })
+            .collect(),
+    );
+    println!("\n| step | median ms |");
+    println!("|---|---|");
+    println!("| X25519 exchange and key derivation, both sides | {exchange:.3} |");
+    server.stop().expect("stop");
 }
 
 /// Peak heap per whole job against the 8-bit decoded size of the input,

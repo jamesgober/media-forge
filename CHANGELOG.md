@@ -20,6 +20,9 @@
 ### Documentation
 - `docs/SECURITY.md`: each threat, its defence and the test that shows
   it, isolation per OS, and the known gaps.
+- `docs/PERFORMANCE.md`: service mode overhead on loopback (0.75 ms per
+  job, a new connection and handshake included), and how close the 51
+  photos come to the peak-memory bound.
 
 ---
 
