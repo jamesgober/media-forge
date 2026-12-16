@@ -521,6 +521,12 @@ mod video {
         c
     }
 
+    /// The message of a job stopped at its time limit: by the ffmpeg run's
+    /// own timer or by the job's budget, whichever came first.
+    fn stopped_for_time(message: &str) -> bool {
+        message.contains("timed out and was stopped") || message.contains("time limit ran out")
+    }
+
     fn no_partial_files(dir: &Path) {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for e in entries {
@@ -641,7 +647,7 @@ mod video {
         let t = Instant::now();
         let e = media_forge::video::process_with(&c, &slow, &out).unwrap_err();
         assert_eq!(e.code(), "engine.failed", "{e}");
-        assert!(e.to_string().contains("timed out"), "{e}");
+        assert!(stopped_for_time(&e.to_string()), "{e}");
         assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
         no_partial_files(&out);
         std::fs::remove_dir_all(&dir).ok();
@@ -762,7 +768,7 @@ mod video {
         let t = Instant::now();
         let e = media_forge::audio::process_with(&c, &src, &out).unwrap_err();
         assert_eq!(e.code(), "engine.failed", "{e}");
-        assert!(e.to_string().contains("time limit ran out"), "{e}");
+        assert!(stopped_for_time(&e.to_string()), "{e}");
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         no_partial_files(&out);
         std::fs::remove_dir_all(&dir).ok();
