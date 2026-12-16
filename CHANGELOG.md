@@ -63,6 +63,12 @@
   search), so a job can overrun by at most one step.
 
 ### Documentation
+- `docs/SECURITY.md`: every threat test was run with its defence taken
+  out and failed; where two layers guard a threat, each alone and then
+  both. The review added tests for the PNG ICC inflate limit, the EXIF
+  text bound, WebM audio channels and a GPS position in the EXIF fixture
+  (the T7 check had none to leak), and the worker hang test now accepts
+  either of its two limits stopping the worker (they race on Windows).
 - `docs/SECURITY.md`: each threat, its defence and the test that shows
   it, isolation per OS, and the known gaps.
 - `docs/PERFORMANCE.md`: service mode overhead on loopback (0.75 ms per

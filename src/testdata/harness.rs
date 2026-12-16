@@ -340,16 +340,17 @@ pub fn icc_profile(gamma: f64) -> Vec<u8> {
 }
 
 /// A little-endian TIFF block with orientation, DateTime, Artist, an EXIF
-/// IFD (DateTimeOriginal) and a GPS IFD (latitude).
+/// IFD (DateTimeOriginal) and a GPS IFD (a full position).
 #[must_use]
 pub fn exif_block() -> Vec<u8> {
     // Layout: header 8, IFD0 at 8 (5 entries: 2 + 60 + 4 = 66) ending at 74,
-    // EXIF IFD at 74 (1 entry: 18) ending at 92, GPS IFD at 92 (2 entries:
-    // 30) ending at 122, then the values.
-    let (exif_ifd, gps_ifd, values) = (74u32, 92u32, 122u32);
+    // EXIF IFD at 74 (1 entry: 18) ending at 92, GPS IFD at 92 (4 entries:
+    // 54) ending at 146, then the values.
+    let (exif_ifd, gps_ifd, values) = (74u32, 92u32, 146u32);
     let time = b"2026:06:14 10:21:07\0";
     let artist = b"Fuzz Artist\0";
     let (t_at, a_at, o_at, lat_at) = (values, values + 20, values + 32, values + 52);
+    let lon_at = lat_at + 24;
     let mut v = b"II*\0\x08\0\0\0".to_vec();
     let entry = |v: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: u32| {
         v.extend_from_slice(&tag.to_le_bytes());
@@ -367,15 +368,24 @@ pub fn exif_block() -> Vec<u8> {
     v.extend_from_slice(&1u16.to_le_bytes());
     entry(&mut v, 0x9003, 2, 20, o_at);
     v.extend_from_slice(&0u32.to_le_bytes());
-    v.extend_from_slice(&2u16.to_le_bytes());
+    v.extend_from_slice(&4u16.to_le_bytes());
     entry(&mut v, 0x0001, 2, 2, u32::from(b'N'));
     entry(&mut v, 0x0002, 5, 3, lat_at);
+    entry(&mut v, 0x0003, 2, 2, u32::from(b'W'));
+    entry(&mut v, 0x0004, 5, 3, lon_at);
     v.extend_from_slice(&0u32.to_le_bytes());
     debug_assert_eq!(v.len(), values as usize);
     v.extend_from_slice(time);
     v.extend_from_slice(artist);
     v.extend_from_slice(time);
-    for (n, d) in [(48u32, 1u32), (51, 1), (2400, 100)] {
+    for (n, d) in [
+        (48u32, 1u32),
+        (51, 1),
+        (2400, 100),
+        (2, 1),
+        (20, 1),
+        (1500, 100),
+    ] {
         v.extend_from_slice(&n.to_le_bytes());
         v.extend_from_slice(&d.to_le_bytes());
     }

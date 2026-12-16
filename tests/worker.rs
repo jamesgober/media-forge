@@ -231,10 +231,16 @@ fn test_worker_hang_is_stopped_at_the_time_limit() {
     let e = hang.join().expect("the hanging side returns").unwrap_err();
     let took = t.elapsed();
     assert_eq!(e.code(), "worker.failed", "{e}");
-    // Stopped at the limit (wall time, or CPU time on Unix), not long
-    // after it, and not refused at once as an unknown request.
+    // Stopped at the limit, not long after it, and not refused at once as
+    // an unknown request. The spin uses a full core, so the wall-time limit
+    // and the CPU-time limit fire together and either may win: the wall
+    // limit says "timed out"; the CPU limit is a signal on Unix and
+    // STATUS_QUOTA_EXCEEDED (0xc0000044) from the job object on Windows.
     let m = e.to_string();
-    assert!(m.contains("timed out") || m.contains("signal"), "{m}");
+    assert!(
+        m.contains("timed out") || m.contains("signal") || m.contains("0xc0000044"),
+        "{m}"
+    );
     assert!(took >= Duration::from_millis(500), "{took:?}");
     assert!(took < Duration::from_secs(15), "{took:?}");
 }

@@ -295,6 +295,17 @@ fn t7_no_metadata_leaves_in_any_output() {
         .run()
         .expect("run");
     assert_eq!(out.metadata.gps, None, "GPS is not extracted by default");
+    // The block does hold a position: asked for, it is reported (in the
+    // manifest only).
+    let mut c = Config::default();
+    c.set_all([("image.widths", "32"), ("metadata.extract", "gps")])
+        .expect("set");
+    let g = Forge::new(c).expect("forge");
+    let asked = g
+        .image(&g.ingest(&bytes).expect("ingest"))
+        .run()
+        .expect("run");
+    assert!(asked.metadata.gps.is_some(), "the fixture holds a position");
     for r in &out.renditions {
         // An independent check: no EXIF, no TIFF header, none of the values.
         let has = |n: &[u8]| r.bytes.windows(n.len()).any(|w| w == n);
@@ -396,6 +407,8 @@ mod video {
     const VIDEO: u32 = 0xE0;
     const PIXEL_WIDTH: u32 = 0xB0;
     const PIXEL_HEIGHT: u32 = 0xBA;
+    const AUDIO: u32 = 0xE1;
+    const CHANNELS: u32 = 0x9F;
 
     fn webm_with(segment: &[u8]) -> Vec<u8> {
         let mut f = header(b"webm");
@@ -445,6 +458,19 @@ mod video {
                 "refused.dimensions"
             );
         }
+        // An audio track with more channels than the limit (8), refused
+        // from the container before ffmpeg is asked anything.
+        let mut audio = uint_el(TRACK_TYPE, 2);
+        audio.extend(el(CODEC_ID, b"A_OPUS"));
+        audio.extend(el(AUDIO, &uint_el(CHANNELS, 9)));
+        let mut seg = info(1_000.0);
+        let mut tracks = video_track(64, 64);
+        tracks.extend(el(TRACK_ENTRY, &audio));
+        seg.extend(el(TRACKS, &tracks));
+        assert_eq!(
+            probe(&webm_with(&seg)).unwrap_err().code(),
+            "refused.corrupt"
+        );
         // Seek heads listing one 1 MiB Tags element 3200 times: read once.
         let seek = |pos: u64| {
             let mut s = el(SEEK_ID, &TAGS.to_be_bytes());

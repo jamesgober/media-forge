@@ -106,6 +106,9 @@ fn test_seeds_decode() {
     assert_eq!(e.capture_time.as_deref(), Some("2026:06:14 10:21:07"));
     assert_eq!(e.artist.as_deref(), Some("Fuzz Artist"));
     assert!(e.has_gps);
+    let gps = e.gps.expect("a full position");
+    assert!((gps.latitude - (48.0 + 51.0 / 60.0 + 24.0 / 3600.0)).abs() < 1e-9);
+    assert!((gps.longitude + (2.0 + 20.0 / 60.0 + 15.0 / 3600.0)).abs() < 1e-9);
 }
 
 #[test]

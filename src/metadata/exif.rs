@@ -393,6 +393,27 @@ mod tests {
         }
     }
 
+    /// Text fields are cut to 256 bytes of printable ASCII, however long
+    /// the field says it is and whatever bytes it holds.
+    #[test]
+    fn test_text_fields_are_bounded_and_printable() {
+        let long: &'static str = Box::leak("A".repeat(1000).into_boxed_str());
+        let t = tiff(
+            &[
+                (0x013B, Val::Text(long)),
+                (0x8298, Val::Text("caf\u{e9}\tline\r\n")),
+            ],
+            &[],
+        );
+        let e = parse_exif(&t).unwrap();
+        assert_eq!(e.artist.as_deref().map(str::len), Some(256));
+        let c = e.copyright.expect("copyright");
+        assert!(
+            c.len() <= 256 && c.bytes().all(|b| (0x20..0x7F).contains(&b)),
+            "{c:?}"
+        );
+    }
+
     #[test]
     fn test_ifd_loop_refused_without_hang() {
         // IFD0's GPS pointer points back to IFD0.

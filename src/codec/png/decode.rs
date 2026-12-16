@@ -732,6 +732,43 @@ mod tests {
         assert_eq!(f.as_slice(), &want[..]);
     }
 
+    /// An `iCCP` is inflated at most to the ICC limit: one byte over is
+    /// refused, and so is a few KiB that would inflate to 16 MiB, by the
+    /// bounded inflate (it stops one byte past the limit).
+    #[test]
+    fn test_iccp_inflation_stops_at_the_limit() {
+        let limits = Limits {
+            icc_bytes: 4096,
+            ..Limits::default()
+        };
+        let chunk = |len: usize| {
+            let mut iccp = b"icc\0\0".to_vec();
+            iccp.extend(zlib::compress(&vec![0u8; len]));
+            iccp
+        };
+        assert_eq!(
+            parse_iccp(&chunk(4096), &limits).unwrap().map(|p| p.len()),
+            Some(4096)
+        );
+        // One byte over, and 16 MiB from a chunk of a few KiB.
+        for len in [4097, 16 << 20] {
+            let iccp = chunk(len);
+            assert!(iccp.len() < 64 << 10, "a small chunk: {}", iccp.len());
+            let e = parse_iccp(&iccp, &limits).unwrap_err();
+            assert!(
+                matches!(
+                    e,
+                    Error::Refused(Refusal::MetadataTooLarge {
+                        block: "icc",
+                        limit: 4096,
+                        actual: 4097
+                    })
+                ),
+                "{len}: {e:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_png_metadata_chunks() {
         let mut iccp = b"icc\0\0".to_vec();
