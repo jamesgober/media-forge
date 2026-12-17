@@ -129,6 +129,16 @@ fn test_sandbox_stops_files_processes_and_executable_memory() {
         assert!(report.contains("spawn=denied"), "{report}");
         assert!(report.contains("exec_memory=denied"), "{report}");
     }
+    if cfg!(target_os = "macos") {
+        // The system's pure-computation profile: no files, no processes.
+        assert!(
+            report.contains("controls=sandbox-pure-computation "),
+            "{report}"
+        );
+        assert!(report.contains("open=denied"), "{report}");
+        assert!(report.contains("spawn=denied"), "{report}");
+        eprintln!("macOS worker: {report}");
+    }
     if cfg!(windows) {
         for c in [
             "no-dynamic-code",

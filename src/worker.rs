@@ -204,8 +204,10 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
 fn probe(controls: &[&str]) -> String {
     let path = if cfg!(windows) {
         "C:\\Windows\\System32\\kernel32.dll"
-    } else {
+    } else if cfg!(target_os = "linux") {
         "/proc/self/status"
+    } else {
+        "/etc/hosts"
     };
     let open = std::fs::File::open(path).is_ok();
     let program = if cfg!(windows) {

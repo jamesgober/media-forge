@@ -182,9 +182,9 @@ pub(crate) fn limit_this_process(memory: u64, cpu_ms: u64) -> io::Result<()> {
 /// of the kernel, before it reads input. Returns the controls now on.
 ///
 /// Linux x86_64 and aarch64: no new privileges and a seccomp-bpf allowlist
-/// (`sys/seccomp.rs`). Windows: process mitigation policies. Elsewhere
-/// (macOS until its sandbox profile, P2): nothing more than the resource
-/// limits, and an empty list.
+/// (`sys/seccomp.rs`). Windows: process mitigation policies. macOS: the
+/// system's `pure-computation` sandbox profile. Elsewhere: nothing more
+/// than the resource limits, and an empty list.
 pub(crate) fn sandbox_this_process() -> io::Result<Vec<&'static str>> {
     #[cfg(all(
         target_os = "linux",
@@ -197,8 +197,13 @@ pub(crate) fn sandbox_this_process() -> io::Result<Vec<&'static str>> {
     {
         windows::mitigate_this_process()
     }
+    #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+    {
+        unix::sandbox_this_process().map(|()| vec!["sandbox-pure-computation"])
+    }
     #[cfg(not(any(
         windows,
+        all(target_os = "macos", target_pointer_width = "64"),
         all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")

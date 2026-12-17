@@ -1,5 +1,5 @@
 //! Unix (64-bit): resource limits for an isolation worker and for engine
-//! processes, and process-group kills.
+//! processes, process-group kills, and the macOS worker sandbox.
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -89,6 +89,41 @@ pub(super) fn limit_this_process(memory: u64, cpu_ms: u64) -> io::Result<()> {
         return Ok(());
     }
     named("address space", set(RLIMIT_AS, memory))
+}
+
+/// Enter the system's `pure-computation` sandbox profile: no files, no
+/// network, no IPC and no new processes from here on. Descriptors already
+/// open (the worker's pipes) keep working. macOS only.
+#[cfg(target_os = "macos")]
+pub(super) fn sandbox_this_process() -> io::Result<()> {
+    use std::ffi::{CStr, c_char};
+    // `SANDBOX_NAMED` from `<sandbox.h>`: the profile argument names one of
+    // the system's profiles; `kSBXProfilePureComputation` is this one.
+    const SANDBOX_NAMED: u64 = 1;
+    unsafe extern "C" {
+        fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> i32;
+        fn sandbox_free_error(errorbuf: *mut c_char);
+    }
+    let mut error: *mut c_char = std::ptr::null_mut();
+    // SAFETY: the profile name is a NUL-terminated static string; `error`
+    // is a valid out pointer that the call sets to a message it allocated,
+    // or leaves null.
+    let r = unsafe { sandbox_init(c"pure-computation".as_ptr(), SANDBOX_NAMED, &raw mut error) };
+    if r == 0 {
+        return Ok(());
+    }
+    let message = if error.is_null() {
+        "sandbox_init failed".to_string()
+    } else {
+        // SAFETY: a non-null `error` is a NUL-terminated message from
+        // sandbox_init, read once and then freed with its own function.
+        unsafe {
+            let m = CStr::from_ptr(error).to_string_lossy().into_owned();
+            sandbox_free_error(error);
+            m
+        }
+    };
+    Err(io::Error::other(message))
 }
 
 /// The physical footprint of process `pid` in bytes (what Activity Monitor
