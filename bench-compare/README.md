@@ -43,6 +43,13 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
   each four times), in seconds and in seconds per megapixel of input, at
   p50, p90, p99 and the maximum. The image time limit's rate per
   megapixel comes from this (plan D-054).
+- `-- --soak <folder> [hours] [files]`: mixed jobs on every thread for
+  `hours` (default 24): image jobs through the queue and over a loopback
+  service, deferred renditions, and short video and audio jobs made with
+  ffmpeg. Each minute it prints the jobs done, the failures, the heap's
+  floor and the process's committed memory; it exits non-zero when the
+  floors of the last hour are more than 10% (plus 64 MiB) over those of
+  the first hour after a ten-minute warm-up.
 - `-- --memory <folder> [files] [formats]`: peak heap of each whole job (default
   ladder, nothing deferred) against the input's 8-bit decoded size, and
   quality-search probes per output, one job at a time (default 51 files).

@@ -18,6 +18,7 @@ mod heap {
     pub struct Counting;
     static NOW: AtomicUsize = AtomicUsize::new(0);
     static PEAK: AtomicUsize = AtomicUsize::new(0);
+    static LOW: AtomicUsize = AtomicUsize::new(0);
 
     // SAFETY: every call is passed to the system allocator unchanged; only
     // the counters are added.
@@ -41,13 +42,15 @@ mod heap {
         unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
             // SAFETY: as above.
             unsafe { System.dealloc(p, l) };
-            NOW.fetch_sub(l.size(), Ordering::Relaxed);
+            let now = NOW.fetch_sub(l.size(), Ordering::Relaxed) - l.size();
+            LOW.fetch_min(now, Ordering::Relaxed);
         }
         unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
             // SAFETY: as above.
             let q = unsafe { System.realloc(p, l, size) };
             if !q.is_null() {
-                NOW.fetch_sub(l.size(), Ordering::Relaxed);
+                let now = NOW.fetch_sub(l.size(), Ordering::Relaxed) - l.size();
+                LOW.fetch_min(now, Ordering::Relaxed);
                 grew(size);
             }
             q
@@ -68,6 +71,12 @@ mod heap {
 
     pub fn peak() -> usize {
         PEAK.load(Ordering::Relaxed)
+    }
+
+    /// The fewest bytes in use since the last call (the floor under the
+    /// jobs in flight); the next interval starts from now.
+    pub fn take_low() -> usize {
+        LOW.swap(NOW.load(Ordering::Relaxed), Ordering::Relaxed)
     }
 }
 
@@ -149,6 +158,51 @@ mod cap {
         Ok(())
     }
 
+    /// Committed private memory of this process (Windows) or its resident
+    /// set (elsewhere), in bytes.
+    #[cfg(windows)]
+    pub fn private_bytes() -> Option<u64> {
+        use std::ffi::c_void;
+        #[repr(C)]
+        #[derive(Default)]
+        struct Counters {
+            cb: u32,
+            page_faults: u32,
+            peak_working_set: usize,
+            working_set: usize,
+            quota_peak_paged: usize,
+            quota_paged: usize,
+            quota_peak_non_paged: usize,
+            quota_non_paged: usize,
+            pagefile: usize,
+            peak_pagefile: usize,
+            private: usize,
+        }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut c_void,
+                counters: *mut Counters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut c = Counters {
+            cb: std::mem::size_of::<Counters>() as u32,
+            ..Counters::default()
+        };
+        // SAFETY: `c` is a PROCESS_MEMORY_COUNTERS_EX of the size passed,
+        // and the pseudo handle of this process needs no closing.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut c, c.cb) };
+        (ok != 0).then_some(c.private as u64)
+    }
+
+    #[cfg(not(windows))]
+    pub fn private_bytes() -> Option<u64> {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        Some(pages * 4096)
+    }
+
     #[cfg(not(windows))]
     pub fn apply(bytes: u64) -> std::io::Result<()> {
         #[repr(C)]
@@ -184,6 +238,9 @@ const WIDTHS: [u32; 7] = [320, 480, 768, 1080, 1440, 1920, 2560];
 const RUNS: usize = 3;
 
 fn main() {
+    // Isolated decodes (AVIF by default) run this program again as a
+    // worker, as a host does.
+    media_forge::worker::run_if_worker();
     let mut args: Vec<String> = std::env::args().collect();
     // `--cap-gb N` anywhere: a hard memory cap for this process and low
     // priority, set before any work. Required for the scale modes.
@@ -199,7 +256,11 @@ fn main() {
         cap::apply(gb << 30).expect("memory cap");
         eprintln!("capped at {gb} GiB of committed memory, below-normal priority");
     } else if args.get(1).is_some_and(|a| {
-        a == "--throughput" || a == "--memory" || a == "--exec" || a == "--job-times"
+        a == "--throughput"
+            || a == "--memory"
+            || a == "--exec"
+            || a == "--job-times"
+            || a == "--soak"
     }) {
         eprintln!("{} needs --cap-gb N: scale runs are always capped", args[1]);
         std::process::exit(2);
@@ -233,6 +294,13 @@ fn main() {
         let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(12);
         throughput(&corpus(&dir, n), threads);
         return;
+    }
+    if args.get(1).is_some_and(|a| a == "--soak") {
+        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let hours: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(24.0);
+        let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(51);
+        let flat = soak(&corpus(&dir, n), hours);
+        std::process::exit(if flat { 0 } else { 1 });
     }
     if args.get(1).is_some_and(|a| a == "--job-times") {
         let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
@@ -1049,6 +1117,258 @@ fn job_times(files: &[PathBuf], threads: Option<usize>) {
         mps.iter().copied().fold(f64::MAX, f64::min),
         mps.iter().copied().fold(0.0, f64::max)
     );
+}
+
+/// Mixed jobs at full load for `hours`, as a service would run them: image
+/// jobs through the queue (`Forge::submit`) and over a loopback service,
+/// deferred renditions built on demand, and short video and audio jobs, on
+/// every thread. Each minute it prints the jobs done, the failures, the
+/// heap's floor (the fewest bytes in use that minute) and the process's
+/// committed memory. Memory is flat when the floors of the last hour are
+/// within 10% (plus 64 MiB) of those of the first hour after a ten-minute
+/// warm-up; the run returns whether they were.
+fn soak(files: &[PathBuf], hours: f64) -> bool {
+    use media_forge::service::{Client, Server, ServiceKey};
+    use media_forge::{AudioRequest, Forge, ImageRequest, Processor, VideoRequest};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut config = Config::default();
+    // The queue admits jobs by their memory estimate; leave room under the
+    // cap for workers and ffmpeg, which are in the same job object.
+    config.limits.memory_total = 16 << 30;
+    config.limits.queue_jobs = 4 * threads as u32;
+    let forge = Forge::new(config).expect("forge");
+    let key = ServiceKey::new([0x5a; 32]);
+    let server = Server::bind("127.0.0.1:0", forge.clone(), key.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let client = Client::tcp(server.addr().expect("addr"), key).expect("client");
+
+    // Inputs: the corpus, and the renditions of a first pass over some of
+    // it (AVIF, WebP and JPEG at every width), so every decoder has a share.
+    let mut inputs: Vec<Vec<u8>> = files
+        .iter()
+        .map(|p| std::fs::read(p).expect("read"))
+        .collect();
+    let first: Vec<Vec<u8>> = inputs
+        .iter()
+        .take(8)
+        .filter_map(|b| forge.process_image(b, &ImageRequest::default()).ok())
+        .flat_map(|r| r.files.into_iter().map(|f| f.bytes))
+        .collect();
+    inputs.extend(first);
+    let tmp = std::env::temp_dir().join(format!("mf-soak-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("temp");
+    let clip = tmp.join("clip.mp4");
+    let sound = tmp.join("sound.flac");
+    for (out, args) in [
+        (
+            &clip,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30:duration=4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ][..],
+        ),
+        (
+            &sound,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=20",
+                "-ac",
+                "2",
+            ][..],
+        ),
+    ] {
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y"])
+            .args(args)
+            .arg(out)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg could not make the test media");
+    }
+    eprintln!(
+        "soak: {threads} threads, {hours:.2} h, {} inputs ({} files and renditions of 8)",
+        inputs.len(),
+        files.len()
+    );
+
+    let stop = AtomicBool::new(false);
+    let next = AtomicU64::new(0);
+    let done: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+    let failed: Mutex<BTreeMap<String, (u64, String)>> = Mutex::new(BTreeMap::new());
+    let record = |kind: &'static str, r: Result<(), media_forge::Error>| match r {
+        Ok(()) => *done.lock().expect("done").entry(kind).or_default() += 1,
+        Err(e) => {
+            let mut f = failed.lock().expect("failed");
+            let slot = f
+                .entry(format!("{kind} {}", e.code()))
+                .or_insert((0, e.to_string()));
+            slot.0 += 1;
+        }
+    };
+    let inputs = Arc::new(inputs);
+    let start = Instant::now();
+    let end = start + Duration::from_secs_f64(hours * 3600.0);
+    let mut samples: Vec<(f64, u64, u64)> = Vec::new();
+    std::thread::scope(|s| {
+        // Two callers per thread keep the queue full while jobs wait.
+        for t in 0..threads * 2 {
+            let (forge, client, inputs) = (&forge, &client, inputs.clone());
+            let (stop, next, record) = (&stop, &next, &record);
+            let (tmp, clip, sound) = (&tmp, &clip, &sound);
+            s.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let bytes = &inputs[(i as usize).wrapping_mul(7919) % inputs.len()];
+                    match i % 20 {
+                        // One in twenty a video job, one an audio job.
+                        0 => {
+                            let out = tmp.join(format!("v{t}"));
+                            let r = forge.process_video(clip, &VideoRequest::default(), &out);
+                            let _ = std::fs::remove_dir_all(&out);
+                            record("video", r.map(drop));
+                        }
+                        1 => {
+                            let out = tmp.join(format!("a{t}"));
+                            let r = forge.process_audio(sound, &AudioRequest::default(), &out);
+                            let _ = std::fs::remove_dir_all(&out);
+                            record("audio", r.map(drop));
+                        }
+                        // Four in twenty over the service; one of those also
+                        // builds a deferred rendition.
+                        2..=5 => {
+                            let r = client
+                                .process_image(bytes, &ImageRequest::default())
+                                .and_then(|r| {
+                                    let deferred =
+                                        r.manifest.renditions.iter().find(|e| e.built.is_none());
+                                    match deferred {
+                                        Some(e) if i % 20 == 2 => {
+                                            let mut id = [0u8; 32];
+                                            for (k, b) in id.iter_mut().enumerate() {
+                                                *b = u8::from_str_radix(
+                                                    &e.recipe[k * 2..k * 2 + 2],
+                                                    16,
+                                                )
+                                                .expect("hex recipe");
+                                            }
+                                            let recipe = media_forge::RecipeId::from_bytes(id);
+                                            client.build_deferred(bytes, &recipe).map(drop)
+                                        }
+                                        _ => Ok(()),
+                                    }
+                                });
+                            record("service image", r);
+                        }
+                        // The rest through the queue.
+                        _ => {
+                            let r = forge.ingest(bytes).and_then(|o| {
+                                loop {
+                                    match forge.submit(forge.image(&o)) {
+                                        Err(media_forge::Error::Busy { retry_after_ms }) => {
+                                            std::thread::sleep(Duration::from_millis(
+                                                retry_after_ms,
+                                            ));
+                                        }
+                                        other => return other?.wait().map(drop),
+                                    }
+                                }
+                            });
+                            record("image", r);
+                        }
+                    }
+                }
+            });
+        }
+        // The sampler: one line a minute.
+        println!(
+            "| minute | jobs done | failures | heap floor MiB | heap now MiB | committed MiB |"
+        );
+        println!("|---|---|---|---|---|---|");
+        heap::take_low();
+        let mut minute = 0u64;
+        while Instant::now() < end {
+            let left = end.saturating_duration_since(Instant::now());
+            std::thread::sleep(Duration::from_secs(60).min(left));
+            minute += 1;
+            let low = heap::take_low() as u64;
+            let now = heap::reset() as u64;
+            let private = cap::private_bytes().unwrap_or(0);
+            let d: u64 = done.lock().expect("done").values().sum();
+            let f: u64 = failed.lock().expect("failed").values().map(|v| v.0).sum();
+            samples.push((start.elapsed().as_secs_f64() / 60.0, low, private));
+            println!(
+                "| {minute} | {d} | {f} | {:.0} | {:.0} | {:.0} |",
+                low as f64 / 1_048_576.0,
+                now as f64 / 1_048_576.0,
+                private as f64 / 1_048_576.0
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    server.stop().expect("stop");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    println!("\n| kind | done |\n|---|---|");
+    for (k, n) in done.lock().expect("done").iter() {
+        println!("| {k} | {n} |");
+    }
+    let failed = failed.lock().expect("failed");
+    if !failed.is_empty() {
+        println!("\n| failure | count | first message |\n|---|---|---|");
+        for (k, (n, m)) in failed.iter() {
+            println!("| {k} | {n} | {} |", m.replace('|', "/"));
+        }
+    }
+    // Floors over a window at each end, after a ten-minute warm-up.
+    let floor = |from: f64, to: f64, pick: fn(&(f64, u64, u64)) -> u64| {
+        samples
+            .iter()
+            .filter(|s| s.0 > from && s.0 <= to)
+            .map(pick)
+            .min()
+    };
+    let total = start.elapsed().as_secs_f64() / 60.0;
+    let window = 60.0f64.min((total - 10.0).max(0.0) / 2.0);
+    let first_heap = floor(10.0, 10.0 + window, |s| s.1);
+    let last_heap = floor(total - window, total, |s| s.1);
+    let first_mem = floor(10.0, 10.0 + window, |s| s.2);
+    let last_mem = floor(total - window, total, |s| s.2);
+    let mib = |v: Option<u64>| v.map_or(0.0, |v| v as f64 / 1_048_576.0);
+    println!(
+        "\nFloors, first and last {window:.0} minutes after the warm-up: heap {:.0} to {:.0} MiB, committed {:.0} to {:.0} MiB.",
+        mib(first_heap),
+        mib(last_heap),
+        mib(first_mem),
+        mib(last_mem)
+    );
+    let flat = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (Some(a), Some(b)) => b as f64 <= a as f64 * 1.10 + 64.0 * 1_048_576.0,
+        _ => false,
+    };
+    let ok = flat(first_heap, last_heap) && flat(first_mem, last_mem);
+    println!(
+        "{}",
+        if ok {
+            "Memory is flat."
+        } else {
+            "Memory GREW."
+        }
+    );
+    ok
 }
 
 /// Service mode against in process: the same image job through a server
