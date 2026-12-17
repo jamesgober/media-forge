@@ -24,6 +24,10 @@
   moved or upgraded.
 
 ### Added
+- macOS: isolation workers enter the system's `pure-computation`
+  sandbox profile after their resource limits, so a hostile file decoded
+  there cannot open files, reach the network or start a process. The
+  sandbox test checks it on macOS as on Linux and Windows.
 - The `test-hooks` feature, for tests only: the isolation worker crashes
   or hangs on request, so the tests show that a crashed or hung worker
   fails only its own job while jobs beside it finish. Off by default; the

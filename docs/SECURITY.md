@@ -56,9 +56,9 @@ each was taken out alone and then both:
 - **PNG ICC profiles:** the inflate is bounded at the limit, and the
   profile's length is checked again after it.
 
-Every test in the table runs in CI on Linux, macOS and Windows. The
-sandbox test checks the controls on Linux and Windows only, since macOS
-has no sandbox profile yet (see Known gaps).
+Every test in the table runs in CI on Linux, macOS and Windows, and the
+sandbox test checks each system's controls: a worker there cannot open
+a file anyone may read, nor start a process.
 
 ## Test hooks
 
@@ -78,19 +78,20 @@ trace of it. Never enable it in a build that takes uploads.
 | Memory limit | `RLIMIT_AS` | job object committed-memory limit | physical footprint watched by the parent (D-049); macOS refuses a useful `RLIMIT_AS` |
 | CPU time | `RLIMIT_CPU` | job object CPU limit | `RLIMIT_CPU` |
 | Wall time | parent stops the worker | parent stops the worker | parent stops the worker |
-| No new processes | seccomp, no new privileges | job object, one process | not yet |
-| System calls | seccomp-bpf allowlist | process mitigation policies | not yet |
-| Files | no file opened (seccomp); no writes (`RLIMIT_FSIZE` 0) | not restricted yet | no writes (`RLIMIT_FSIZE` 0) |
-| Network | denied by seccomp | not restricted yet | not yet |
+| No new processes | seccomp, no new privileges | job object, one process | the system's `pure-computation` sandbox profile |
+| System calls | seccomp-bpf allowlist | process mitigation policies | `pure-computation` profile: no files, network or IPC |
+| Files | no file opened (seccomp); no writes (`RLIMIT_FSIZE` 0) | not restricted yet | no file opened (sandbox); no writes (`RLIMIT_FSIZE` 0) |
+| Network | denied by seccomp | not restricted yet | denied by the sandbox |
 
 ffmpeg and ffprobe run in a kill-on-close job object on Windows and in
 their own process group with resource limits on Linux and macOS.
 
 ## Known gaps
 
-- **macOS has no sandbox profile yet.** Workers there have resource
-  limits and the footprint watch, but no system call or file restriction.
-  Linux is the production platform.
+- **The macOS sandbox is a system profile, not our own.** Workers enter
+  `pure-computation` through `sandbox_init`, which Apple marks deprecated
+  but still ships; a worker that cannot enter it refuses to run. A custom
+  profile could narrow it further. Linux is the production platform.
 - **Windows workers are not in an AppContainer**, so their file and
   network access is not restricted. The job object and the mitigation
   policies apply.

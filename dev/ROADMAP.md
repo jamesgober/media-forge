@@ -81,6 +81,7 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
 - [ ] Extended fuzz campaigns; 24 h soak; macOS sandbox depth; review of every threat test.
   - Fuzz: every target an hour on Windows, `decode` 30 minutes on Linux; every crash found is rav1d's known abort.
   - Threat tests reviewed: each fails with its defence taken out, and runs in CI on all three systems (`docs/SECURITY.md`).
+  - macOS sandbox: workers enter the system's `pure-computation` profile (D-055).
 
 ## v0.8.0 - Alpha
 - [ ] Used by `wasp-media` on the alpha install with real uploads.
