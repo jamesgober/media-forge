@@ -18,6 +18,10 @@ fast_image_resize = "6.2"
 # The reference SSIMULACRA2.
 ssimulacra2 = { version = "0.5", default-features = false }
 
+[features]
+# The worker's hang request, for the soak's hostile stand-ins only.
+hooks = ["media-forge/test-hooks"]
+
 [profile.release]
 opt-level = 3
 debug = false
