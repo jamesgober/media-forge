@@ -258,15 +258,20 @@ impl ServerHandle {
             return Ok(());
         };
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the blocking accept.
-        match &self.wake {
-            Wake::Tcp(a) => {
-                let _ = TcpStream::connect_timeout(a, Duration::from_secs(2));
+        // Wake the blocking accept. The wake is a connect, which fails
+        // while the system has no local port free (a burst of closed
+        // connections leaves thousands waiting), so keep trying until the
+        // accept returns.
+        while !t.is_finished() {
+            let woke = match &self.wake {
+                Wake::Tcp(a) => TcpStream::connect_timeout(a, Duration::from_secs(2)).is_ok(),
+                #[cfg(unix)]
+                Wake::Unix(p) => std::os::unix::net::UnixStream::connect(p).is_ok(),
+            };
+            if woke {
+                break;
             }
-            #[cfg(unix)]
-            Wake::Unix(p) => {
-                let _ = std::os::unix::net::UnixStream::connect(p);
-            }
+            std::thread::sleep(Duration::from_millis(50));
         }
         t.join()
             .map_err(|_| Error::service("server thread panicked"))?

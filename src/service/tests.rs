@@ -449,6 +449,75 @@ fn test_connection_cap_answers_busy() {
     assert!(rec.has("service.connection.limit"));
 }
 
+/// The connection a call leaves idle is the next call's: against a server
+/// that serves one connection at a time, a second connection would be
+/// told `busy` while the first is kept.
+#[test]
+fn test_idle_connections_are_reused() {
+    let rec = Rec::default();
+    let forge = Forge::builder(config())
+        .observer(rec.clone())
+        .build()
+        .unwrap();
+    let server = Server::bind("127.0.0.1:0", forge, key())
+        .unwrap()
+        .max_connections(1)
+        .spawn()
+        .unwrap();
+    let client = Client::tcp(server.addr().unwrap(), key()).unwrap();
+    for _ in 0..5 {
+        client.capabilities().unwrap();
+    }
+    #[cfg(feature = "jpeg")]
+    for _ in 0..2 {
+        client
+            .process_image(&photo(), &ImageRequest::default())
+            .unwrap();
+    }
+    // Clones share the idle connection.
+    client.clone().capabilities().unwrap();
+    assert!(format!("{client:?}").contains("idle: 1"), "{client:?}");
+    assert!(!rec.has("service.connection.limit"));
+    drop(client);
+    server.stop().unwrap();
+}
+
+/// An idle connection the server has closed is replaced, once, by a new
+/// one, and the call succeeds.
+#[test]
+fn test_closed_idle_connection_is_replaced() {
+    let server = Server::bind("127.0.0.1:0", Forge::new(config()).unwrap(), key())
+        .unwrap()
+        .idle_timeout(Duration::from_millis(100))
+        .spawn()
+        .unwrap();
+    let client = Client::tcp(server.addr().unwrap(), key()).unwrap();
+    client.capabilities().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    client.capabilities().unwrap();
+    #[cfg(feature = "jpeg")]
+    {
+        std::thread::sleep(Duration::from_millis(400));
+        client
+            .process_image(&photo(), &ImageRequest::default())
+            .unwrap();
+    }
+    server.stop().unwrap();
+}
+
+#[test]
+fn test_idle_connections_can_be_turned_off() {
+    let server = serve(Forge::new(config()).unwrap());
+    let client = Client::tcp(server.addr().unwrap(), key())
+        .unwrap()
+        .max_idle(0);
+    for _ in 0..3 {
+        client.capabilities().unwrap();
+    }
+    assert!(format!("{client:?}").contains("idle: 0"), "{client:?}");
+    server.stop().unwrap();
+}
+
 #[test]
 fn test_bad_frame_after_auth_drops_the_connection() {
     let rec = Rec::default();

@@ -1,9 +1,10 @@
-//! The client: one connection per call, every reply checked against the
-//! manifest before it is returned or written.
+//! The client: connections kept and reused across calls, every reply
+//! checked against the manifest before it is returned or written.
 
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::protocol::{Exchange, Message, ServiceKey, Side, VERSION};
 use super::server::MAX_MANIFEST;
@@ -23,14 +24,43 @@ enum Target {
     Unix(PathBuf),
 }
 
-/// A remote [`Processor`]. Cheap to clone; each call opens its own
-/// connection, so one client serves many threads.
+/// A remote [`Processor`]. Cheap to clone, and one client serves many
+/// threads: each call runs on a connection of its own, taken from the
+/// connections earlier calls left idle when there is one (clones share
+/// them), else a new one. Reuse saves the handshake, and keeps a busy
+/// caller from running out of local ports: each connection closed leaves
+/// its port waiting for minutes before the system reuses it.
 #[derive(Debug, Clone)]
 pub struct Client {
     target: Target,
     key: ServiceKey,
     connect_timeout: Duration,
     timeout: Duration,
+    max_idle: usize,
+    idle_timeout: Duration,
+    pool: Arc<Pool>,
+}
+
+/// Idle connections, oldest first, each with the time it was left.
+#[derive(Default)]
+struct Pool(Mutex<Vec<(Conn, Instant)>>);
+
+impl std::fmt::Debug for Pool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let idle = self.0.lock().map_or(0, |v| v.len());
+        f.debug_struct("Pool").field("idle", &idle).finish()
+    }
+}
+
+/// Whether a request may be sent again on a new connection when a reused
+/// one turns out to be closed. Image, deferred and capability requests
+/// give the same result however often they run; video and audio jobs
+/// write files and run long, so they are never sent twice and take a new
+/// connection instead of an idle one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resend {
+    Yes,
+    No,
 }
 
 impl Client {
@@ -59,7 +89,33 @@ impl Client {
             key,
             connect_timeout: Duration::from_secs(10),
             timeout: Duration::from_secs(3600),
+            max_idle: 8,
+            idle_timeout: Duration::from_secs(30),
+            pool: Arc::default(),
         }
+    }
+
+    /// Keep at most `n` idle connections for reuse. Default 8; 0 opens a
+    /// new connection for every call. Each idle connection holds one of
+    /// the server's (`Server::max_connections`, default 64) until it is
+    /// used or closed, so keep the clients' idle connections together
+    /// well under that. A caller with more threads calling at once than
+    /// `n` closes the extra connections after each call, and a closed
+    /// connection leaves its local port waiting for minutes: set `n` near
+    /// the number of calls the caller makes at once.
+    #[must_use]
+    pub fn max_idle(mut self, n: usize) -> Self {
+        self.max_idle = n;
+        self
+    }
+
+    /// Close an idle connection that has waited this long. Default 30
+    /// seconds; keep it shorter than the server's idle timeout (1 hour by
+    /// default).
+    #[must_use]
+    pub fn idle_timeout(mut self, d: Duration) -> Self {
+        self.idle_timeout = d;
+        self
     }
 
     /// The longest wait for any one reply, a whole video job included.
@@ -136,14 +192,62 @@ impl Client {
         Ok(c)
     }
 
-    /// Send a job header and wait for `Ready`.
-    fn start(&self, header: &Message) -> Result<Conn> {
-        let mut c = self.connect()?;
-        c.send(header)?;
-        match c.recv()? {
-            Message::Ready => Ok(c),
-            m => Err(unexpected(m)),
+    /// An idle connection that has not waited too long, newest first.
+    fn take(&self) -> Option<Conn> {
+        let mut idle = self.pool.0.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.retain(|(_, at)| at.elapsed() < self.idle_timeout);
+        idle.pop().map(|(c, _)| c)
+    }
+
+    /// Close every idle connection.
+    fn forget_idle(&self) {
+        let mut idle = self.pool.0.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.clear();
+    }
+
+    /// Keep `c`, which has just finished an exchange cleanly, for the next
+    /// call, unless the pool is full.
+    fn give_back(&self, c: Conn) {
+        if self.max_idle == 0 {
+            return;
         }
+        let mut idle = self.pool.0.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.retain(|(_, at)| at.elapsed() < self.idle_timeout);
+        if idle.len() < self.max_idle {
+            idle.push((c, Instant::now()));
+        }
+    }
+
+    /// A connection that has sent `header` and had `Ready` back. An idle
+    /// connection the server closed meanwhile (it timed out, or the server
+    /// restarted) fails before `Ready`, before any work started; a request
+    /// that may be resent then goes once more on a new connection.
+    fn start(&self, header: &Message, resend: Resend) -> Result<Conn> {
+        if resend == Resend::Yes
+            && let Some(mut c) = self.take()
+        {
+            match ready(&mut c, header) {
+                Ok(()) => return Ok(c),
+                // The server answered: not a closed connection.
+                Err((e, false)) => return Err(e),
+                // The others were left as long or longer: likely closed too.
+                Err((_, true)) => self.forget_idle(),
+            }
+        }
+        let mut c = self.connect()?;
+        ready(&mut c, header).map_err(|(e, _)| e)?;
+        Ok(c)
+    }
+}
+
+/// Send `header` and wait for `Ready`. On failure, also whether it was the
+/// connection that failed (rather than the server refusing the request).
+fn ready(c: &mut Conn, header: &Message) -> std::result::Result<(), (Error, bool)> {
+    c.send(header).map_err(|e| (e, true))?;
+    match c.recv() {
+        Ok(Message::Ready) => Ok(()),
+        Ok(m) => Err((unexpected(m), false)),
+        Err(e) => Err((e, true)),
     }
 }
 
@@ -180,10 +284,13 @@ fn hex_eq(a: &[u8; 32], hex: &str) -> bool {
 impl Processor for Client {
     fn process_image(&self, original: &[u8], request: &ImageRequest) -> Result<ImageResult> {
         let key = OriginalKey::of(original);
-        let mut c = self.start(&Message::Image {
-            request: request.clone(),
-            size: original.len() as u64,
-        })?;
+        let mut c = self.start(
+            &Message::Image {
+                request: request.clone(),
+                size: original.len() as u64,
+            },
+            Resend::Yes,
+        )?;
         c.send_data(original, original.len() as u64)?;
         let manifest = Manifest::from_json(&recv_manifest(&mut c)?)?;
         if manifest.original.key != key {
@@ -212,7 +319,10 @@ impl Processor for Client {
             }
         }
         match c.recv()? {
-            Message::Done => Ok(ImageResult { manifest, files }),
+            Message::Done => {
+                self.give_back(c);
+                Ok(ImageResult { manifest, files })
+            }
             m => Err(unexpected(m)),
         }
     }
@@ -243,10 +353,13 @@ impl Processor for Client {
 
     fn build_deferred(&self, original: &[u8], recipe: &RecipeId) -> Result<DerivedFile> {
         let key = OriginalKey::of(original);
-        let mut c = self.start(&Message::Deferred {
-            recipe: *recipe.as_bytes(),
-            size: original.len() as u64,
-        })?;
+        let mut c = self.start(
+            &Message::Deferred {
+                recipe: *recipe.as_bytes(),
+                size: original.len() as u64,
+            },
+            Resend::Yes,
+        )?;
         c.send_data(original, original.len() as u64)?;
         let (name, bytes) = match c.recv()? {
             Message::File { path, size } => {
@@ -266,24 +379,48 @@ impl Processor for Client {
             m => return Err(unexpected(m)),
         };
         match c.recv()? {
-            Message::Done => Ok(DerivedFile { name, bytes }),
+            Message::Done => {
+                self.give_back(c);
+                Ok(DerivedFile { name, bytes })
+            }
             m => Err(unexpected(m)),
         }
     }
 
     fn capabilities(&self) -> Result<Capabilities> {
-        let mut c = self.connect()?;
-        c.send(&Message::Capabilities)?;
-        match c.recv()? {
+        let ask = |c: &mut Conn| -> std::result::Result<Message, (Error, bool)> {
+            c.send(&Message::Capabilities).map_err(|e| (e, true))?;
+            c.recv().map_err(|e| (e, true))
+        };
+        let reply = match self.take().map(|mut c| (ask(&mut c), c)) {
+            Some((Ok(m), c)) => Some((m, c)),
+            Some((Err((e, false)), _)) => return Err(e),
+            Some((Err((_, true)), _)) => {
+                self.forget_idle();
+                None
+            }
+            None => None,
+        };
+        let (m, c) = match reply {
+            Some(r) => r,
+            None => {
+                let mut c = self.connect()?;
+                (ask(&mut c).map_err(|(e, _)| e)?, c)
+            }
+        };
+        match m {
             Message::Caps {
                 decoders,
                 encoders,
                 ffmpeg,
-            } => Ok(Capabilities {
-                decoders,
-                encoders,
-                ffmpeg,
-            }),
+            } => {
+                self.give_back(c);
+                Ok(Capabilities {
+                    decoders,
+                    encoders,
+                    ffmpeg,
+                })
+            }
             m => Err(unexpected(m)),
         }
     }
@@ -305,7 +442,7 @@ fn media(
         .len();
     let key = OriginalKey::of_reader(std::fs::File::open(input).map_err(|e| io("open input", &e))?)
         .map_err(|e| io("hash input", &e))?;
-    let mut c = client.start(&header(size))?;
+    let mut c = client.start(&header(size), Resend::No)?;
     c.send_data(std::io::BufReader::new(file), size)?;
     let manifest = MediaManifest::from_json(&recv_manifest(&mut c)?)?;
     if manifest.original.key != key {
@@ -350,7 +487,10 @@ fn media(
         }
     }
     match c.recv()? {
-        Message::Done => Ok(manifest),
+        Message::Done => {
+            client.give_back(c);
+            Ok(manifest)
+        }
         m => Err(unexpected(m)),
     }
 }

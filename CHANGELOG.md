@@ -22,6 +22,13 @@
   answer, instead of starting ffmpeg on every call (about 35 ms each).
   `Forge::refresh_capabilities` looks again, after ffmpeg is installed,
   moved or upgraded.
+- `service::Client` keeps connections and reuses them, instead of one
+  connection per call: up to `max_idle` (default 8) idle connections,
+  each closed after `idle_timeout` (default 30 s). An image or
+  capabilities call that finds its idle connection closed by the server
+  is sent once more on a new one; video and audio jobs are never resent.
+  A connection per call left a busy caller without local ports within
+  seconds (Windows error 10055).
 
 ### Added
 - macOS: isolation workers enter the system's `pure-computation`
@@ -43,6 +50,9 @@
   non-exhaustive.
 
 ### Fixed
+- Stopping a service server (`ServerHandle::stop`, or dropping the
+  handle) no longer hangs when the system has no local port free: the
+  connect that wakes the listener is tried again until it gets through.
 - AVIF: an AV1 frame larger than the size its item declares is refused
   while rav1d reads the frame header, before the frame is allocated. It
   was decoded first and refused after, so a few hundred bytes declaring a
