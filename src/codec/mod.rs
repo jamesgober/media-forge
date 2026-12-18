@@ -194,7 +194,7 @@ mod tests {
         })
         .unwrap();
         let after = crate::limits::cpu_spent_ns().unwrap();
-        assert!(after - before >= 200_000_000, "{}", after - before);
+        assert!(after - before >= 280_000_000, "{}", after - before);
         assert_eq!(d.check().unwrap_err().code(), "limit.time");
     }
 }

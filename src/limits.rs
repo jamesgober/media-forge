@@ -434,12 +434,24 @@ pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// Burn CPU on the calling thread for about `ms` of wall time.
+    /// Burn `ms` of CPU time on the calling thread (on a shared machine
+    /// that takes longer in wall time); where the thread's CPU time cannot
+    /// be read, `ms` of wall time.
     pub(crate) fn spin(ms: u64) {
-        let until = Instant::now() + Duration::from_millis(ms);
+        let start = Instant::now();
+        let from = crate::sys::thread_cpu_ns();
         let mut x = 0u64;
-        while Instant::now() < until {
-            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+        loop {
+            for _ in 0..10_000 {
+                x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+            }
+            let done = match (from, crate::sys::thread_cpu_ns()) {
+                (Some(a), Some(b)) => b.saturating_sub(a) >= ms * 1_000_000,
+                _ => start.elapsed() >= Duration::from_millis(ms),
+            };
+            if done || start.elapsed() > Duration::from_secs(60) {
+                return;
+            }
         }
     }
 
