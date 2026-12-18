@@ -155,7 +155,7 @@ impl Contained {
             any(target_os = "linux", target_os = "android", target_os = "macos")
         ))]
         if let Some((ns, exited)) = unix::child_cpu(self.group) {
-            self.reading.set(Some((ns, Instant::now(), exited)));
+            let _ = (ns, exited);
         }
     }
 
