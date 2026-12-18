@@ -269,6 +269,35 @@ at most. With `--baseline`, it also fails any job whose peak is more than
 10% over the peak recorded for the same photo and settings, which catches
 a regression well before the bound does.
 
+## Soak
+
+`bench-compare --soak` runs mixed jobs on every thread for a day: image
+jobs through the queue and over a loopback service, deferred renditions,
+and short video and audio jobs. Its inputs are the 51 photos plus the
+AVIF, WebP and JPEG renditions of 8 of them, so AVIF decodes in the
+isolation worker. It records the heap's floor and the committed memory
+each minute.
+
+First run, 24 hours, 32 threads with two callers each, capped at 24 GiB:
+
+| | first hour after warm-up | last hour |
+|---|---|---|
+| heap floor, MiB | 2348 | 2378 |
+| committed floor, MiB | 2832 | 3045 |
+
+Memory is flat: both floors are within 10% (heap +1.3%, committed
++7.5%). 90,659 jobs finished (63,465 queued images, 18,126 service
+images, 4,534 video, 4,534 audio) and 13 failed:
+
+| failure | count | cause |
+|---|---|---|
+| `limit.time` | 4 | images of 4 and 7 declared megapixels stopped at their time limit under full load; which inputs is not yet known |
+| `service.failed` | 9 | the client ran out of local ports (Windows error 10055): it opens a connection for every request |
+
+Both are open. The time limit is meant to stop hostile inputs, not slow
+jobs on a busy machine, and the client should reuse its connections. The
+soak passes only on a run that refuses no real input.
+
 ## Quality search
 
 Renditions at or above their SSIMULACRA2 target (85, or 80 at 768 px and
