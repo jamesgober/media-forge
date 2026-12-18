@@ -12,6 +12,12 @@
 ## [Unreleased]
 
 ### Changed
+- An image job's time limit counts the CPU time the job uses, on every
+  thread and in the isolated decoders and ffmpeg runs it starts, not the
+  wall time: a busy machine no longer stops real photos. A job starved of
+  CPU is stopped at four times its limit in wall time. Windows, Linux and
+  macOS count CPU time; platforms that cannot read it keep the wall-time
+  limit. `JobFinished` gains `cpu`, the CPU time the job used.
 - The image time limit follows the image: 45 s plus 15 s for each
   megapixel its headers declare, at most 15 min, for the job and its
   isolated decode alike. `limits.image_time_ms` is now an `Option`: `None`

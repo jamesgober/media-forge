@@ -41,9 +41,12 @@ pub enum Error {
         /// The engine's message.
         message: String,
     },
-    /// The job ran longer than its wall-time limit and was stopped.
+    /// The job ran past its time limit and was stopped: an image job's CPU
+    /// time, or its wall-time backstop (four times the limit) when it was
+    /// starved of CPU; a video or audio job's wall time.
     Timeout {
-        /// The limit that was hit, in milliseconds.
+        /// The limit that was hit, in milliseconds: for an image job
+        /// stopped at the backstop, the backstop.
         limit_ms: u64,
     },
     /// The job queue or memory budget is full. Retry after the hint.

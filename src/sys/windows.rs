@@ -1,5 +1,5 @@
-//! Windows: durable renames through `MoveFileExW`, and the job object that
-//! limits an isolation worker.
+//! Windows: durable renames through `MoveFileExW`, the job object that
+//! limits an isolation worker, and CPU time read for a thread and a job.
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -23,6 +23,21 @@ unsafe extern "system" {
     fn SetProcessMitigationPolicy(policy: i32, buffer: *const c_void, len: usize) -> i32;
     fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
     fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
+    fn GetCurrentThread() -> *mut c_void;
+    fn GetThreadTimes(
+        thread: *mut c_void,
+        creation: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
+    fn QueryInformationJobObject(
+        job: *mut c_void,
+        class: i32,
+        info: *mut c_void,
+        len: u32,
+        written: *mut u32,
+    ) -> i32;
 }
 
 /// `PROCESS_MITIGATION_POLICY` values used here.
@@ -91,6 +106,53 @@ pub(super) fn can_map_executable() -> bool {
         true
     }
 }
+
+/// `FILETIME`: a count of 100 ns units in two halves.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+impl FileTime {
+    fn nanos(self) -> u64 {
+        ((u64::from(self.high) << 32) | u64::from(self.low)).saturating_mul(100)
+    }
+}
+
+/// CPU time the calling thread has used, user and kernel, in nanoseconds.
+pub(super) fn thread_cpu_ns() -> Option<u64> {
+    let (mut creation, mut exit, mut kernel, mut user) = Default::default();
+    // SAFETY: GetCurrentThread returns a pseudo handle that needs no
+    // closing; the four FILETIMEs are live locals the call only writes.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    (ok != 0).then(|| kernel.nanos().saturating_add(user.nanos()))
+}
+
+/// `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION`.
+#[repr(C)]
+#[derive(Default)]
+struct BasicAccounting {
+    total_user_time: i64,
+    total_kernel_time: i64,
+    period_user_time: i64,
+    period_kernel_time: i64,
+    page_faults: u32,
+    total_processes: u32,
+    active_processes: u32,
+    terminated_processes: u32,
+}
+
+const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
 
 /// `JOBOBJECT_BASIC_LIMIT_INFORMATION`.
 #[repr(C)]
@@ -191,6 +253,26 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// CPU time, user and kernel, used by every process that has been in
+    /// the job, running or exited, in nanoseconds.
+    pub(super) fn cpu_ns(&self) -> Option<u64> {
+        let mut info = BasicAccounting::default();
+        // SAFETY: `self.0` is a live job handle; `info` is a
+        // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION that outlives the call,
+        // passed with its size; the returned-length pointer may be null.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                (&raw mut info).cast(),
+                std::mem::size_of::<BasicAccounting>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let units = |t: i64| u64::try_from(t).unwrap_or(0).saturating_mul(100);
+        (ok != 0).then(|| units(info.total_user_time).saturating_add(units(info.total_kernel_time)))
     }
 
     /// End every process in the job now.

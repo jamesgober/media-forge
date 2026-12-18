@@ -1,5 +1,6 @@
 //! Unix (64-bit): resource limits for an isolation worker and for engine
-//! processes, process-group kills, and the macOS worker sandbox.
+//! processes, process-group kills, the macOS worker sandbox, and CPU time
+//! read for a thread and a child.
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -17,6 +18,66 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+}
+
+/// `struct timespec` with 64-bit fields.
+#[repr(C)]
+#[derive(Default)]
+struct Timespec {
+    sec: i64,
+    nsec: i64,
+}
+
+/// The clock of the calling thread's CPU time, where its id is known.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const CLOCK_THREAD_CPUTIME_ID: Option<i32> = Some(3);
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const CLOCK_THREAD_CPUTIME_ID: Option<i32> = Some(16);
+#[cfg(target_os = "freebsd")]
+const CLOCK_THREAD_CPUTIME_ID: Option<i32> = Some(14);
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd"
+)))]
+const CLOCK_THREAD_CPUTIME_ID: Option<i32> = None;
+
+/// CPU time the calling thread has used, in nanoseconds.
+pub(super) fn thread_cpu_ns() -> Option<u64> {
+    let clock = CLOCK_THREAD_CPUTIME_ID?;
+    let mut t = Timespec::default();
+    // SAFETY: `t` is a live `timespec` the call only writes.
+    if unsafe { clock_gettime(clock, &raw mut t) } != 0 {
+        return None;
+    }
+    let sec = u64::try_from(t.sec).ok()?;
+    let nsec = u64::try_from(t.nsec).ok()?;
+    Some(sec.saturating_mul(1_000_000_000).saturating_add(nsec))
+}
+
+/// CPU time used by child `pid` (not yet reaped), with whether it has
+/// exited: `/proc/<pid>/stat`, its own time and that of the children it
+/// waited for, in clock ticks of 1/100 s (`USER_HZ`, fixed by the kernel's
+/// interface on every architecture this builds for).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn child_cpu(pid: u32) -> Option<(u64, bool)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name in parentheses may hold spaces; the fields follow the last
+    // closing one: state, then utime, stime, cutime and cstime as the 12th
+    // to 15th.
+    let fields: Vec<&str> = stat
+        .get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .collect();
+    let exited = matches!(*fields.first()?, "Z" | "X");
+    let mut ticks = 0u64;
+    for f in fields.get(11..15)? {
+        ticks = ticks.saturating_add(f.parse::<u64>().unwrap_or(0));
+    }
+    Some((ticks.saturating_mul(10_000_000), exited))
 }
 
 /// True when this process may map executable memory (the probe of the
@@ -126,27 +187,28 @@ pub(super) fn sandbox_this_process() -> io::Result<()> {
     Err(io::Error::other(message))
 }
 
-/// The physical footprint of process `pid` in bytes (what Activity Monitor
-/// shows as its memory), or `None` when it cannot be read (the process has
-/// gone).
+/// `struct rusage_info_v0` from `<sys/resource.h>`.
 #[cfg(target_os = "macos")]
-pub(super) fn footprint(pid: u32) -> Option<u64> {
-    /// `struct rusage_info_v0` from `<sys/resource.h>`.
-    #[repr(C)]
-    #[derive(Default)]
-    struct RusageInfoV0 {
-        uuid: [u8; 16],
-        user_time: u64,
-        system_time: u64,
-        pkg_idle_wkups: u64,
-        interrupt_wkups: u64,
-        pageins: u64,
-        wired_size: u64,
-        resident_size: u64,
-        phys_footprint: u64,
-        proc_start_abstime: u64,
-        proc_exit_abstime: u64,
-    }
+#[repr(C)]
+#[derive(Default)]
+struct RusageInfoV0 {
+    uuid: [u8; 16],
+    user_time: u64,
+    system_time: u64,
+    pkg_idle_wkups: u64,
+    interrupt_wkups: u64,
+    pageins: u64,
+    wired_size: u64,
+    resident_size: u64,
+    phys_footprint: u64,
+    proc_start_abstime: u64,
+    proc_exit_abstime: u64,
+}
+
+/// `proc_pid_rusage` of process `pid` (running, or exited and not yet
+/// reaped), or `None` when it cannot be read.
+#[cfg(target_os = "macos")]
+fn rusage(pid: u32) -> Option<RusageInfoV0> {
     const RUSAGE_INFO_V0: i32 = 0;
     unsafe extern "C" {
         fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV0) -> i32;
@@ -156,7 +218,44 @@ pub(super) fn footprint(pid: u32) -> Option<u64> {
     // SAFETY: `info` is a `rusage_info_v0`, the flavor asked for, and
     // outlives the call; the kernel only writes into it.
     let r = unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V0, &raw mut info) };
-    (r == 0).then_some(info.phys_footprint)
+    (r == 0).then_some(info)
+}
+
+/// The physical footprint of process `pid` in bytes (what Activity Monitor
+/// shows as its memory), or `None` when it cannot be read (the process has
+/// gone).
+#[cfg(target_os = "macos")]
+pub(super) fn footprint(pid: u32) -> Option<u64> {
+    rusage(pid).map(|info| info.phys_footprint)
+}
+
+/// CPU time used by child `pid` (not yet reaped), with whether it has
+/// exited. The times come in Mach time units, which are nanoseconds on
+/// Intel and not on Apple silicon, so they are converted.
+#[cfg(target_os = "macos")]
+pub(super) fn child_cpu(pid: u32) -> Option<(u64, bool)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> i32;
+    }
+    let info = rusage(pid)?;
+    let mut base = Timebase::default();
+    // SAFETY: `base` is a live `mach_timebase_info_data_t` the call only
+    // writes.
+    if unsafe { mach_timebase_info(&raw mut base) } != 0 || base.denom == 0 {
+        return None;
+    }
+    let units = u128::from(info.user_time) + u128::from(info.system_time);
+    let ns = units * u128::from(base.numer) / u128::from(base.denom);
+    Some((
+        u64::try_from(ns).unwrap_or(u64::MAX),
+        info.proc_exit_abstime != 0,
+    ))
 }
 
 /// Start the child in its own process group, with these limits applied

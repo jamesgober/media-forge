@@ -295,16 +295,23 @@ impl Forge {
         r
     }
 
+    /// Report a job that ended; `started` is its start time and the CPU
+    /// time its thread had spent then.
     fn finished(
         &self,
         kind: JobKind,
-        started: std::time::Instant,
+        started: (std::time::Instant, Option<u64>),
         r: std::result::Result<(), &Error>,
     ) {
+        let cpu = started
+            .1
+            .zip(crate::limits::cpu_spent_ns())
+            .map(|(from, now)| std::time::Duration::from_nanos(now.saturating_sub(from)));
         self.observe(|o| {
             o.job_finished(&crate::observe::JobFinished {
                 kind,
-                elapsed: started.elapsed(),
+                elapsed: started.0.elapsed(),
+                cpu,
                 error: r.err().map(Error::code),
             });
         });
@@ -598,7 +605,7 @@ impl VideoJob {
             None => None,
         };
         f.observe(|o| o.job_started(JobKind::Video));
-        let started = std::time::Instant::now();
+        let started = (std::time::Instant::now(), crate::limits::cpu_spent_ns());
         let out = crate::video::run(
             &config,
             &self.input,
@@ -674,7 +681,7 @@ impl AudioJob {
         }
         config.validate()?;
         f.observe(|o| o.job_started(JobKind::Audio));
-        let started = std::time::Instant::now();
+        let started = (std::time::Instant::now(), crate::limits::cpu_spent_ns());
         let out = crate::audio::process_with(&config, &self.input, out_dir.as_ref());
         f.finished(JobKind::Audio, started, out.as_ref().map(|_| ()));
         out
@@ -861,7 +868,7 @@ impl ImageJob {
     pub fn run(self) -> Result<ImageOutput> {
         let f = &self.forge;
         f.observe(|o| o.job_started(JobKind::Image));
-        let started = std::time::Instant::now();
+        let started = (std::time::Instant::now(), crate::limits::cpu_spent_ns());
         let out = f.run(&self.original, &self.request);
         f.finished(JobKind::Image, started, out.as_ref().map(|_| ()));
         out

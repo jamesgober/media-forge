@@ -38,6 +38,10 @@ pub struct JobFinished {
     pub kind: JobKind,
     /// Wall time.
     pub elapsed: Duration,
+    /// CPU time the job used: its own thread, the engine threads it
+    /// started and the processes it started (isolated decoders, ffmpeg).
+    /// `None` where the platform cannot read a thread's CPU time.
+    pub cpu: Option<Duration>,
     /// `None` on success, else the error's `code()` (`refused.*` for a
     /// hostile or broken input).
     pub error: Option<&'static str>,

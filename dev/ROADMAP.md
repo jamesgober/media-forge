@@ -82,7 +82,7 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
   - Fuzz: every target an hour on Windows, `decode` 30 minutes on Linux; every crash found is rav1d's known abort.
   - Threat tests reviewed: each fails with its defence taken out, and runs in CI on all three systems (`docs/SECURITY.md`).
   - macOS sandbox: workers enter the system's `pure-computation` profile (D-055).
-  - Soak, first 24 h run: memory flat; 4 images stopped by the time limit under load and 9 service connections refused for want of local ports. Open until a run refuses no real input (`docs/PERFORMANCE.md`).
+  - Soak, first 24 h run: memory flat; 4 images stopped by the time limit under load and 9 service connections refused for want of local ports. The limit now counts each job's CPU time (D-056) and the service client reuses its connections; open until a rerun refuses no real input (`docs/PERFORMANCE.md`).
 
 ## v0.8.0 - Alpha
 - [ ] Used by `wasp-media` on the alpha install with real uploads.

@@ -294,9 +294,15 @@ images, 4,534 video, 4,534 audio) and 13 failed:
 | `limit.time` | 4 | images of 4 and 7 declared megapixels stopped at their time limit under full load; which inputs is not yet known |
 | `service.failed` | 9 | the client ran out of local ports (Windows error 10055): it opens a connection for every request |
 
-Both are open. The time limit is meant to stop hostile inputs, not slow
-jobs on a busy machine, and the client should reuse its connections. The
-soak passes only on a run that refuses no real input.
+The time limit is meant to stop hostile inputs, not slow jobs on a busy
+machine. Logged reruns found the slowest inputs, renditions of 0.7 to 6.6
+MP, use at most 43% of their limit alone and up to 77% in wall time
+under full load; the limit now counts the CPU time a job uses (plan
+D-056). The client now keeps its connections and reuses them: a burst of
+27 million calls from 32 threads over 60 s held 64 connections open and
+none waiting to close, with no failure, where a connection per call ran
+out of ports within 2 s. The soak passes only on a rerun that refuses
+no real input.
 
 ## Quality search
 

@@ -689,7 +689,7 @@ pub(crate) fn run_streaming(
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        match child.try_wait() {
+        match contained.try_wait(&mut child) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
@@ -830,7 +830,7 @@ pub(crate) fn run_reading(
         if open {
             continue;
         }
-        match child.try_wait() {
+        match contained.try_wait(&mut child) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
@@ -935,7 +935,7 @@ pub(crate) fn run_limited(
                 return Err(Error::engine(engine, "produced more output than expected"));
             }
         }
-        match child.try_wait() {
+        match contained.try_wait(&mut child) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
@@ -1244,6 +1244,37 @@ mod tests {
             start.elapsed() < Duration::from_secs(10),
             "{:?}",
             start.elapsed()
+        );
+    }
+
+    /// A child's CPU time is charged to the job that started it, not its
+    /// wall time: a child that waits costs little, a child that computes
+    /// costs what it used.
+    #[test]
+    fn test_child_cpu_time_is_charged_to_the_job() {
+        if !crate::sys::CHILD_CPU || crate::limits::cpu_spent_ns().is_none() {
+            return;
+        }
+        let spent = |cmd: Command| {
+            let before = crate::limits::cpu_spent_ns().unwrap();
+            let t = Instant::now();
+            run_process("ffmpeg", cmd, &[], 1 << 20, Duration::from_secs(60)).expect("child run");
+            let cpu = crate::limits::cpu_spent_ns().unwrap() - before;
+            (Duration::from_nanos(cpu), t.elapsed())
+        };
+        let (cpu, wall) = spent(shell("ping -n 3 127.0.0.1 >nul", "sleep 2"));
+        assert!(wall >= Duration::from_millis(1500), "{wall:?}");
+        assert!(
+            cpu < Duration::from_millis(500),
+            "waiting child cost {cpu:?} in {wall:?}"
+        );
+        let (cpu, wall) = spent(shell(
+            "for /l %i in (1,1,400000) do @rem",
+            "i=0; while [ $i -lt 400000 ]; do i=$((i+1)); done",
+        ));
+        assert!(
+            cpu >= Duration::from_millis(100) && cpu * 3 >= wall,
+            "busy child cost {cpu:?} in {wall:?}"
         );
     }
 

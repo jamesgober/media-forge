@@ -14,8 +14,43 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+use std::cell::Cell;
 use std::io;
 use std::path::Path;
+use std::time::Instant;
+
+/// CPU time the calling thread has used, in nanoseconds: Windows,
+/// 64-bit Linux, Android, macOS, iOS and FreeBSD. `None` elsewhere, where
+/// an image job's time limit counts wall time instead.
+pub(crate) fn thread_cpu_ns() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::thread_cpu_ns()
+    }
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        unix::thread_cpu_ns()
+    }
+    #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+    {
+        None
+    }
+}
+
+/// True where a contained child's CPU time can be read (Windows, 64-bit
+/// Linux, Android and macOS); elsewhere a child's time counts as the wall
+/// time it ran.
+pub(crate) const CHILD_CPU: bool = cfg!(any(
+    windows,
+    all(
+        target_pointer_width = "64",
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos"
+        )
+    )
+));
 
 /// Rename `from` to `to` durably, failing with `AlreadyExists` when `to`
 /// exists. `from` and `to` must be in the same directory.
@@ -83,7 +118,9 @@ pub(crate) fn prepare_child(cmd: &mut std::process::Command, limits: &ChildLimit
     }
 }
 
-/// A started child and everything it starts, stopped together.
+/// A started child and everything it starts, stopped together. When it is
+/// dropped, the CPU time the child used is charged to the calling thread's
+/// job (`crate::limits::charge_cpu_ns`).
 pub(crate) struct Contained {
     #[cfg(windows)]
     job: windows::Job,
@@ -91,9 +128,53 @@ pub(crate) struct Contained {
     group: u32,
     #[cfg(target_os = "macos")]
     watch_memory: Option<u64>,
+    started: Instant,
+    /// The last reading of the child's CPU time (Unix): nanoseconds, when
+    /// it was taken, and whether the child had exited by then.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    reading: Cell<Option<(u64, Instant, bool)>>,
 }
 
 impl Contained {
+    /// `child.try_wait()`, reading the child's CPU time first: on Unix the
+    /// reading is only possible before the child is reaped.
+    pub(crate) fn try_wait(
+        &self,
+        child: &mut std::process::Child,
+    ) -> io::Result<Option<std::process::ExitStatus>> {
+        self.note_cpu();
+        child.try_wait()
+    }
+
+    /// Read the child's CPU time now (Unix; Windows reads the job object
+    /// when the child is done). Only while the child is not yet reaped:
+    /// after that its pid may name another process.
+    fn note_cpu(&self) {
+        #[cfg(all(
+            target_pointer_width = "64",
+            any(target_os = "linux", target_os = "android", target_os = "macos")
+        ))]
+        if let Some((ns, exited)) = unix::child_cpu(self.group) {
+            self.reading.set(Some((ns, Instant::now(), exited)));
+        }
+    }
+
+    /// The CPU time the child used: the job object's account on Windows;
+    /// on Unix the reading taken once it had exited, or the last reading
+    /// plus the wall time since; elsewhere the wall time it ran.
+    fn cpu_ns(&self) -> u64 {
+        #[cfg(windows)]
+        if let Some(ns) = self.job.cpu_ns() {
+            return ns;
+        }
+        let wall = |since: Instant| u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        match self.reading.get() {
+            Some((ns, _, true)) => ns,
+            Some((ns, at, false)) => ns.saturating_add(wall(at)),
+            None => wall(self.started),
+        }
+    }
+
     /// True when the child uses more memory than `watch_memory` (macOS
     /// only; elsewhere the operating system enforces the limit).
     pub(crate) fn over_memory(&self) -> bool {
@@ -110,6 +191,7 @@ impl Contained {
 
     /// Stop the child and every process it started.
     pub(crate) fn kill(&self) {
+        self.note_cpu();
         #[cfg(windows)]
         self.job.terminate();
         #[cfg(all(unix, target_pointer_width = "64"))]
@@ -118,8 +200,10 @@ impl Contained {
 }
 
 impl Drop for Contained {
-    /// Whatever the child left running when it exited is stopped too.
+    /// The child's CPU time is charged to the calling thread's job, and
+    /// whatever the child left running when it exited is stopped.
     fn drop(&mut self) {
+        crate::limits::charge_cpu_ns(self.cpu_ns());
         #[cfg(all(unix, target_pointer_width = "64"))]
         unix::kill_group(self.group);
         // Windows: the job handle closes and kill-on-close does the same.
@@ -138,6 +222,8 @@ pub(crate) fn contain_child(
     {
         Ok(Contained {
             job: windows::contain(child, limits.memory, limits.cpu_ms)?,
+            started: Instant::now(),
+            reading: Cell::new(None),
         })
     }
     #[cfg(all(unix, target_pointer_width = "64"))]
@@ -147,12 +233,17 @@ pub(crate) fn contain_child(
             group: child.id(),
             #[cfg(target_os = "macos")]
             watch_memory: limits.watch_memory,
+            started: Instant::now(),
+            reading: Cell::new(None),
         })
     }
     #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
     {
         let _ = (child, limits);
-        Ok(Contained {})
+        Ok(Contained {
+            started: Instant::now(),
+            reading: Cell::new(None),
+        })
     }
 }
 

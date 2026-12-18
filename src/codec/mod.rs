@@ -64,15 +64,24 @@ pub(crate) fn on_own_stack<R: Send>(
     engine: &'static str,
     work: impl FnOnce() -> Result<R> + Send,
 ) -> Result<R> {
-    std::thread::scope(|s| {
+    let (out, spent) = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name(format!("media-forge-{engine}"))
             .stack_size(ENGINE_STACK)
-            .spawn_scoped(s, work)
+            .spawn_scoped(s, || {
+                let out = work();
+                // The engine thread's CPU time, and what it charged in turn,
+                // counts toward the job that waited for it.
+                (out, crate::limits::cpu_spent_ns())
+            })
             .map_err(|e| Error::engine(engine, format!("worker thread: {e}")))?
             .join()
-            .map_err(|_| Error::engine(engine, "the engine panicked"))?
-    })
+            .map_err(|_| Error::engine(engine, "the engine panicked"))
+    })?;
+    if let Some(ns) = spent {
+        crate::limits::charge_cpu_ns(ns);
+    }
+    out
 }
 
 /// Decoded samples: 8 bits, or up to 16 bits in `u16`.
@@ -169,5 +178,23 @@ mod tests {
         let r: Result<()> = on_own_stack("test", || panic!("engine bug"));
         assert_eq!(r.unwrap_err().code(), "engine.failed");
         assert_eq!(on_own_stack("test", || Ok(7)).unwrap(), 7);
+    }
+
+    /// CPU an engine thread uses counts toward the job that waited for it,
+    /// though the job's own thread was idle.
+    #[test]
+    fn test_engine_thread_cpu_counts_toward_the_job() {
+        let Some(before) = crate::limits::cpu_spent_ns() else {
+            return;
+        };
+        let d = crate::limits::Deadline::after_ms(150);
+        on_own_stack("test", || {
+            crate::limits::tests::spin(300);
+            Ok(())
+        })
+        .unwrap();
+        let after = crate::limits::cpu_spent_ns().unwrap();
+        assert!(after - before >= 200_000_000, "{}", after - before);
+        assert_eq!(d.check().unwrap_err().code(), "limit.time");
     }
 }

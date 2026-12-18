@@ -4,39 +4,90 @@
 //! work starts. Defaults follow `dev/PLAN.md` section 11.2; every value can
 //! be changed through [`crate::Config`].
 
-use std::time::{Duration, Instant};
+use std::cell::Cell;
+use std::time::Instant;
 
 use crate::error::{Error, Refusal, Result};
 
-/// A wall-time limit counted from the start of a job. Work checks it
-/// between steps: a step already running (one decode, one encode) is not
-/// interrupted, so a job can overrun by one step. Isolated decoders are
-/// stopped by their own timer.
+thread_local! {
+    /// CPU time spent elsewhere on this thread's work, in nanoseconds: the
+    /// engine threads it waited for and the processes it started.
+    static CHARGED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The CPU time the calling thread's work has used so far, in nanoseconds:
+/// its own, plus what was charged to it. `None` where the platform cannot
+/// read a thread's CPU time (see `sys::thread_cpu_ns`).
+pub(crate) fn cpu_spent_ns() -> Option<u64> {
+    crate::sys::thread_cpu_ns().map(|own| own.saturating_add(CHARGED.with(Cell::get)))
+}
+
+/// Charge CPU time spent elsewhere (an engine thread, a child process) to
+/// the calling thread's work.
+pub(crate) fn charge_cpu_ns(ns: u64) {
+    CHARGED.with(|c| c.set(c.get().saturating_add(ns)));
+}
+
+/// How many times its CPU-time limit an image job may take in wall time:
+/// the backstop for a job starved of CPU by others.
+pub(crate) const IMAGE_WALL_FACTOR: u64 = 4;
+
+/// An image job's time limit, counted from the start of the job on the
+/// thread that runs it: the CPU time the job uses (its thread, the engine
+/// threads it starts and the processes it starts), with a wall-time
+/// backstop at `IMAGE_WALL_FACTOR` times the limit. Where the platform
+/// cannot read a thread's CPU time, wall time at the limit itself. Work
+/// checks it between steps: a step already running (one decode, one
+/// encode) is not interrupted, so a job can overrun by one step. Isolated
+/// decoders are stopped by their own limits.
 #[cfg_attr(not(feature = "hash"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Deadline {
-    end: Option<Instant>,
+    start: Instant,
+    cpu_start: Option<u64>,
+    thread: std::thread::ThreadId,
     limit_ms: u64,
 }
 
 #[cfg_attr(not(feature = "hash"), allow(dead_code))]
 impl Deadline {
-    /// `limit_ms` from now.
+    /// `limit_ms` of CPU time from now, on the calling thread.
     pub(crate) fn after_ms(limit_ms: u64) -> Self {
         Self {
-            end: Instant::now().checked_add(Duration::from_millis(limit_ms)),
+            start: Instant::now(),
+            cpu_start: cpu_spent_ns(),
+            thread: std::thread::current().id(),
             limit_ms,
         }
     }
 
-    /// `Timeout` once the limit has passed.
+    /// `Timeout` once the job has used its CPU time, or once its wall time
+    /// passes the backstop (the error then names the backstop). Checked on
+    /// another thread than the one that made it, or without a CPU clock,
+    /// the limit is wall time.
     pub(crate) fn check(&self) -> Result<()> {
-        match self.end {
-            Some(end) if Instant::now() >= end => Err(Error::Timeout {
-                limit_ms: self.limit_ms,
-            }),
-            _ => Ok(()),
+        let wall_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let here = std::thread::current().id() == self.thread;
+        match (self.cpu_start, cpu_spent_ns()) {
+            (Some(from), Some(now)) if here => {
+                if now.saturating_sub(from) / 1_000_000 >= self.limit_ms {
+                    return Err(Error::Timeout {
+                        limit_ms: self.limit_ms,
+                    });
+                }
+                let backstop = self.limit_ms.saturating_mul(IMAGE_WALL_FACTOR);
+                if wall_ms >= backstop {
+                    return Err(Error::Timeout { limit_ms: backstop });
+                }
+            }
+            _ if wall_ms >= self.limit_ms => {
+                return Err(Error::Timeout {
+                    limit_ms: self.limit_ms,
+                });
+            }
+            _ => {}
         }
+        Ok(())
     }
 }
 
@@ -88,13 +139,19 @@ pub struct Limits {
     /// Jobs `Forge::submit` holds waiting at most; past that it answers
     /// `Busy`. Default 64.
     pub queue_jobs: u32,
-    /// Wall-time limit for one image job, in milliseconds. `None` (the
-    /// default) sets it from the input's declared size, once the limits
-    /// above have accepted it: 45 s plus 15 s a megapixel, at most 15 min
-    /// (see [`Limits::image_time_ms_for`]). A
+    /// CPU-time limit for one image job, in milliseconds: the time the job
+    /// itself uses, on every thread and in every process it starts (an
+    /// isolated decode, ffmpeg), not the time it waits for a core on a busy
+    /// machine. A job starved of CPU is stopped at four times the limit in
+    /// wall time. `None` (the default) sets it from the input's declared
+    /// size, once the limits above have accepted it: 45 s plus 15 s a
+    /// megapixel, at most 15 min (see [`Limits::image_time_ms_for`]). A
     /// value set here applies to every image, up or down. Checked between
     /// steps (each resize, each encode of the quality search), so a job can
-    /// overrun by one step; an isolated decode is stopped at the limit.
+    /// overrun by one step; an isolated decode is stopped by its own CPU
+    /// and wall limits. Where a thread's CPU time cannot be read (other
+    /// than Windows, 64-bit Linux, Android, macOS, iOS and FreeBSD), the
+    /// limit is wall time.
     pub image_time_ms: Option<u64>,
     /// Wall-time limit for one video job, in milliseconds. Default 30 min.
     pub video_time_ms: u64,
@@ -112,7 +169,7 @@ pub(crate) const IMAGE_TIME_PER_MEGAPIXEL_MS: u64 = 15_000;
 pub(crate) const IMAGE_TIME_CAP_MS: u64 = 900_000;
 
 impl Limits {
-    /// The wall-time limit for an image whose headers declare `pixels`:
+    /// The CPU-time limit for an image whose headers declare `pixels`:
     /// `image_time_ms` when it is set, otherwise 45 s plus 15 s for each
     /// started megapixel, at most 15 min. Pass the declared
     /// size only after the pixel limits have accepted it, so a small file
@@ -373,8 +430,89 @@ pub fn estimate_image_memory(width: u32, height: u32, channels: u32, master_edge
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// Burn CPU on the calling thread for about `ms` of wall time.
+    pub(crate) fn spin(ms: u64) {
+        let until = Instant::now() + Duration::from_millis(ms);
+        let mut x = 0u64;
+        while Instant::now() < until {
+            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+        }
+    }
+
+    /// Windows, Linux and macOS read a thread's CPU time and a child's, so
+    /// no image job there falls back to a wall-time limit.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_tier_one_platforms_count_cpu_time() {
+        const { assert!(crate::sys::CHILD_CPU) };
+        assert!(crate::sys::thread_cpu_ns().is_some());
+        assert!(cpu_spent_ns().is_some());
+    }
+
+    /// A job that works through its CPU time is stopped at the limit, about
+    /// the same wall time on an idle core.
+    #[test]
+    fn test_a_busy_job_stops_at_its_cpu_limit() {
+        let d = Deadline::after_ms(300);
+        let t = Instant::now();
+        while d.check().is_ok() {
+            spin(10);
+            assert!(t.elapsed() < Duration::from_secs(20), "never stopped");
+        }
+        let e = d.check().unwrap_err();
+        assert_eq!(e.code(), "limit.time");
+        assert!(e.to_string().contains("300 ms"), "{e}");
+        assert!(
+            t.elapsed() >= Duration::from_millis(250),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    /// A job that gets no CPU (on a box busy with other work) is not
+    /// stopped at its limit, only at the wall-time backstop, which names
+    /// itself. Without a CPU clock, the wall limit is the limit.
+    #[test]
+    fn test_a_starved_job_stops_at_the_wall_backstop() {
+        let d = Deadline::after_ms(100);
+        std::thread::sleep(Duration::from_millis(200));
+        if cpu_spent_ns().is_none() {
+            assert!(d.check().is_err());
+            return;
+        }
+        assert!(
+            d.check().is_ok(),
+            "stopped for wall time under the backstop"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        let e = d.check().unwrap_err();
+        assert!(e.to_string().contains("400 ms"), "{e}");
+    }
+
+    /// Checked on another thread than its job's, the limit is wall time:
+    /// that thread's CPU says nothing about the job.
+    #[test]
+    fn test_a_deadline_checked_elsewhere_counts_wall_time() {
+        let d = Deadline::after_ms(50);
+        std::thread::sleep(Duration::from_millis(80));
+        let other = std::thread::spawn(move || d.check().is_err());
+        assert!(other.join().unwrap());
+    }
+
+    /// CPU charged from elsewhere (an engine thread, a child) counts.
+    #[test]
+    fn test_charged_cpu_counts_toward_the_limit() {
+        let d = Deadline::after_ms(1_000);
+        assert!(d.check().is_ok());
+        charge_cpu_ns(1_000_000_000);
+        if cpu_spent_ns().is_some() {
+            assert!(d.check().is_err());
+        }
+    }
 
     #[test]
     fn test_image_time_limit_follows_the_declared_size() {
