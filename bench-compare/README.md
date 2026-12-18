@@ -43,7 +43,7 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
   each four times), in seconds and in seconds per megapixel of input, at
   p50, p90, p99 and the maximum. The image time limit's rate per
   megapixel comes from this (plan D-054).
-- `-- --soak <folder> [hours] [files] [all|photos|renditions]`: mixed
+- `-- --soak <folder> [hours] [files] [all|photos|renditions] [callers] [hostile]`: mixed
   jobs on every thread for `hours` (default 24): image jobs through the
   queue and over a loopback service, deferred renditions, and short video
   and audio jobs made with ffmpeg. The image inputs are the photos and
@@ -53,10 +53,17 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
   the failures, the heap's floor and the process's committed memory; it
   exits non-zero when the floors of the last hour are more than 10%
   (plus 64 MiB) over those of the first hour after a ten-minute warm-up.
-  At the end it lists every job stopped by the time limit (input index,
-  format, declared size, time taken and the limit), each input class's
-  share of its limit (median, p99 and highest), the ten inputs that came
-  closest, and the CPU the process used per second of job run time.
+  `callers` sets how many threads submit jobs (default two per logical
+  core). At the end it lists every job stopped by the time limit (input
+  index, format, declared size, wall and CPU time and the limit), each
+  input class's share of its limit in CPU time and in wall time (median,
+  p99 and highest), the ten inputs whose CPU time came closest, and the
+  CPU the process used per second of job run time. With `hostile`, every
+  5 minutes a photo runs under a 5 s limit it needs several times over,
+  and, built with `--features hooks`, an isolation worker spins under a
+  2 s limit; the table shows the CPU and wall time each was stopped at.
+- `-- --burn [threads] [seconds]`: busy threads at normal priority
+  (defaults 16 and 3600), as load from outside a measured run.
 - `-- --soak-replay <folder> <files> <index,...> [repeats]`: times soak
   inputs one at a time, wall and CPU seconds against the limit, to tell
   an input that is slow alone from one slowed by load.
