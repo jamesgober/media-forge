@@ -43,13 +43,29 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
   each four times), in seconds and in seconds per megapixel of input, at
   p50, p90, p99 and the maximum. The image time limit's rate per
   megapixel comes from this (plan D-054).
-- `-- --soak <folder> [hours] [files]`: mixed jobs on every thread for
-  `hours` (default 24): image jobs through the queue and over a loopback
-  service, deferred renditions, and short video and audio jobs made with
-  ffmpeg. Each minute it prints the jobs done, the failures, the heap's
-  floor and the process's committed memory; it exits non-zero when the
-  floors of the last hour are more than 10% (plus 64 MiB) over those of
-  the first hour after a ten-minute warm-up.
+- `-- --soak <folder> [hours] [files] [all|photos|renditions]`: mixed
+  jobs on every thread for `hours` (default 24): image jobs through the
+  queue and over a loopback service, deferred renditions, and short video
+  and audio jobs made with ffmpeg. The image inputs are the photos and
+  the renditions of a first pass over the first 8 (every format at every
+  width), each with a fixed index, in the same order on every run; the
+  last argument keeps only one kind. Each minute it prints the jobs done,
+  the failures, the heap's floor and the process's committed memory; it
+  exits non-zero when the floors of the last hour are more than 10%
+  (plus 64 MiB) over those of the first hour after a ten-minute warm-up.
+  At the end it lists every job stopped by the time limit (input index,
+  format, declared size, time taken and the limit), each input class's
+  share of its limit (median, p99 and highest), the ten inputs that came
+  closest, and the CPU the process used per second of job run time.
+- `-- --soak-replay <folder> <files> <index,...> [repeats]`: times soak
+  inputs one at a time, wall and CPU seconds against the limit, to tell
+  an input that is slow alone from one slowed by load.
+- `-- --service-burst [seconds] [callers] [max_idle]`: capabilities calls
+  over a loopback service as fast as `callers` threads can make them
+  (defaults 60 s, 64 callers, 8 idle connections). Every 2 seconds it
+  prints the calls, the failures, and the server port's connections open
+  and waiting to close (from `netstat`); it exits non-zero on any
+  failure. `max_idle` 0 shows a client opening a connection per call.
 - `-- --memory <folder> [files] [formats]`: peak heap of each whole job (default
   ladder, nothing deferred) against the input's 8-bit decoded size, and
   quality-search probes per output, one job at a time (default 51 files).

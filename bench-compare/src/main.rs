@@ -196,6 +196,50 @@ mod cap {
         (ok != 0).then_some(c.private as u64)
     }
 
+    /// CPU time this process has used, user and kernel, in seconds (its
+    /// own threads; not child processes).
+    #[cfg(windows)]
+    pub fn process_cpu() -> f64 {
+        use std::ffi::c_void;
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetProcessTimes(
+                process: *mut c_void,
+                creation: *mut u64,
+                exit: *mut u64,
+                kernel: *mut u64,
+                user: *mut u64,
+            ) -> i32;
+        }
+        let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+        // SAFETY: four FILETIMEs (64-bit counts of 100 ns) for the call to
+        // fill; the pseudo handle needs no closing.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &raw mut c,
+                &raw mut e,
+                &raw mut k,
+                &raw mut u,
+            )
+        };
+        if ok == 0 { 0.0 } else { (k + u) as f64 / 1e7 }
+    }
+
+    #[cfg(not(windows))]
+    pub fn process_cpu() -> f64 {
+        // utime and stime, fields 14 and 15 of /proc/self/stat, in ticks.
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let rest = stat.rsplit_once(')').map_or("", |r| r.1);
+        let f: Vec<f64> = rest
+            .split_whitespace()
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        f.get(11)
+            .zip(f.get(12))
+            .map_or(0.0, |(u, s)| (u + s) / 100.0)
+    }
+
     #[cfg(not(windows))]
     pub fn private_bytes() -> Option<u64> {
         let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
@@ -299,8 +343,27 @@ fn main() {
         let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
         let hours: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(24.0);
         let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(51);
-        let flat = soak(&corpus(&dir, n), hours);
+        let only = args.get(5).map_or("all", String::as_str);
+        let flat = soak(&corpus(&dir, n), hours, only);
         std::process::exit(if flat { 0 } else { 1 });
+    }
+    if args.get(1).is_some_and(|a| a == "--service-burst") {
+        let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(60);
+        let callers: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(64);
+        let idle: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(8);
+        let clean = service_burst(secs, callers, idle);
+        std::process::exit(if clean { 0 } else { 1 });
+    }
+    if args.get(1).is_some_and(|a| a == "--soak-replay") {
+        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(51);
+        let picked: Vec<usize> = args
+            .get(4)
+            .map(|s| s.split(',').filter_map(|v| v.parse().ok()).collect())
+            .unwrap_or_default();
+        let repeats: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(3);
+        soak_replay(&corpus(&dir, n), &picked, repeats);
+        return;
     }
     if args.get(1).is_some_and(|a| a == "--job-times") {
         let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
@@ -1127,7 +1190,120 @@ fn job_times(files: &[PathBuf], threads: Option<usize>) {
 /// committed memory. Memory is flat when the floors of the last hour are
 /// within 10% (plus 64 MiB) of those of the first hour after a ten-minute
 /// warm-up; the run returns whether they were.
-fn soak(files: &[PathBuf], hours: f64) -> bool {
+/// The soak's image inputs: the corpus, then the renditions of a first pass
+/// over its first 8 files (AVIF, WebP and JPEG at every width), so every
+/// decoder has a share. Encoding is deterministic, so the list (and each
+/// input's index) is the same on every run.
+fn soak_inputs(forge: &media_forge::Forge, files: &[PathBuf]) -> Vec<Vec<u8>> {
+    use media_forge::{ImageRequest, Processor};
+    let mut inputs: Vec<Vec<u8>> = files
+        .iter()
+        .map(|p| std::fs::read(p).expect("read"))
+        .collect();
+    let first: Vec<Vec<u8>> = inputs
+        .iter()
+        .take(8)
+        .filter_map(|b| forge.process_image(b, &ImageRequest::default()).ok())
+        .flat_map(|r| r.files.into_iter().map(|f| f.bytes))
+        .collect();
+    inputs.extend(first);
+    inputs
+}
+
+/// What a soak input is: photo or rendition, its format, its declared
+/// pixels and the default time limit for them, in seconds.
+fn soak_meta(inputs: &[Vec<u8>], photos: usize) -> Vec<(&'static str, String, u64, f64)> {
+    inputs
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let source = if i < photos { "photo" } else { "rendition" };
+            match media_forge::probe(b) {
+                Ok(p) => {
+                    let px = u64::from(p.width) * u64::from(p.height);
+                    let limit =
+                        media_forge::Limits::default().image_time_ms_for(px) as f64 / 1000.0;
+                    (source, format!("{:?}", p.format), px, limit)
+                }
+                Err(_) => (source, "unknown".to_string(), 0, 0.0),
+            }
+        })
+        .collect()
+}
+
+/// Time the soak inputs `picked` alone, one job at a time, `repeats` times
+/// each: the job's own time with nothing else running.
+fn soak_replay(files: &[PathBuf], picked: &[usize], repeats: usize) {
+    use media_forge::{Forge, ImageRequest, Processor};
+    let forge = Forge::new(Config::default()).expect("forge");
+    let inputs = soak_inputs(&forge, files);
+    let meta = soak_meta(&inputs, files.len());
+    println!("| input | source | format | MP | run | seconds | CPU s | limit s | share |");
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for &i in picked {
+        let Some(bytes) = inputs.get(i) else {
+            eprintln!("no input {i}: there are {}", inputs.len());
+            continue;
+        };
+        let (source, format, px, limit) = &meta[i];
+        for run in 1..=repeats {
+            let (t, c) = (Instant::now(), cap::process_cpu());
+            let r = forge.process_image(bytes, &ImageRequest::default());
+            let secs = t.elapsed().as_secs_f64();
+            let cpu = cap::process_cpu() - c;
+            let note = r
+                .err()
+                .map_or(String::new(), |e| format!(" ({})", e.code()));
+            println!(
+                "| {i} | {source} | {format} | {:.1} | {run} | {secs:.1}{note} | {cpu:.1} | {limit:.0} | {:.0}% |",
+                *px as f64 / 1e6,
+                100.0 * secs / limit
+            );
+        }
+    }
+}
+
+/// The run time of each finished queued job and when it ended, from the
+/// observer, so a caller can find its own job's: the observer is called on
+/// the job's thread just before the result is sent, so the caller's job is
+/// the latest unclaimed one that ended before the caller woke.
+#[derive(Clone, Default)]
+struct Runs(
+    std::sync::Arc<std::sync::Mutex<Vec<(Instant, f64)>>>,
+    std::sync::Arc<std::sync::Mutex<f64>>,
+);
+
+impl media_forge::observe::Observer for Runs {
+    fn job_finished(&self, e: &media_forge::observe::JobFinished) {
+        if e.kind == media_forge::observe::JobKind::Image {
+            *self.1.lock().expect("total") += e.elapsed.as_secs_f64();
+            let mut v = self.0.lock().expect("runs");
+            v.push((Instant::now(), e.elapsed.as_secs_f64()));
+        }
+    }
+}
+
+impl Runs {
+    /// Claim the run time of the job that ended last before `woke`, within
+    /// a second of it.
+    fn claim(&self, woke: Instant) -> Option<f64> {
+        let mut v = self.0.lock().expect("runs");
+        let k = v
+            .iter()
+            .enumerate()
+            .filter(|(_, (end, _))| {
+                *end <= woke && woke.duration_since(*end) < Duration::from_secs(1)
+            })
+            .max_by_key(|(_, (end, _))| *end)
+            .map(|(k, _)| k)?;
+        let run = v.swap_remove(k).1;
+        // Drop entries nobody claimed (service jobs) once they are old.
+        v.retain(|(end, _)| woke.duration_since(*end) < Duration::from_secs(60));
+        Some(run)
+    }
+}
+
+fn soak(files: &[PathBuf], hours: f64, only: &str) -> bool {
     use media_forge::service::{Client, Server, ServiceKey};
     use media_forge::{AudioRequest, Forge, ImageRequest, Processor, VideoRequest};
     use std::collections::BTreeMap;
@@ -1140,7 +1316,11 @@ fn soak(files: &[PathBuf], hours: f64) -> bool {
     // cap for workers and ffmpeg, which are in the same job object.
     config.limits.memory_total = 16 << 30;
     config.limits.queue_jobs = 4 * threads as u32;
-    let forge = Forge::new(config).expect("forge");
+    let runs = Runs::default();
+    let forge = Forge::builder(config)
+        .observer(runs.clone())
+        .build()
+        .expect("forge");
     let key = ServiceKey::new([0x5a; 32]);
     let server = Server::bind("127.0.0.1:0", forge.clone(), key.clone())
         .expect("bind")
@@ -1148,19 +1328,17 @@ fn soak(files: &[PathBuf], hours: f64) -> bool {
         .expect("spawn");
     let client = Client::tcp(server.addr().expect("addr"), key).expect("client");
 
-    // Inputs: the corpus, and the renditions of a first pass over some of
-    // it (AVIF, WebP and JPEG at every width), so every decoder has a share.
-    let mut inputs: Vec<Vec<u8>> = files
-        .iter()
-        .map(|p| std::fs::read(p).expect("read"))
+    let inputs = soak_inputs(&forge, files);
+    let meta = soak_meta(&inputs, files.len());
+    // The inputs image jobs draw from (video and audio jobs are the same
+    // whichever): all, or only the photos or only the renditions.
+    let pool: Vec<usize> = (0..inputs.len())
+        .filter(|&i| match only {
+            "photos" => i < files.len(),
+            "renditions" => i >= files.len(),
+            _ => true,
+        })
         .collect();
-    let first: Vec<Vec<u8>> = inputs
-        .iter()
-        .take(8)
-        .filter_map(|b| forge.process_image(b, &ImageRequest::default()).ok())
-        .flat_map(|r| r.files.into_iter().map(|f| f.bytes))
-        .collect();
-    inputs.extend(first);
     let tmp = std::env::temp_dir().join(format!("mf-soak-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).expect("temp");
     let clip = tmp.join("clip.mp4");
@@ -1200,10 +1378,24 @@ fn soak(files: &[PathBuf], hours: f64) -> bool {
         assert!(ok, "ffmpeg could not make the test media");
     }
     eprintln!(
-        "soak: {threads} threads, {hours:.2} h, {} inputs ({} files and renditions of 8)",
+        "soak: {threads} threads, {hours:.2} h, {} inputs ({} files and renditions of 8), image jobs from {only} ({})",
         inputs.len(),
-        files.len()
+        files.len(),
+        pool.len()
     );
+    let mut classes: BTreeMap<(&str, &str), (u64, u64)> = BTreeMap::new();
+    for &i in &pool {
+        let (source, format, px, _) = &meta[i];
+        let c = classes.entry((source, format.as_str())).or_default();
+        c.0 += 1;
+        c.1 = c.1.max(*px);
+    }
+    for ((source, format), (n, px)) in &classes {
+        eprintln!(
+            "  {n} {source} inputs in {format}, up to {:.1} MP",
+            *px as f64 / 1e6
+        );
+    }
 
     let stop = AtomicBool::new(false);
     let next = AtomicU64::new(0);
@@ -1220,6 +1412,10 @@ fn soak(files: &[PathBuf], hours: f64) -> bool {
         }
     };
     let inputs = Arc::new(inputs);
+    // Every image job: input, path, caller's seconds, the job's own run
+    // seconds when known, the error code, and the minute it ended.
+    let jobs: Mutex<Vec<SoakJob>> = Mutex::new(Vec::new());
+    let cpu_start = cap::process_cpu();
     let start = Instant::now();
     let end = start + Duration::from_secs_f64(hours * 3600.0);
     let mut samples: Vec<(f64, u64, u64)> = Vec::new();
@@ -1228,11 +1424,19 @@ fn soak(files: &[PathBuf], hours: f64) -> bool {
         for t in 0..threads * 2 {
             let (forge, client, inputs) = (&forge, &client, inputs.clone());
             let (stop, next, record) = (&stop, &next, &record);
+            let (pool, jobs, runs) = (&pool, &jobs, &runs);
             let (tmp, clip, sound) = (&tmp, &clip, &sound);
             s.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let bytes = &inputs[(i as usize).wrapping_mul(7919) % inputs.len()];
+                    let input = pool[(i as usize).wrapping_mul(7919) % pool.len()];
+                    let bytes = &inputs[input];
+                    let note = |path: &'static str, t: Instant, run: Option<f64>, code| {
+                        let minute = start.elapsed().as_secs_f64() / 60.0;
+                        let caller = t.elapsed().as_secs_f64();
+                        let job = (input, path, caller, run, code, minute);
+                        jobs.lock().expect("jobs").push(job);
+                    };
                     match i % 20 {
                         // One in twenty a video job, one an audio job.
                         0 => {
@@ -1250,6 +1454,7 @@ fn soak(files: &[PathBuf], hours: f64) -> bool {
                         // Four in twenty over the service; one of those also
                         // builds a deferred rendition.
                         2..=5 => {
+                            let t = Instant::now();
                             let r = client
                                 .process_image(bytes, &ImageRequest::default())
                                 .and_then(|r| {
@@ -1271,10 +1476,13 @@ fn soak(files: &[PathBuf], hours: f64) -> bool {
                                         _ => Ok(()),
                                     }
                                 });
+                            let code = r.as_ref().err().map(media_forge::Error::code);
+                            note("service", t, None, code);
                             record("service image", r);
                         }
                         // The rest through the queue.
                         _ => {
+                            let mut t = Instant::now();
                             let r = forge.ingest(bytes).and_then(|o| {
                                 loop {
                                     match forge.submit(forge.image(&o)) {
@@ -1283,10 +1491,16 @@ fn soak(files: &[PathBuf], hours: f64) -> bool {
                                                 retry_after_ms,
                                             ));
                                         }
-                                        other => return other?.wait().map(drop),
+                                        other => {
+                                            t = Instant::now();
+                                            return other?.wait().map(drop);
+                                        }
                                     }
                                 }
                             });
+                            let run = runs.claim(Instant::now());
+                            let code = r.as_ref().err().map(media_forge::Error::code);
+                            note("queue", t, run, code);
                             record("image", r);
                         }
                     }
@@ -1333,6 +1547,13 @@ fn soak(files: &[PathBuf], hours: f64) -> bool {
             println!("| {k} | {n} | {} |", m.replace('|', "/"));
         }
     }
+    let cpu = cap::process_cpu() - cpu_start;
+    let run = *runs.1.lock().expect("total");
+    println!(
+        "\nThis process used {cpu:.0} CPU seconds while image jobs ran {run:.0} seconds in all: {:.2} CPU seconds per second of a job's run (ffmpeg and isolation workers are other processes).",
+        cpu / run.max(1.0)
+    );
+    soak_report(&jobs.lock().expect("jobs"), &meta);
     // Floors over a window at each end, after a ten-minute warm-up.
     let floor = |from: f64, to: f64, pick: fn(&(f64, u64, u64)) -> u64| {
         samples
@@ -1369,6 +1590,191 @@ fn soak(files: &[PathBuf], hours: f64) -> bool {
         }
     );
     ok
+}
+
+/// The soak's per-input timing: every time-limit failure, each class of
+/// input's run time against its limit, and the inputs closest to theirs.
+type SoakJob = (
+    usize,
+    &'static str,
+    f64,
+    Option<f64>,
+    Option<&'static str>,
+    f64,
+);
+fn soak_report(jobs: &[SoakJob], meta: &[(&'static str, String, u64, f64)]) {
+    use std::collections::BTreeMap;
+    let pct = |v: &mut Vec<f64>, q: f64| -> f64 {
+        v.sort_by(f64::total_cmp);
+        v.get(((v.len() as f64 - 1.0) * q).round() as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    let timed: Vec<&SoakJob> = jobs.iter().filter(|j| j.4 == Some("limit.time")).collect();
+    println!("\n{} time-limit failures", timed.len());
+    if !timed.is_empty() {
+        println!("| minute | input | source | format | MP | path | caller s | run s | limit s |");
+        println!("|---|---|---|---|---|---|---|---|---|");
+        for j in &timed {
+            let (source, format, px, limit) = &meta[j.0];
+            println!(
+                "| {:.0} | {} | {source} | {format} | {:.1} | {} | {:.1} | {} | {limit:.0} |",
+                j.5,
+                j.0,
+                *px as f64 / 1e6,
+                j.1,
+                j.2,
+                j.3.map_or("-".to_string(), |r| format!("{r:.1}"))
+            );
+        }
+    }
+    // Run time against the limit, by class, for queued jobs whose run time
+    // is known; caller time for all.
+    // Shares of the limit: run times, then caller times.
+    type Shares = (Vec<f64>, Vec<f64>);
+    let mut by: BTreeMap<(&str, &str), Shares> = BTreeMap::new();
+    for j in jobs {
+        let (source, format, _, limit) = &meta[j.0];
+        let e = by.entry((source, format.as_str())).or_default();
+        if let Some(r) = j.3 {
+            e.0.push(r / limit);
+        }
+        e.1.push(j.2 / limit);
+    }
+    println!("\n| source | format | jobs | run share p50 | p99 | max | caller share p99 | max |");
+    println!("|---|---|---|---|---|---|---|---|");
+    for ((source, format), (mut run, mut caller)) in by {
+        println!(
+            "| {source} | {format} | {} | {:.0}% | {:.0}% | {:.0}% | {:.0}% | {:.0}% |",
+            caller.len(),
+            100.0 * pct(&mut run, 0.5),
+            100.0 * pct(&mut run, 0.99),
+            100.0 * pct(&mut run, 1.0),
+            100.0 * pct(&mut caller, 0.99),
+            100.0 * pct(&mut caller, 1.0)
+        );
+    }
+    let unclaimed = jobs
+        .iter()
+        .filter(|j| j.1 == "queue" && j.3.is_none())
+        .count();
+    println!("\n{unclaimed} queued jobs without a run time.");
+    // The ten inputs whose slowest run came closest to the limit.
+    let mut worst: BTreeMap<usize, (u64, f64)> = BTreeMap::new();
+    for j in jobs {
+        if let Some(r) = j.3 {
+            let w = worst.entry(j.0).or_default();
+            w.0 += 1;
+            w.1 = w.1.max(r);
+        }
+    }
+    let mut worst: Vec<_> = worst.into_iter().collect();
+    worst.sort_by(|a, b| (b.1.1 / meta[b.0].3).total_cmp(&(a.1.1 / meta[a.0].3)));
+    println!("\n| input | source | format | MP | runs | slowest run s | limit s | share |");
+    println!("|---|---|---|---|---|---|---|---|");
+    for (i, (n, slowest)) in worst.iter().take(10) {
+        let (source, format, px, limit) = &meta[*i];
+        println!(
+            "| {i} | {source} | {format} | {:.1} | {n} | {slowest:.1} | {limit:.0} | {:.0}% |",
+            *px as f64 / 1e6,
+            100.0 * slowest / limit
+        );
+    }
+}
+
+/// Many callers sending short requests (capabilities) to a loopback
+/// service as fast as they can for `secs`, with the client keeping at most
+/// `idle` idle connections. Every two seconds it prints the calls made, the
+/// failures, and the connections to the server's port by state, from
+/// `netstat`: with reuse the count stays flat, without it the closed
+/// connections waiting out TIME_WAIT pile up until connects fail. Returns
+/// whether no call failed.
+fn service_burst(secs: u64, callers: usize, idle: usize) -> bool {
+    use media_forge::service::{Client, Server, ServiceKey};
+    use media_forge::{Forge, Processor};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let forge = Forge::new(Config::default()).expect("forge");
+    let key = ServiceKey::new([0x5a; 32]);
+    let server = Server::bind("127.0.0.1:0", forge, key.clone())
+        .expect("bind")
+        .spawn()
+        .expect("spawn");
+    let addr = server.addr().expect("addr");
+    let client = Client::tcp(addr, key).expect("client").max_idle(idle);
+    let port = format!("127.0.0.1:{}", addr.port());
+    let states = || -> (usize, usize) {
+        let out = Command::new("netstat")
+            .args(["-an", "-p", "tcp"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let lines = out.lines().filter(|l| l.contains(&port));
+        lines.fold((0, 0), |(e, w), l| {
+            (
+                e + usize::from(l.contains("ESTABLISHED")),
+                w + usize::from(l.contains("TIME_WAIT")),
+            )
+        })
+    };
+    eprintln!("service burst: {callers} callers, {secs} s, at most {idle} idle connections");
+    let stop = AtomicBool::new(false);
+    let calls = AtomicU64::new(0);
+    let failed: Mutex<BTreeMap<String, (u64, String)>> = Mutex::new(BTreeMap::new());
+    let mut highest = (0, 0);
+    std::thread::scope(|s| {
+        for _ in 0..callers {
+            let (client, stop, calls, failed) = (&client, &stop, &calls, &failed);
+            s.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match client.capabilities() {
+                        Ok(_) => {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            let mut f = failed.lock().expect("failed");
+                            let slot = f.entry(e.code().to_string()).or_insert((0, e.to_string()));
+                            slot.0 += 1;
+                            drop(f);
+                            // A refused connect fails at once; do not spin.
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+            });
+        }
+        println!("| second | calls | failures | established | time_wait |");
+        println!("|---|---|---|---|---|");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_secs(2));
+            let (e, w) = states();
+            highest = (highest.0.max(e), highest.1.max(w));
+            let f: u64 = failed.lock().expect("failed").values().map(|v| v.0).sum();
+            println!(
+                "| {:.0} | {} | {f} | {e} | {w} |",
+                start.elapsed().as_secs_f64(),
+                calls.load(Ordering::Relaxed)
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    drop(client);
+    server.stop().expect("stop");
+    let failed = failed.lock().expect("failed");
+    println!(
+        "\n{} calls, {} failed; at most {} established and {} in TIME_WAIT.",
+        calls.load(Ordering::Relaxed),
+        failed.values().map(|v| v.0).sum::<u64>(),
+        highest.0,
+        highest.1
+    );
+    for (code, (n, m)) in failed.iter() {
+        println!("| {code} | {n} | {} |", m.replace('|', "/"));
+    }
+    failed.is_empty()
 }
 
 /// Service mode against in process: the same image job through a server
