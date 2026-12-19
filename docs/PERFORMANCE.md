@@ -309,6 +309,56 @@ none waiting to close, with no failure, where a connection per call ran
 out of ports within 2 s. The soak passes only on a rerun that refuses
 no real input.
 
+Overload, 1 hour, before the rerun: 96 callers on 32 threads, with an
+outside load spinning 16 more threads, so jobs wait longer for a core
+than in the first run (the process used 0.36 CPU seconds per second of
+job run time, against 0.78). No job failed: 1,356 queued images, 388
+service images, 97 video and 97 audio. Wall time reached 206% of a
+job's limit while CPU time reached at most 53% of it (input 122, the
+3.7 MP JPEG rendition, 55.5 s of 105 s). The heap floor went from 1958
+to 2199 MiB and committed memory from 2960 to 2922 MiB. Two stand-ins
+for hostile inputs ran every 5 minutes under the same load. A photo
+given a 5 s limit stopped at 4.8 to 5.2 s of CPU time in 8 of 12 runs
+(11 to 21 s of wall time), and at the 20 s wall backstop in the other 4
+(3.4 to 4.9 s of CPU time). A worker that spins forever, given a 2 s
+limit, stopped by its own wall timeout after 2.0 to 2.9 s in 12 of 12.
+
+Rerun, 24 hours, same shape as the first:
+
+| | first hour after warm-up | last hour |
+|---|---|---|
+| heap floor, MiB | 2461 | 2253 |
+| committed floor, MiB | 3120 | 2443 |
+
+Memory is flat. 83,962 jobs finished (58,773 queued images, 16,796
+service images, 4,198 video, 4,195 audio). No image job failed, none
+stopped at its time limit, and no service call was refused. 5 audio and
+video jobs failed:
+
+| failure | count | cause |
+|---|---|---|
+| `engine.missing` | 3 | audio: `ffmpeg -version`, run to find ffmpeg before each job, failed; any failure there, a timeout at 10 s included, is reported as ffmpeg missing |
+| `engine.failed` | 2 | one audio, one video: ffprobe's output pipe stayed open more than 2 s after it exited |
+
+None is a fault in an input. The likely cause of both is a fixed wait
+(10 s for the version check, 2 s for the pipe) missed while the machine
+was slow: the first failure came as the whole machine stalled, when the
+soak finished 6 jobs in a minute against 58 on average. The soak has not
+passed.
+
+| source | format | jobs | CPU share p50 | p99 | wall share p99 | max |
+|---|---|---|---|---|---|---|
+| photo | JPEG | 19,698 | 13% | 44% | 67% | 162% |
+| rendition | AVIF | 12,383 | 7% | 48% | 81% | 260% |
+| rendition | JPEG | 21,635 | 28% | 55% | 88% | 293% |
+| rendition | WebP | 21,853 | 28% | 50% | 85% | 239% |
+
+The soak gives each job the CPU time of the job that finished just
+before its caller woke, which under load is sometimes another job's.
+The largest figures went to small inputs, so they are not shown above.
+The top one gave a 0.1 MP AVIF rendition 66 s against its 60 s limit, an
+input that takes 2.5 s alone.
+
 ## Quality search
 
 Renditions at or above their SSIMULACRA2 target (85, or 80 at 768 px and
