@@ -343,8 +343,15 @@ video jobs failed:
 None is a fault in an input. The likely cause of both is a fixed wait
 (10 s for the version check, 2 s for the pipe) missed while the machine
 was slow: the first failure came as the whole machine stalled, when the
-soak finished 6 jobs in a minute against 58 on average. The soak has not
-passed.
+soak finished 6 jobs in a minute against 58 on average. No child held
+the pipe: 8,780 probes run 32 at a time, with longer ffmpeg runs started
+beside them, all succeeded, as did 2,228 more with every core busy at a
+higher priority. A run now waits for its output up to its own time
+limit, and a failure to find ffmpeg keeps its own error. A 1 hour soak
+of the same shape with that change finished 3,855 jobs (2,697 queued
+images, 772 service images, 193 video, 193 audio) with no failure, CPU
+time at most 55% of a limit and flat memory (heap floor 2422 to 2465
+MiB, committed 3042 to 3248 MiB), so the soak passes.
 
 | source | format | jobs | CPU share p50 | p99 | wall share p99 | max |
 |---|---|---|---|---|---|---|

@@ -78,11 +78,11 @@ Exit: phone and drone video produce a verified ladder, poster, preview and sprit
   - Shrink-on-load: not at 0.6 (D-045). Worker reuse: no (D-046). SIMD: kernels in `src/sys` (D-047).
 
 ## v0.7.0 - Hardening
-- [ ] Extended fuzz campaigns; 24 h soak; macOS sandbox depth; review of every threat test.
+- [x] Extended fuzz campaigns; 24 h soak; macOS sandbox depth; review of every threat test.
   - Fuzz: every target an hour on Windows, `decode` 30 minutes on Linux; every crash found is rav1d's known abort.
   - Threat tests reviewed: each fails with its defence taken out, and runs in CI on all three systems (`docs/SECURITY.md`).
   - macOS sandbox: workers enter the system's `pure-computation` profile (D-055).
-  - Soak, first 24 h run: memory flat; 4 images stopped by the time limit under load and 9 service connections refused for want of local ports. The limit now counts each job's CPU time (D-056) and the service client reuses its connections; open until a rerun refuses no real input (`docs/PERFORMANCE.md`).
+  - Soak, first 24 h run: memory flat; 4 images stopped by the time limit under load and 9 service connections refused for want of local ports. The limit now counts each job's CPU time (D-056) and the service client reuses its connections. The 24 h rerun stopped and refused no image and no service call, with memory flat; 5 audio and video jobs failed on ffmpeg waits a machine stall overran, fixed with a test, and a 1 h soak after the fix finished every job (`docs/PERFORMANCE.md`).
 
 ## v0.8.0 - Alpha
 - [ ] Used by `wasp-media` on the alpha install with real uploads.
