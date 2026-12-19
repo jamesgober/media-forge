@@ -388,7 +388,7 @@ impl Ffmpeg {
         let mut cmd = Command::new(&program);
         cmd.arg("-hide_banner").arg("-version");
         let out = run_process("ffmpeg", cmd, &[], 64 * 1024, Duration::from_secs(10))
-            .map_err(|_| missing())?;
+            .map_err(|e| missing_or(e, missing))?;
         let text = String::from_utf8_lossy(&out);
         let version = text
             .lines()
@@ -567,8 +567,30 @@ impl Ffmpeg {
 /// How long the pipes may stay open after the process has exited or been
 /// stopped. A wrapper program (a package manager's shim) can leave the real
 /// ffmpeg running as its child, holding the pipes; past this the run fails
-/// instead of waiting for it.
+/// instead of waiting for it. A run that needs its output waits at least
+/// this long, and up to its own time limit (see `run_limited`).
 const GRACE: Duration = Duration::from_secs(2);
+
+/// `find`'s error: a program that cannot be started, or that fails when
+/// asked its version, is missing; anything else (a time limit, a pipe left
+/// open on a stalled machine) keeps its own error, so a busy machine is not
+/// reported as one without ffmpeg.
+fn missing_or(e: Error, missing: impl Fn() -> Error) -> Error {
+    match e {
+        Error::Engine { ref message, .. }
+            if message.starts_with("could not start") || message.starts_with("exited with") =>
+        {
+            missing()
+        }
+        e => e,
+    }
+}
+
+/// Engine name that makes the output reader wait 3 s before handing over
+/// what it read, as on a machine stalled long enough that the thread is
+/// not scheduled.
+#[cfg(test)]
+const SLOW_READER: &str = "test-slow-reader";
 
 /// Spawn, feed, collect and reap one process, contained, with no limits
 /// beyond the wall time and output cap.
@@ -896,6 +918,10 @@ pub(crate) fn run_limited(
                 }),
                 None => Ok((out, false)),
             };
+            #[cfg(test)]
+            if engine == SLOW_READER {
+                std::thread::sleep(Duration::from_secs(3));
+            }
             let _ = out_tx.send(result);
         });
     let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
@@ -961,16 +987,25 @@ pub(crate) fn run_limited(
         }
         std::thread::sleep(Duration::from_millis(2));
     };
-    // Anything the program left running holds no pipe past this point.
+    // Anything the program left running holds no pipe past this point, so
+    // the output is complete once the reader thread runs. On a stalled
+    // machine that can take seconds: wait until the run's own time limit,
+    // and at least GRACE.
     drop(contained);
     let output = match output {
         Some(r) => r,
-        None => out_rx.recv_timeout(GRACE).map_err(|_| {
-            Error::engine(
-                engine,
-                "its output stayed open after it exited (a child process holds it)",
+        None => out_rx
+            .recv_timeout(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(GRACE),
             )
-        })?,
+            .map_err(|_| {
+                Error::engine(
+                    engine,
+                    "its output stayed open after it exited (a child process holds it)",
+                )
+            })?,
     };
     let err = err_rx.recv_timeout(GRACE).unwrap_or_default();
     let (out, over) = output.map_err(|e| Error::engine(engine, format!("reading output: {e}")))?;
@@ -1174,6 +1209,104 @@ mod tests {
             .unwrap_err();
         assert!(e.to_string().contains("timed out"), "{e}");
         assert!(start.elapsed() < Duration::from_secs(10));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Output the reader hands over late, as on a stalled machine, is kept:
+    /// the run waits for it up to its own time limit, not a fixed 2 s.
+    #[test]
+    fn test_output_read_late_is_kept() {
+        let out = run_process(
+            SLOW_READER,
+            shell("echo late", "echo late"),
+            &[],
+            1 << 20,
+            Duration::from_secs(30),
+        )
+        .expect("output read late");
+        assert!(String::from_utf8_lossy(&out).contains("late"));
+    }
+
+    /// Only a program that cannot run is missing; a run that failed for
+    /// another reason keeps its own error.
+    #[test]
+    fn test_find_reports_only_a_missing_program_as_missing() {
+        let missing = || Error::EngineMissing {
+            engine: "ffmpeg",
+            install: String::new(),
+        };
+        for gone in ["could not start: not found", "exited with exit code: 1: x"] {
+            let e = missing_or(Error::engine("ffmpeg", gone), missing);
+            assert_eq!(e.code(), "engine.missing", "{gone}");
+        }
+        for busy in [
+            "timed out and was stopped",
+            "its output stayed open after it exited (a child process holds it)",
+        ] {
+            let e = missing_or(Error::engine("ffmpeg", busy), missing);
+            assert_eq!(e.code(), "engine.failed", "{busy}");
+            assert!(e.to_string().contains(busy), "{e}");
+        }
+    }
+
+    /// Many probes at once, with longer ffmpeg runs started beside them,
+    /// all succeed: no child holds another run's pipes open.
+    #[test]
+    fn test_many_probes_at_once_succeed() {
+        let f = match Ffmpeg::find(None) {
+            Ok(f) => std::sync::Arc::new(f),
+            Err(e) => {
+                assert!(
+                    std::env::var_os("MEDIA_FORGE_REQUIRE_FFMPEG").is_none(),
+                    "ffmpeg required: {e}"
+                );
+                return;
+            }
+        };
+        let dir = std::env::temp_dir().join(format!("mf-probe-many-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Half a second of 8 kHz 16-bit mono silence.
+        let samples = 4000u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + 2 * samples).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        for v in [16u32, 0x0001_0001, 8000, 16000, 0x0010_0002] {
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(2 * samples).to_le_bytes());
+        wav.resize(wav.len() + 2 * samples as usize, 0);
+        let input = dir.join("silence.wav");
+        std::fs::write(&input, wav).unwrap();
+        std::thread::scope(|s| {
+            let mut runs = Vec::new();
+            for _ in 0..2 {
+                let f = std::sync::Arc::clone(&f);
+                runs.push(s.spawn(move || {
+                    let args: Vec<String> = [
+                        "-f", "lavfi", "-i", "anullsrc", "-t", "2", "-f", "null", "-",
+                    ]
+                    .map(String::from)
+                    .to_vec();
+                    f.run(&args, &[], 1 << 20, Duration::from_secs(60))
+                        .map(|_| ())
+                }));
+            }
+            for _ in 0..16 {
+                let (f, input) = (std::sync::Arc::clone(&f), input.clone());
+                runs.push(s.spawn(move || {
+                    for _ in 0..6 {
+                        let p = f.probe(&input, Duration::from_secs(60))?;
+                        assert!(p.duration_ms >= 400 && p.audio().is_some(), "{p:?}");
+                    }
+                    Ok(())
+                }));
+            }
+            for r in runs {
+                r.join().expect("probe thread").expect("run");
+            }
+        });
         std::fs::remove_dir_all(&dir).ok();
     }
 

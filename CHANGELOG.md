@@ -56,6 +56,14 @@
   non-exhaustive.
 
 ### Fixed
+- ffmpeg and ffprobe runs no longer fail when the machine stalls just as
+  the program exits. Its output was given 2 s to arrive after the exit; it
+  now gets up to the run's own time limit. What the program left running
+  is stopped at its exit, so the output is complete as soon as the thread
+  reading it runs.
+- A failure while finding ffmpeg (`ffmpeg -version` timing out, say) keeps
+  its own error. Only a program that cannot be started, or that fails when
+  asked its version, is reported as `engine.missing`.
 - Stopping a service server (`ServerHandle::stop`, or dropping the
   handle) no longer hangs when the system has no local port free: the
   connect that wakes the listener is tried again until it gets through.
