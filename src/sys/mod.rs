@@ -70,6 +70,67 @@ pub(crate) fn rename_no_replace_durable(from: &Path, to: &Path) -> io::Result<()
     }
 }
 
+/// Which file a path names, independent of the name: the device and inode
+/// on Unix, the volume and file id on Windows. Two paths with equal ids
+/// are the same file (hard links included).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileId {
+    volume: u64,
+    file: u128,
+}
+
+/// The id of `path`. `follow` false names a symbolic link itself rather
+/// than what it points to (replacing or removing a link leaves its target
+/// alone).
+pub(crate) fn file_id(path: &Path, follow: bool) -> io::Result<FileId> {
+    #[cfg(windows)]
+    {
+        let (volume, file) = windows::file_id(path, follow)?;
+        Ok(FileId { volume, file })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = if follow {
+            std::fs::metadata(path)?
+        } else {
+            std::fs::symlink_metadata(path)?
+        };
+        Ok(FileId {
+            volume: m.dev(),
+            file: u128::from(m.ino()),
+        })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (path, follow);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// The id of an open file, as [`file_id`].
+pub(crate) fn handle_id(file: &std::fs::File) -> io::Result<FileId> {
+    #[cfg(windows)]
+    {
+        let (volume, file) = windows::handle_id(file)?;
+        Ok(FileId { volume, file })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok(FileId {
+            volume: m.dev(),
+            file: u128::from(m.ino()),
+        })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = file;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
 /// Rename `from` over `to` durably (replacing it).
 ///
 /// Windows: `MoveFileExW` with write-through and replace. Elsewhere this is

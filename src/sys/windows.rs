@@ -31,6 +31,13 @@ unsafe extern "system" {
         kernel: *mut FileTime,
         user: *mut FileTime,
     ) -> i32;
+    fn GetFileInformationByHandleEx(
+        file: *mut c_void,
+        class: i32,
+        info: *mut c_void,
+        len: u32,
+    ) -> i32;
+    fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleInfo) -> i32;
     fn QueryInformationJobObject(
         job: *mut c_void,
         class: i32,
@@ -320,6 +327,83 @@ pub(super) fn contain(
     let job = Job::new(memory, cpu_ms, None)?;
     job.assign(child.as_raw_handle().cast())?;
     Ok(job)
+}
+
+/// `FILE_ID_INFO`.
+#[repr(C)]
+#[derive(Default)]
+struct FileIdInfo {
+    volume: u64,
+    id: [u8; 16],
+}
+
+/// `BY_HANDLE_FILE_INFORMATION`.
+#[repr(C)]
+#[derive(Default)]
+struct ByHandleInfo {
+    attributes: u32,
+    created: FileTime,
+    accessed: FileTime,
+    written: FileTime,
+    volume: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+}
+
+/// `FILE_INFO_BY_HANDLE_CLASS::FileIdInfo`.
+const FILE_ID_INFO: i32 = 18;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// The volume and file id of `path` (a file or a folder): the 128-bit id
+/// where the file system has one (ReFS needs it), else the 64-bit index.
+/// `follow` false names a link itself rather than what it points to.
+pub(super) fn file_id(path: &Path, follow: bool) -> io::Result<(u64, u128)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS
+        | if follow {
+            0
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(flags)
+        .open(path)?;
+    handle_id(&file)
+}
+
+/// The volume and file id of an open file, as `file_id`.
+pub(super) fn handle_id(file: &std::fs::File) -> io::Result<(u64, u128)> {
+    use std::os::windows::io::AsRawHandle;
+    let handle = file.as_raw_handle().cast::<c_void>();
+    let mut info = FileIdInfo::default();
+    // SAFETY: `handle` is open for the duration of the call (the caller's
+    // `file` outlives it); `info` is a FILE_ID_INFO that outlives the
+    // call, and its size is passed with it.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FILE_ID_INFO,
+            (&raw mut info).cast(),
+            size_of::<FileIdInfo>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok((info.volume, u128::from_le_bytes(info.id)));
+    }
+    let mut old = ByHandleInfo::default();
+    // SAFETY: as above; `old` is a BY_HANDLE_FILE_INFORMATION the call
+    // fills in.
+    if unsafe { GetFileInformationByHandle(handle, &raw mut old) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(old.index_high) << 32) | u64::from(old.index_low);
+    Ok((u64::from(old.volume), u128::from(index)))
 }
 
 fn wide(p: &Path) -> io::Result<Vec<u16>> {

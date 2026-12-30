@@ -427,8 +427,9 @@ impl Processor for Client {
 }
 
 /// Send the file at `input`, then write every file the manifest lists
-/// into `out_dir`, each to a `.part` name first and kept only when its
-/// size and content id match.
+/// into a work folder, each kept only when its size and content id match,
+/// and move them into `out_dir` when all are in. No file the server names
+/// may replace the input.
 fn media(
     client: &Client,
     input: &Path,
@@ -448,16 +449,24 @@ fn media(
     if manifest.original.key != key {
         return Err(Error::corrupt("service: manifest is for another original"));
     }
-    std::fs::create_dir_all(out_dir).map_err(|e| io("create output folder", &e))?;
+    let work = crate::outdir::WorkDir::new(out_dir, input, std::time::Duration::ZERO)?;
+    let mut tops: Vec<String> = Vec::new();
+    for f in &manifest.files {
+        let top = f.path.split('/').next().unwrap_or_default().to_string();
+        if !tops.contains(&top) {
+            tops.push(top);
+        }
+    }
+    work.check(&tops)?;
     for f in &manifest.files {
         match c.recv()? {
             Message::File { path, size } if path == f.path && size == f.bytes => {
                 // The manifest refused absolute and climbing paths, so
-                // this stays inside `out_dir`.
+                // this stays inside the work folder.
                 let dest = f
                     .path
                     .split('/')
-                    .fold(out_dir.to_path_buf(), |p, s| p.join(s));
+                    .fold(work.path().to_path_buf(), |p, s| p.join(s));
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| io("create folder", &e))?;
                 }
@@ -489,6 +498,7 @@ fn media(
     match c.recv()? {
         Message::Done => {
             client.give_back(c);
+            work.commit(&tops)?;
             Ok(manifest)
         }
         m => Err(unexpected(m)),

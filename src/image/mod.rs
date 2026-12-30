@@ -484,43 +484,6 @@ fn capture_time(s: &str) -> Option<String> {
     valid.then_some(out)
 }
 
-#[cfg(all(
-    test,
-    feature = "avif",
-    feature = "webp",
-    feature = "jpeg",
-    feature = "png"
-))]
-mod tests;
-
-#[cfg(test)]
-mod time_tests {
-    use super::capture_time;
-
-    #[test]
-    fn test_capture_time_forms() {
-        assert_eq!(
-            capture_time("2026:06:14 10:21:07").as_deref(),
-            Some("2026-06-14T10:21:07")
-        );
-        assert_eq!(
-            capture_time("2026:06:14 10:21:07\0").as_deref(),
-            Some("2026-06-14T10:21:07")
-        );
-        for bad in [
-            "",
-            "    :  :     :  :  ",
-            "0000:00:00 00:00:00",
-            "2026:13:01 00:00:00",
-            "2026:06:14 25:00:00",
-            "2026:06:14",
-            "2026:06:14 10:21:07 extra",
-        ] {
-            assert_eq!(capture_time(bad), None, "{bad:?}");
-        }
-    }
-}
-
 /// Wall time of the non-encode stages of one image job (benchmarks; see
 /// `bench-compare/`). Not part of the stable API.
 #[doc(hidden)]
@@ -558,4 +521,41 @@ pub fn bench_process(bytes: &[u8], config: &Config, eager: bool) -> Result<Image
         ..Request::default()
     };
     run(config, &BTreeMap::new(), &original, &request)
+}
+
+#[cfg(all(
+    test,
+    feature = "avif",
+    feature = "webp",
+    feature = "jpeg",
+    feature = "png"
+))]
+mod tests;
+
+#[cfg(test)]
+mod time_tests {
+    use super::capture_time;
+
+    #[test]
+    fn test_capture_time_forms() {
+        assert_eq!(
+            capture_time("2026:06:14 10:21:07").as_deref(),
+            Some("2026-06-14T10:21:07")
+        );
+        assert_eq!(
+            capture_time("2026:06:14 10:21:07\0").as_deref(),
+            Some("2026-06-14T10:21:07")
+        );
+        for bad in [
+            "",
+            "    :  :     :  :  ",
+            "0000:00:00 00:00:00",
+            "2026:13:01 00:00:00",
+            "2026:06:14 25:00:00",
+            "2026:06:14",
+            "2026:06:14 10:21:07 extra",
+        ] {
+            assert_eq!(capture_time(bad), None, "{bad:?}");
+        }
+    }
 }

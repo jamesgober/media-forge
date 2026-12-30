@@ -256,12 +256,22 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
             .map(|(_, gain, _, limit)| (gain, limit, ceiling)),
         ..encode::Options::default()
     };
-    std::fs::create_dir_all(out_dir).map_err(|e| io("create output folder", &e))?;
+    // Everything is written in a work folder and moved into `out_dir` at
+    // the end; no output may replace the input.
+    let work =
+        crate::outdir::WorkDir::new(out_dir, input, Duration::from_millis(limits.video_time_ms))?;
+    let mut finals: Vec<String> = plan
+        .iter()
+        .map(|r| format!("{}p.{}.mp4", r.short_edge, r.codec.name()))
+        .collect();
+    finals.extend(["preview.mp4", "sprite.jpg", "sprite.vtt", "poster", "cmaf"].map(String::from));
+    work.check(&finals)?;
+    let dir = work.path().to_path_buf();
     let source_ms = probed.duration_ms.max(media.map_or(0, |m| m.duration_ms));
 
     let mut marks = Marks {
         mark,
-        dir: out_dir.to_path_buf(),
+        dir: dir.clone(),
         made: Vec::new(),
     };
     let searcher = if config.video.per_title {
@@ -269,7 +279,7 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
         Some(search::Searcher {
             ffmpeg: &ffmpeg,
             input: absolute(input, "resolve input path")?,
-            dir: absolute(out_dir, "resolve output folder")?,
+            dir: absolute(&dir, "resolve output folder")?,
             metric: if ffmpeg.capabilities()?.has_filter("libvmaf") {
                 Metric::Vmaf
             } else {
@@ -303,8 +313,8 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
             ..options
         };
         let name = format!("{}p.{}.mp4", r.short_edge, r.codec.name());
-        let part = out_dir.join(format!(".{name}.part"));
-        let path = out_dir.join(&name);
+        let part = dir.join(format!(".{name}.part"));
+        let path = dir.join(&name);
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(Error::engine("ffmpeg", "the video time limit ran out"));
@@ -375,7 +385,7 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
             &renditions,
             source_has_audio,
             source_ms,
-            out_dir,
+            &dir,
             left,
         )?)
     } else {
@@ -403,7 +413,7 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
         &plan[0],
         hdr,
         mark,
-        out_dir,
+        &dir,
         left()?,
     )?;
 
@@ -427,8 +437,8 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
             codec: VideoCodec::H264,
             ..small
         };
-        let part = out_dir.join(".preview.mp4.part");
-        let path = out_dir.join("preview.mp4");
+        let part = dir.join(".preview.mp4.part");
+        let path = dir.join("preview.mp4");
         let m = marks.for_size(small.width, small.height)?;
         let args = encode::rendition_args(input, &part, &small, &o, &encoders, m.as_ref());
         let run = ffmpeg
@@ -454,9 +464,47 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
         source_ms,
         display,
         hdr,
-        out_dir,
+        &dir,
         left()?,
     )?;
+    drop(marks);
+
+    // Into place: the files this run made, then their paths where they land.
+    let mut made: Vec<String> = renditions
+        .iter()
+        .filter_map(|r| r.path.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    if preview.is_some() {
+        made.push("preview.mp4".into());
+    }
+    if sprite.is_some() {
+        made.extend(["sprite.jpg", "sprite.vtt"].map(String::from));
+    }
+    if dir.join("poster").is_dir() {
+        made.push("poster".into());
+    }
+    if cmaf.is_some() {
+        made.push("cmaf".into());
+    }
+    let land = |p: &mut PathBuf| *p = work.landed(p);
+    renditions.iter_mut().for_each(|r| land(&mut r.path));
+    let mut preview = preview;
+    if let Some(p) = preview.as_mut() {
+        land(&mut p.path);
+    }
+    let mut sprite = sprite;
+    if let Some(s) = sprite.as_mut() {
+        land(&mut s.path);
+        land(&mut s.vtt_path);
+    }
+    let mut cmaf = cmaf;
+    if let Some(c) = cmaf.as_mut() {
+        land(&mut c.dir);
+        land(&mut c.hls);
+        land(&mut c.dash);
+    }
+    work.commit(&made)?;
     Ok(VideoOutput {
         probe,
         renditions,

@@ -228,7 +228,14 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
     if a.normalize == Gain::Bake {
         caps.require(&[], &["alimiter"])?;
     }
-    std::fs::create_dir_all(out_dir).map_err(|e| io("create output folder", &e))?;
+    // Everything is written in a work folder and moved into `out_dir` at
+    // the end; no output may replace the input.
+    let work =
+        crate::outdir::WorkDir::new(out_dir, input, Duration::from_millis(limits.audio_time_ms))?;
+    let mut finals: Vec<&str> = codecs.iter().map(|c| c.file_name()).collect();
+    finals.push("waveform.json");
+    work.check(&finals)?;
+    let dir = work.path().to_path_buf();
     let child = ChildLimits {
         file_bytes: Some(limits.video_bytes.saturating_mul(2)),
         ..ChildLimits::default()
@@ -258,8 +265,8 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
     let mut renditions = Vec::new();
     let mut master = None;
     for codec in codecs {
-        let path = out_dir.join(codec.file_name());
-        let part = out_dir.join(format!(".{}.part", codec.file_name()));
+        let path = dir.join(codec.file_name());
+        let part = dir.join(format!(".{}.part", codec.file_name()));
         let kbps = match (codec, class) {
             (AudioCodec::Opus, AudioClass::Music) => a.opus_music_kbps,
             (AudioCodec::Opus, AudioClass::Voice) => a.opus_voice_kbps,
@@ -330,8 +337,8 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
 
     let waveform = match peaks {
         Some(p) => {
-            let path = out_dir.join("waveform.json");
-            let part = out_dir.join(".waveform.json.part");
+            let path = dir.join("waveform.json");
+            let part = dir.join(".waveform.json.part");
             let json = p.json(10f64.powf(gain_db / 20.0) as f32);
             std::fs::write(&part, json).map_err(|e| io("write waveform", &e))?;
             std::fs::rename(&part, &path).map_err(|e| io("rename waveform", &e))?;
@@ -339,6 +346,23 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
         }
         None => None,
     };
+
+    // Into place: the files this run made, then their paths where they land.
+    let mut made: Vec<String> = renditions
+        .iter()
+        .chain(master.as_ref())
+        .filter_map(|r| r.path.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    if waveform.is_some() {
+        made.push("waveform.json".into());
+    }
+    renditions
+        .iter_mut()
+        .chain(master.as_mut())
+        .for_each(|r| r.path = work.landed(&r.path));
+    let waveform = waveform.map(|p| work.landed(&p));
+    work.commit(&made)?;
     Ok(AudioOutput {
         probe,
         loudness: source,

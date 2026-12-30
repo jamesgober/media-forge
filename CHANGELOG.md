@@ -12,6 +12,11 @@
 ## [Unreleased]
 
 ### Changed
+- Video and audio jobs, and the service client's media calls, build
+  their files in a work folder of their own inside the output folder and
+  move them into place when the job is complete; a job that fails leaves
+  no finished names. One job at a time writes into a folder: a second
+  gets `busy`.
 - An image job's time limit counts the CPU time the job uses, on every
   thread and in the isolated decoders and ffmpeg runs it starts, not the
   wall time: a busy machine no longer stops real photos. A job starved of

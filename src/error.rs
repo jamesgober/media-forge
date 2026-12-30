@@ -49,7 +49,8 @@ pub enum Error {
         /// stopped at the backstop, the backstop.
         limit_ms: u64,
     },
-    /// The job queue or memory budget is full. Retry after the hint.
+    /// The job queue or memory budget is full, or another job is writing
+    /// into the same output folder. Retry after the hint.
     Busy {
         /// Suggested wait before retrying, in milliseconds.
         retry_after_ms: u64,

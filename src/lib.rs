@@ -51,6 +51,8 @@ mod limits;
 pub mod manifest;
 pub mod metadata;
 pub mod observe;
+#[cfg(feature = "hash")]
+mod outdir;
 pub mod placeholder;
 #[cfg(feature = "hash")]
 pub mod plan;
