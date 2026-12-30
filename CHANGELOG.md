@@ -17,6 +17,11 @@
   size, above the peak measured for every decoder, so a job stays under
   the estimate it is admitted by. `limits.job_memory` defaults to 2 GiB,
   which holds every format at the 100 MP the default limits accept.
+- HEIF and AVIF headers cost about their size to read: an item that names
+  a property twice is refused, a profile over `limits.icc_bytes` is
+  refused while the headers are read, and grid tiles are checked without
+  copying their properties. A PNG's colour profile is read from its first
+  `iCCP` chunk only.
 - Lower decode memory: 16-bit PNG no longer copies its inflated rows (16
   bytes a pixel for RGBA, from 24), and AVIF and HEIC convert to RGB
   without a floating-point picture in between (about 10 bytes a pixel

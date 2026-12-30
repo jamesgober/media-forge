@@ -195,7 +195,7 @@ impl<'a> Heif<'a> {
                 b"iinf" => h.items = parse_iinf(b.body, limits.heif_items)?,
                 b"iloc" => h.locations = parse_iloc(b.body, limits.heif_items)?,
                 b"iprp" => {
-                    let (props, assoc) = parse_iprp(b.body, limits.heif_items)?;
+                    let (props, assoc) = parse_iprp(b.body, limits)?;
                     h.props = props;
                     h.assoc = assoc;
                 }
@@ -229,10 +229,10 @@ impl<'a> Heif<'a> {
             if !fits(tile.width, grid.width) || !fits(tile.height, grid.height) {
                 return Err(Error::corrupt("heif: grid tiles far larger than the image"));
             }
-            // Every tile must use the same codec and the same coded size.
+            // Every tile must use the same codec and the same coded size
+            // (read without copying the tiles' other properties).
             for t in &grid.tiles {
-                let ti = self.image_item(*t)?;
-                if ti.codec != tile.codec || ti.width != tile.width || ti.height != tile.height {
+                if self.shape(*t)? != (tile.codec, tile.width, tile.height) {
                     return Err(Error::corrupt("heif: grid tiles differ"));
                 }
             }
@@ -362,18 +362,60 @@ impl<'a> Heif<'a> {
         Ok(out)
     }
 
-    pub(crate) fn image_item(&self, id: u32) -> Result<ImageItem> {
+    /// An item's codec and its `ispe` size (0 x 0 without one).
+    fn shape(&self, id: u32) -> Result<(ItemCodec, u32, u32)> {
+        let (codec, w, h, _) = self.tile(id)?;
+        Ok((codec, w, h))
+    }
+
+    /// What decoding one tile needs: its codec, `ispe` size and decoder
+    /// configuration, borrowed (a grid's tiles often share one large
+    /// property; copying it per tile would cost tiles times its size).
+    pub(crate) fn tile(&self, id: u32) -> Result<(ItemCodec, u32, u32, &[u8])> {
+        let codec = self.codec(id)?;
+        let (mut w, mut h, mut config) = (0, 0, &[][..]);
+        for p in self.props_of(id) {
+            match p {
+                Prop::Ispe(pw, ph) => (w, h) = (*pw, *ph),
+                Prop::Config(c) => config = c,
+                _ => {}
+            }
+        }
+        Ok((codec, w, h, config))
+    }
+
+    fn codec(&self, id: u32) -> Result<ItemCodec> {
         let it = self
             .items
             .iter()
             .find(|i| i.id == id)
             .ok_or_else(|| Error::corrupt("heif: unknown item"))?;
-        let codec = match &it.kind {
+        Ok(match &it.kind {
             b"hvc1" => ItemCodec::Hevc,
             b"av01" => ItemCodec::Av1,
             b"grid" => ItemCodec::Grid,
             k => ItemCodec::Other(*k),
-        };
+        })
+    }
+
+    /// The properties associated with an item, in order (an index past
+    /// the list, or 0, names none).
+    fn props_of(&self, id: u32) -> impl Iterator<Item = &Prop> {
+        self.assoc
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, v)| v.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|idx| {
+                usize::from(*idx)
+                    .checked_sub(1)
+                    .and_then(|i| self.props.get(i))
+            })
+    }
+
+    pub(crate) fn image_item(&self, id: u32) -> Result<ImageItem> {
+        let codec = self.codec(id)?;
         let mut item = ImageItem {
             id,
             codec,
@@ -393,19 +435,7 @@ impl<'a> Heif<'a> {
         let mut irot = 0u8;
         let mut imir = None;
         let mut crop0 = None;
-        for idx in self
-            .assoc
-            .iter()
-            .find(|(i, _)| *i == id)
-            .map(|(_, v)| v.as_slice())
-            .unwrap_or(&[])
-        {
-            let Some(p) = usize::from(*idx)
-                .checked_sub(1)
-                .and_then(|i| self.props.get(i))
-            else {
-                continue;
-            };
+        for p in self.props_of(id) {
             match p {
                 Prop::Ispe(w, h) => {
                     item.width = *w;
@@ -612,7 +642,8 @@ fn parse_iloc(body: &[u8], max_items: u32) -> Result<Vec<Location>> {
 
 type Assoc = Vec<(u32, Vec<u16>)>;
 
-fn parse_iprp(body: &[u8], max_items: u32) -> Result<(Vec<Prop>, Assoc)> {
+fn parse_iprp(body: &[u8], limits: &Limits) -> Result<(Vec<Prop>, Assoc)> {
+    let max_items = limits.heif_items;
     let mut props = Vec::new();
     let mut assoc = Vec::new();
     for b in Boxes::new(body) {
@@ -621,7 +652,7 @@ fn parse_iprp(body: &[u8], max_items: u32) -> Result<(Vec<Prop>, Assoc)> {
             b"ipco" => {
                 for p in Boxes::new(b.body) {
                     let p = p?;
-                    props.push(parse_prop(p.kind, p.body)?);
+                    props.push(parse_prop(p.kind, p.body, limits)?);
                     if props.len() > 32_767 {
                         return Err(Error::corrupt("heif: too many properties"));
                     }
@@ -648,6 +679,11 @@ fn parse_iprp(body: &[u8], max_items: u32) -> Result<(Vec<Prop>, Assoc)> {
                         } else {
                             u16::from(r.u8()? & 0x7F)
                         };
+                        // Each mention would be read again for every use
+                        // of the item: a property is named once.
+                        if idx != 0 && list.contains(&idx) {
+                            return Err(Error::corrupt("heif: an item names a property twice"));
+                        }
                         list.push(idx);
                     }
                     assoc.push((id, list));
@@ -659,7 +695,7 @@ fn parse_iprp(body: &[u8], max_items: u32) -> Result<(Vec<Prop>, Assoc)> {
     Ok((props, assoc))
 }
 
-fn parse_prop(kind: [u8; 4], body: &[u8]) -> Result<Prop> {
+fn parse_prop(kind: [u8; 4], body: &[u8], limits: &Limits) -> Result<Prop> {
     Ok(match &kind {
         b"ispe" => {
             let (_, _, rest) = full_box(body)?;
@@ -689,7 +725,11 @@ fn parse_prop(kind: [u8; 4], body: &[u8]) -> Result<Prop> {
                     matrix: r.u16_be()?,
                     full_range: r.u8()? >> 7 == 1,
                 }),
-                b"prof" | b"rICC" => Prop::Colr(ColorInfo::Icc(r.rest().to_vec())),
+                b"prof" | b"rICC" => {
+                    let icc = r.rest();
+                    limits.check_metadata("icc", icc.len())?;
+                    Prop::Colr(ColorInfo::Icc(icc.to_vec()))
+                }
                 _ => Prop::Other,
             }
         }

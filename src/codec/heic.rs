@@ -201,17 +201,12 @@ fn decode_tiles(
     let mut shape: Option<(u32, u32, u8, u8)> = None;
     let mut vui = Vui::DEFAULT;
     for &id in ids {
-        let t = heif.image_item(id)?;
-        if t.codec != ItemCodec::Hevc {
+        let (codec, width, height, config) = heif.tile(id)?;
+        if codec != ItemCodec::Hevc {
             return Err(Error::unsupported("heic item", "a tile is not HEVC"));
         }
-        let config = HvcC::parse(&t.codec_config)?;
-        let this = (
-            t.width,
-            t.height,
-            config.chroma_format,
-            config.bit_depth_luma,
-        );
+        let config = HvcC::parse(config)?;
+        let this = (width, height, config.chroma_format, config.bit_depth_luma);
         match shape {
             None => {
                 if config.bit_depth_luma != config.bit_depth_chroma

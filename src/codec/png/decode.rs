@@ -96,6 +96,7 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
     let mut idat: Vec<u8> = Vec::new();
     let mut idat_done = false;
     let mut color = Color::default();
+    let mut seen_iccp = false;
     let mut orientation = Orientation::Normal;
     let mut ended = false;
 
@@ -185,7 +186,9 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
                 }
                 idat.extend_from_slice(body);
             }
-            b"iCCP" => {
+            // One profile per file; a later chunk is not inflated again.
+            b"iCCP" if !seen_iccp => {
+                seen_iccp = true;
                 if let Some(profile) = parse_iccp(body, limits)? {
                     color.icc = Some(Arc::from(profile));
                 }
