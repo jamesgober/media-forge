@@ -57,12 +57,9 @@ pub(crate) fn master(original: &Original, config: &Config) -> Result<Master> {
         ));
     }
     let p = &original.probe;
-    config.limits.check_memory(estimate_image_memory(
-        p.width,
-        p.height,
-        4,
-        config.image.master_max_edge,
-    ))?;
+    config
+        .limits
+        .check_memory(estimate_image_memory(p, config.image.master_max_edge))?;
     let image = decode(original, config)?;
     let mut frame = upright_srgb16(image, config)?;
     if frame.layout().has_alpha() {

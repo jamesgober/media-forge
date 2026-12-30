@@ -12,6 +12,15 @@
 ## [Unreleased]
 
 ### Changed
+- `estimate_image_memory` takes the probe and counts bit depth and alpha:
+  3.75 bytes a channel for 8-bit pictures and 4.5 for deeper ones at full
+  size, above the peak measured for every decoder, so a job stays under
+  the estimate it is admitted by. `limits.job_memory` defaults to 2 GiB,
+  which holds every format at the 100 MP the default limits accept.
+- Lower decode memory: 16-bit PNG no longer copies its inflated rows (16
+  bytes a pixel for RGBA, from 24), and AVIF and HEIC convert to RGB
+  without a floating-point picture in between (about 10 bytes a pixel
+  for 8-bit AVIF, from 21).
 - ffmpeg and ffprobe runs of video and audio jobs decode no picture over
   `limits.video_width` x `limits.video_height`, use at most 8 decoder
   threads, and x264 one thread a core (at most 32) and SVT-AV1

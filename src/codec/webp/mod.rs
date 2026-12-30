@@ -13,7 +13,7 @@ use image_webp::WebPDecoder;
 use super::{Image, Pixels};
 use crate::error::{Error, Refusal, Result};
 use crate::frame::{Color, Frame, Layout};
-use crate::limits::{Limits, estimate_image_memory};
+use crate::limits::{Limits, decode_memory};
 use crate::metadata::Orientation;
 use crate::metadata::exif::parse_exif;
 use crate::probe::probe_with;
@@ -43,7 +43,7 @@ fn decode_here(data: &[u8], limits: &Limits) -> Result<Image> {
     } else {
         Layout::Rgb
     };
-    let need = estimate_image_memory(w, h, layout.channels() as u32, 0);
+    let need = decode_memory(w, h, layout.channels() as u32);
     limits.check_memory(need)?;
     dec.set_memory_limit(usize::try_from(limits.job_memory).unwrap_or(usize::MAX));
     let mut frame = Frame::<u8>::new(w, h, layout)?;

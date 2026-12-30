@@ -130,7 +130,9 @@ pub struct Limits {
     pub audio_channels: u32,
     /// Highest audio sample rate. Default 192,000 Hz.
     pub audio_sample_rate: u32,
-    /// Memory budget for one job, in bytes. Default 1 GiB.
+    /// Memory budget for one job, in bytes, checked against
+    /// [`estimate_image_memory`]. Default 2 GiB: enough for every format at
+    /// the 100 MP `image_pixels` allows.
     pub job_memory: u64,
     /// Memory one ffmpeg run of a video or audio job may use, in bytes.
     /// A run that goes past it is stopped and the job refused with
@@ -211,7 +213,7 @@ impl Default for Limits {
             audio_duration_ms: 3_600_000,
             audio_channels: 8,
             audio_sample_rate: 192_000,
-            job_memory: 1 << 30,
+            job_memory: 2 << 30,
             ffmpeg_memory: 6 << 30,
             memory_total: 4 << 30,
             queue_jobs: 64,
@@ -417,23 +419,48 @@ fn check_bytes(len: usize, limit: u64) -> Result<()> {
     Ok(())
 }
 
-/// Estimated peak memory, in bytes, for decoding and processing an image of
-/// the given size: the 8-bit decode buffer, the 16-bit linear master (capped
-/// at `master_edge` on the long side) and one output row set per rendition.
+/// Estimated peak memory, in bytes, of an image job on a picture with
+/// these headers: the decode and its conversion to 16-bit sRGB at full
+/// size, then the 16-bit master (capped at `master_edge` on the long side)
+/// and one more master's worth for the encoders.
+///
+/// The full-size part is 3.75 bytes a channel for 8-bit pictures and 4.5
+/// for deeper ones (three channels, four with alpha or CMYK): above the
+/// peak measured for every decoder (at most 3.44 and 4.0, from AVIF and
+/// 16-bit PNG), so a job stays under its estimate.
+///
+/// ```
+/// let probe = media_forge::probe(&media_forge::testdata::jpeg_file(4000, 3000, 1))?;
+/// // 12 MP of 8-bit RGB: 135 MB at full size, plus two 39 MB masters.
+/// let bytes = media_forge::estimate_image_memory(&probe, 2560);
+/// assert_eq!(bytes, 135_000_000 + 2 * 2560 * 1920 * 8);
+/// # Ok::<(), media_forge::Error>(())
+/// ```
 #[must_use]
-pub fn estimate_image_memory(width: u32, height: u32, channels: u32, master_edge: u32) -> u64 {
-    let w = u64::from(width);
-    let h = u64::from(height);
-    let c = u64::from(channels.max(1));
-    let decode = w.saturating_mul(h).saturating_mul(c);
+pub fn estimate_image_memory(probe: &crate::probe::Probe, master_edge: u32) -> u64 {
+    let channels: u64 = if probe.has_alpha || probe.cmyk { 4 } else { 3 };
+    // Quarter bytes a channel.
+    let quarters: u64 = if probe.bit_depth > 8 { 18 } else { 15 };
+    let (w, h) = (u64::from(probe.width), u64::from(probe.height));
+    let full = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(channels * quarters))
+        .map_or(u64::MAX, |q| q / 4);
     let long = w.max(h).max(1);
     let edge = u64::from(master_edge).min(long);
     let mw = w.saturating_mul(edge) / long;
     let mh = h.saturating_mul(edge) / long;
     let master = mw.saturating_mul(mh).saturating_mul(4).saturating_mul(2);
-    // Encoder working sets for the largest rendition are roughly another
-    // master's worth; this is an estimate, labelled as such in the docs.
-    decode.saturating_add(master).saturating_add(master)
+    full.saturating_add(master).saturating_add(master)
+}
+
+/// Bytes for a decoded picture of `width` x `height` at `bytes_per_pixel`:
+/// the check a decoder makes before it allocates.
+#[cfg_attr(not(feature = "images"), allow(dead_code))]
+pub(crate) fn decode_memory(width: u32, height: u32, bytes_per_pixel: u32) -> u64 {
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(u64::from(bytes_per_pixel.max(1)))
 }
 
 #[cfg(test)]
@@ -599,15 +626,28 @@ pub(crate) mod tests {
 
     #[test]
     fn test_memory_estimate_bounded_and_monotonic() {
-        let small = estimate_image_memory(1000, 1000, 3, 4096);
-        let big = estimate_image_memory(8000, 6000, 3, 4096);
+        let at =
+            |w: u16, h: u16| crate::probe::probe(&crate::testdata::jpeg_file(w, h, 1)).unwrap();
+        let small = estimate_image_memory(&at(1000, 1000), 4096);
+        let big = estimate_image_memory(&at(8000, 6000), 4096);
         assert!(big > small);
-        assert!(estimate_image_memory(u32::MAX, u32::MAX, 4, 4096) > 0);
+        // Depth and alpha count: 3.75 bytes a channel at 8 bits, 4.5 above.
+        let mut p = at(1000, 1000);
+        assert_eq!(estimate_image_memory(&p, 0), 11_250_000);
+        p.has_alpha = true;
+        assert_eq!(estimate_image_memory(&p, 0), 15_000_000);
+        p.bit_depth = 16;
+        assert_eq!(estimate_image_memory(&p, 0), 18_000_000);
+        p.width = u32::MAX;
+        p.height = u32::MAX;
+        assert_eq!(estimate_image_memory(&p, 4096), u64::MAX);
+        // The largest picture the default limits take, in every form, fits
+        // the default budget.
         let l = Limits::new();
-        assert!(
-            l.check_memory(estimate_image_memory(8064, 6048, 3, 4096))
-                .is_ok()
-        );
+        let mut p = at(10_000, 10_000);
+        p.has_alpha = true;
+        p.bit_depth = 16;
+        assert!(l.check_memory(estimate_image_memory(&p, 4096)).is_ok());
         assert!(l.check_memory(u64::MAX).is_err());
     }
 

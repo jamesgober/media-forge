@@ -12,7 +12,7 @@ use jxl::api::{
 use super::{Image, Pixels};
 use crate::error::{Error, Refusal, Result};
 use crate::frame::{Color, Frame, Layout};
-use crate::limits::{Limits, estimate_image_memory};
+use crate::limits::{Limits, decode_memory};
 use crate::metadata::Orientation;
 use crate::probe::probe_with;
 use crate::sniff::Format;
@@ -110,11 +110,10 @@ fn decode_here(data: &[u8], limits: &Limits) -> Result<Image> {
         JxlBitDepth::Int { bits_per_sample } => bits_per_sample.clamp(9, 16) as u8,
         JxlBitDepth::Float { .. } => 16,
     };
-    limits.check_memory(estimate_image_memory(
+    limits.check_memory(decode_memory(
         w,
         h,
         layout.channels() as u32 * if deep { 2 } else { 1 },
-        0,
     ))?;
     let format = if deep {
         JxlDataFormat::U16 {

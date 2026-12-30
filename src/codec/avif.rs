@@ -9,7 +9,7 @@ use super::yuv::{Rgb, Yuv};
 use crate::container::heif::{ColorInfo, Heif, ImageItem, ItemCodec};
 use crate::error::{Error, Refusal, Result};
 use crate::frame::{Frame, Layout};
-use crate::limits::{Limits, estimate_image_memory};
+use crate::limits::{Limits, decode_memory};
 use crate::probe::probe_with;
 use crate::sniff::Format;
 
@@ -40,7 +40,7 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
     let item = heif.primary()?;
     limits.check_image_dimensions(item.width, item.height)?;
     let channels = if item.alpha.is_some() { 4 } else { 3 };
-    limits.check_memory(estimate_image_memory(item.width, item.height, channels, 0))?;
+    limits.check_memory(decode_memory(item.width, item.height, channels))?;
 
     let mut rgb = match (item.codec, item.tile_codec) {
         (ItemCodec::Av1, _) => decode_item(&heif, item.id, &item, limits)?,

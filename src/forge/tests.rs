@@ -267,7 +267,7 @@ fn test_memory_admission_runs_jobs_one_at_a_time() {
     let mut c = config();
     c.workers = 4;
     let o = Original::new(&photo(64, 48, 6), &c.limits).unwrap();
-    let estimate = estimate_image_memory(64, 48, 4, c.image.master_max_edge);
+    let estimate = estimate_image_memory(o.probe(), c.image.master_max_edge);
     // Room for one job's estimate only.
     c.limits.memory_total = estimate + estimate / 2;
     c.limits.job_memory = c.limits.memory_total;

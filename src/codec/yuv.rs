@@ -150,9 +150,32 @@ impl Yuv {
     }
 
     /// Convert to RGB (or grey for 4:0:0), 8-bit samples for 8-bit input and
-    /// `u16` holding `bit_depth` bits otherwise.
+    /// `u16` holding `bit_depth` bits otherwise. Each sample is computed and
+    /// stored in the output as it is made: no intermediate image.
     pub(crate) fn to_rgb(&self) -> Result<Rgb> {
         self.validate()?;
+        let gray = self.subsampling == Subsampling::I400;
+        let layout = if gray { Layout::Gray } else { Layout::Rgb };
+        let color = self.color();
+        let (w, h) = (self.width, self.height);
+        if self.bit_depth == 8 {
+            let data = self.convert(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+            Ok(Rgb::U8(
+                Frame::from_vec(w, h, layout, data)?.with_color(color),
+            ))
+        } else {
+            let max = f32::from(((1u32 << self.bit_depth) - 1) as u16);
+            let data = self.convert(|x| (x.clamp(0.0, 1.0) * max).round() as u16);
+            Ok(Rgb::U16(
+                Frame::from_vec(w, h, layout, data)?
+                    .with_bit_depth(self.bit_depth)?
+                    .with_color(color),
+            ))
+        }
+    }
+
+    /// The samples, each normalised to 0..1 and stored through `quantise`.
+    fn convert<T: Copy + Default>(&self, quantise: impl Fn(f32) -> T) -> Vec<T> {
         let (w, h) = (self.width, self.height);
         let max = f32::from(((1u32 << self.bit_depth) - 1) as u16);
         let s = f32::from(1u16 << (self.bit_depth - 8));
@@ -164,86 +187,65 @@ impl Yuv {
         };
         let c_mid = f32::from(1u16 << (self.bit_depth - 1));
         let gray = self.subsampling == Subsampling::I400;
-        let layout = if gray { Layout::Gray } else { Layout::Rgb };
-        let ch = layout.channels();
-        let mut out = vec![0f32; w as usize * h as usize * ch];
+        let ch = if gray { 1 } else { 3 };
+        let mut out = vec![T::default(); w as usize * h as usize * ch];
 
         if gray {
             for (o, &y) in out.iter_mut().zip(&self.y) {
-                *o = (f32::from(y) - y_off) * y_scale;
+                *o = quantise((f32::from(y) - y_off) * y_scale);
             }
-        } else {
-            let (cw, chh) = self.subsampling.chroma_size(w, h);
-            let half_x = cw < w;
-            let half_y = chh < h;
-            let (cx, cy) = match self.position {
-                ChromaPosition::Vertical => (false, true),
-                ChromaPosition::Colocated => (false, false),
-            };
-            let xs = axis(w, cw, half_x, cx);
-            let ys = axis(h, chh, half_y, cy);
-            let coef = coefficients(self.matrix, self.primaries);
-            let cwu = cw as usize;
-            let sample = |plane: &[u16],
-                          (y0, y1, fy): (usize, usize, f32),
-                          (x0, x1, fx): (usize, usize, f32)| {
-                let a = f32::from(plane[y0 * cwu + x0]);
-                let b = f32::from(plane[y0 * cwu + x1]);
-                let c = f32::from(plane[y1 * cwu + x0]);
-                let d = f32::from(plane[y1 * cwu + x1]);
-                let top = a + (b - a) * fx;
-                let bot = c + (d - c) * fx;
-                top + (bot - top) * fy
-            };
-            for (row, &yw) in ys.iter().enumerate() {
-                for (col, &xw) in xs.iter().enumerate() {
-                    let i = row * w as usize + col;
-                    let yy = (f32::from(self.y[i]) - y_off) * y_scale;
-                    let u = sample(&self.u, yw, xw);
-                    let v = sample(&self.v, yw, xw);
-                    let (r, g, b) = match coef {
-                        None => {
-                            // Identity: Y is G, U is B, V is R, all luma-scaled.
-                            let ub = (u - y_off) * y_scale;
-                            let vr = (v - y_off) * y_scale;
-                            (vr, yy, ub)
-                        }
-                        Some((kr, kb)) => {
-                            let cb = (u - c_mid) * c_scale;
-                            let cr = (v - c_mid) * c_scale;
-                            let r = yy + (2.0 - 2.0 * kr) * cr;
-                            let b = yy + (2.0 - 2.0 * kb) * cb;
-                            let g = (yy - kr * r - kb * b) / (1.0 - kr - kb);
-                            (r, g, b)
-                        }
-                    };
-                    out[i * 3] = r;
-                    out[i * 3 + 1] = g;
-                    out[i * 3 + 2] = b;
-                }
+            return out;
+        }
+        let (cw, chh) = self.subsampling.chroma_size(w, h);
+        let half_x = cw < w;
+        let half_y = chh < h;
+        let (cx, cy) = match self.position {
+            ChromaPosition::Vertical => (false, true),
+            ChromaPosition::Colocated => (false, false),
+        };
+        let xs = axis(w, cw, half_x, cx);
+        let ys = axis(h, chh, half_y, cy);
+        let coef = coefficients(self.matrix, self.primaries);
+        let cwu = cw as usize;
+        let sample = |plane: &[u16],
+                      (y0, y1, fy): (usize, usize, f32),
+                      (x0, x1, fx): (usize, usize, f32)| {
+            let a = f32::from(plane[y0 * cwu + x0]);
+            let b = f32::from(plane[y0 * cwu + x1]);
+            let c = f32::from(plane[y1 * cwu + x0]);
+            let d = f32::from(plane[y1 * cwu + x1]);
+            let top = a + (b - a) * fx;
+            let bot = c + (d - c) * fx;
+            top + (bot - top) * fy
+        };
+        for (row, &yw) in ys.iter().enumerate() {
+            for (col, &xw) in xs.iter().enumerate() {
+                let i = row * w as usize + col;
+                let yy = (f32::from(self.y[i]) - y_off) * y_scale;
+                let u = sample(&self.u, yw, xw);
+                let v = sample(&self.v, yw, xw);
+                let (r, g, b) = match coef {
+                    None => {
+                        // Identity: Y is G, U is B, V is R, all luma-scaled.
+                        let ub = (u - y_off) * y_scale;
+                        let vr = (v - y_off) * y_scale;
+                        (vr, yy, ub)
+                    }
+                    Some((kr, kb)) => {
+                        let cb = (u - c_mid) * c_scale;
+                        let cr = (v - c_mid) * c_scale;
+                        let r = yy + (2.0 - 2.0 * kr) * cr;
+                        let b = yy + (2.0 - 2.0 * kb) * cb;
+                        let g = (yy - kr * r - kb * b) / (1.0 - kr - kb);
+                        (r, g, b)
+                    }
+                };
+                out[i * 3] = quantise(r);
+                out[i * 3 + 1] = quantise(g);
+                out[i * 3 + 2] = quantise(b);
             }
         }
-
-        let color = self.color();
-        if self.bit_depth == 8 {
-            let data = out
-                .iter()
-                .map(|&x| (x.clamp(0.0, 1.0) * 255.0).round() as u8)
-                .collect();
-            Ok(Rgb::U8(
-                Frame::from_vec(w, h, layout, data)?.with_color(color),
-            ))
-        } else {
-            let data = out
-                .iter()
-                .map(|&x| (x.clamp(0.0, 1.0) * max).round() as u16)
-                .collect();
-            Ok(Rgb::U16(
-                Frame::from_vec(w, h, layout, data)?
-                    .with_bit_depth(self.bit_depth)?
-                    .with_color(color),
-            ))
-        }
+        out
     }
 }
 

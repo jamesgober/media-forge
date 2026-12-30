@@ -17,7 +17,7 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 use super::{Image, Pixels};
 use crate::error::{Error, Refusal, Result};
 use crate::frame::{Color, Frame, Layout};
-use crate::limits::{Limits, estimate_image_memory};
+use crate::limits::{Limits, decode_memory};
 use crate::probe::probe_with;
 use crate::sniff::Format;
 
@@ -41,11 +41,10 @@ fn decode_here(data: &[u8], limits: &Limits) -> Result<Image> {
     }
     let gray = probe_is_gray(data);
     let layout = if gray { Layout::Gray } else { Layout::Rgb };
-    limits.check_memory(estimate_image_memory(
+    limits.check_memory(decode_memory(
         probe.width,
         probe.height,
         layout.channels() as u32,
-        0,
     ))?;
 
     let edge = limits.image_edge as usize;

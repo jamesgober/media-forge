@@ -18,7 +18,7 @@ use compress_lib::{ErrorKind, zlib};
 use super::super::{Image, Pixels};
 use crate::error::{Error, Refusal, Result};
 use crate::frame::{Cicp, Color, Frame, Layout, Sample};
-use crate::limits::{Limits, estimate_image_memory};
+use crate::limits::{Limits, decode_memory};
 use crate::metadata::Orientation;
 use crate::metadata::exif::parse_exif;
 
@@ -236,11 +236,11 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
     };
     let channels_out = layout.channels() as u32;
     let sample_bytes = if h.bits == 16 { 2 } else { 1 };
-    limits.check_memory(estimate_image_memory(
+    // The inflated rows and the picture made from them, both whole.
+    limits.check_memory(decode_memory(
         h.width,
         h.height,
-        channels_out * sample_bytes,
-        0,
+        2 * channels_out * sample_bytes,
     ))?;
 
     let raw = inflate(&idat, &h)?;
@@ -252,9 +252,9 @@ pub fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
         layout,
     };
     let pixels = if h.bits == 16 {
-        Pixels::U16(conv.run::<u16>(&raw)?.with_color(color))
+        Pixels::U16(conv.run::<u16>(raw)?.with_color(color))
     } else {
-        Pixels::U8(conv.run::<u8>(&raw)?.with_color(color))
+        Pixels::U8(conv.run::<u8>(raw)?.with_color(color))
     };
     Ok(Image {
         pixels,
@@ -489,10 +489,11 @@ struct Converter {
 }
 
 impl Converter {
-    fn run<T: Out>(&self, raw: &[u8]) -> Result<Frame<T>> {
+    /// Unfilter `raw` in place (it is taken, not copied: it is as large
+    /// as the picture) and convert it to a frame.
+    fn run<T: Out>(&self, mut raw: Vec<u8>) -> Result<Frame<T>> {
         let h = &self.header;
         let mut frame = Frame::<T>::new(h.width, h.height, self.layout)?;
-        let mut raw = raw.to_vec();
         let mut samples: Vec<u16> = Vec::new();
         let bpp = h.filter_bpp();
         let mut offset = 0;

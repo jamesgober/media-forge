@@ -468,8 +468,7 @@ impl Forge {
     pub fn submit(&self, job: ImageJob) -> Result<Ticket> {
         let inner = &self.inner;
         let p = job.original.probe();
-        let estimate =
-            estimate_image_memory(p.width, p.height, 4, inner.config.image.master_max_edge);
+        let estimate = estimate_image_memory(p, inner.config.image.master_max_edge);
         inner.config.limits.check_memory(estimate)?;
         let (reply, rx) = mpsc::channel();
         let mut q = lock(&inner.queue);

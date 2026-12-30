@@ -487,7 +487,7 @@ let local: Box<dyn Processor> = Box::new(Forge::new(config)?);  // same calls ei
 
 - No async runtime and no background threads unless the host calls `forge.submit` or starts a `service::Server`.
 - `Forge`, `LocalStore` and `Config` are `Send + Sync`. Jobs share nothing mutable.
-- Every job estimates its memory from the probe before decoding (`estimate_image_memory`); over `limits.job_memory` it is refused, and under `submit` the sum of running jobs stays under the total budget.
+- Every job estimates its memory from the probe before decoding (`estimate_image_memory(&Probe, master_edge)`): 3.75 bytes a channel for 8-bit pictures and 4.5 for deeper ones at full size (three channels, four with alpha or CMYK), above the peak measured for every decoder and the conversion after it, plus two 16-bit masters. Over `limits.job_memory` (default 2 GiB, which holds every format at the 100 MP `image_pixels` allows) it is refused, and under `submit` the sum of running jobs stays under the total budget.
 - Allocation of pixel buffers uses fallible reservation: a size that cannot be allocated is `refused.memory`, not an abort.
 
 ---
