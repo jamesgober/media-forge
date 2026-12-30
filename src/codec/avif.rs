@@ -160,6 +160,8 @@ impl Default for EncodeOptions {
 /// # Ok::<(), media_forge::Error>(())
 /// ```
 pub fn encode(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
+    let frame = frame.at_full_depth();
+    let frame = frame.as_ref();
     if !frame.color().is_srgb() {
         return Err(Error::unsupported(
             "avif colour",

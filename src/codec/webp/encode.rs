@@ -73,6 +73,8 @@ pub fn encode(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
 }
 
 fn encode_here(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
+    let frame = frame.at_full_depth();
+    let frame = frame.as_ref();
     let (w, h) = (frame.width(), frame.height());
     if w > 16383 || h > 16383 {
         return Err(Error::invalid(

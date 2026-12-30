@@ -399,6 +399,46 @@ impl<T: Sample> Frame<T> {
     }
 }
 
+/// `v` of `depth` bits widened to `bits` by repeating its bits (the PNG
+/// rule): the top `depth` bits of the result are `v`, and the largest value
+/// becomes the largest one.
+fn widen(v: u32, depth: u32, bits: u32) -> u32 {
+    let max = (1 << depth) - 1;
+    let mut x = v.min(max) << (bits - depth);
+    let mut filled = depth;
+    while filled < bits {
+        x |= x >> filled;
+        filled *= 2;
+    }
+    x
+}
+
+macro_rules! full_depth {
+    ($t:ty) => {
+        impl Frame<$t> {
+            /// The frame at the full depth of its sample type: samples of a
+            /// smaller `bit_depth` (10 or 12 bits in `u16`) are widened, so
+            /// an encoder that writes every bit of the type keeps the
+            /// brightness. Borrowed when already at full depth.
+            #[must_use]
+            pub fn at_full_depth(&self) -> std::borrow::Cow<'_, Self> {
+                let (depth, bits) = (u32::from(self.bit_depth), u32::from(<$t>::MAX_BITS));
+                if depth >= bits {
+                    return std::borrow::Cow::Borrowed(self);
+                }
+                let mut out = self.clone();
+                for v in &mut out.data {
+                    *v = widen(u32::from(*v), depth, bits) as $t;
+                }
+                out.bit_depth = <$t>::MAX_BITS;
+                std::borrow::Cow::Owned(out)
+            }
+        }
+    };
+}
+full_depth!(u8);
+full_depth!(u16);
+
 impl<T: Sample> Frame<T> {
     /// The frame turned upright for `orientation` (the EXIF transform).
     ///
@@ -543,6 +583,27 @@ mod tests {
     fn test_frame_bit_depth_bounds() {
         let f = Frame::<u16>::new(1, 1, Layout::Gray).unwrap();
         assert_eq!(f.clone().with_bit_depth(10).unwrap().bit_depth(), 10);
+        // Widening repeats the bits: the top bits keep the sample and the
+        // largest value becomes the largest one.
+        assert_eq!(widen(1023, 10, 16), 65535);
+        assert_eq!(widen(512, 10, 16), 0x8020);
+        assert_eq!(widen(0xABC, 12, 16), 0xABCA);
+        assert_eq!(widen(1, 1, 8), 255);
+        assert_eq!(widen(9, 4, 8), 0x99);
+        for v in 0..1024 {
+            assert_eq!(widen(v, 10, 16) >> 6, v);
+        }
+        let ten = Frame::from_vec(1, 1, Layout::Gray, vec![1023u16])
+            .unwrap()
+            .with_bit_depth(10)
+            .unwrap();
+        let full = ten.at_full_depth();
+        assert_eq!((full.as_slice(), full.bit_depth()), (&[65535u16][..], 16));
+        let same = Frame::from_vec(1, 1, Layout::Gray, vec![7u16]).unwrap();
+        assert!(matches!(
+            same.at_full_depth(),
+            std::borrow::Cow::Borrowed(_)
+        ));
         assert!(f.clone().with_bit_depth(17).is_err());
         assert!(f.with_bit_depth(0).is_err());
     }

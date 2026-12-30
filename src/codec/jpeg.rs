@@ -39,6 +39,11 @@ fn decode_here(data: &[u8], limits: &Limits) -> Result<Image> {
         }
         .into());
     }
+    // The decoder fills a picture whose data stops early with grey; a cut
+    // upload is refused instead of published as finished.
+    if !reaches_end_of_image(data) {
+        return Err(Error::truncated("jpeg scan data"));
+    }
     let gray = probe_is_gray(data);
     let layout = if gray { Layout::Gray } else { Layout::Rgb };
     limits.check_memory(decode_memory(
@@ -85,6 +90,52 @@ fn decode_here(data: &[u8], limits: &Limits) -> Result<Image> {
         pixels: Pixels::U8(frame.with_color(color)),
         orientation: probe.orientation,
     })
+}
+
+/// True when the markers, followed through every scan's entropy-coded
+/// data, reach an end-of-image marker (`FF D9`). Bytes after it (another
+/// picture, a maker's trailer) are not read.
+fn reaches_end_of_image(data: &[u8]) -> bool {
+    let mut i = 2;
+    let mut in_scan = false;
+    while i + 1 < data.len() {
+        if in_scan {
+            // Entropy-coded data: FF 00 is a stuffed byte and FF D0..D7 a
+            // restart marker; any other marker ends the scan.
+            match data[i..].iter().position(|&b| b == 0xFF) {
+                Some(k) => i += k,
+                None => return false,
+            }
+            match data.get(i + 1) {
+                Some(0x00 | 0xD0..=0xD7 | 0xFF) => {
+                    i += 1;
+                    continue;
+                }
+                Some(_) => in_scan = false,
+                None => return false,
+            }
+        }
+        if data[i] != 0xFF {
+            return false;
+        }
+        match data[i + 1] {
+            0xFF => i += 1,
+            0xD9 => return true,
+            0x01 | 0xD0..=0xD7 => i += 2,
+            marker => {
+                let Some(len) = data.get(i + 2..i + 4) else {
+                    return false;
+                };
+                let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
+                if len < 2 {
+                    return false;
+                }
+                i += 2 + len;
+                in_scan = marker == 0xDA;
+            }
+        }
+    }
+    false
 }
 
 /// True when the frame header has one component.
@@ -168,6 +219,8 @@ pub fn encode(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
 }
 
 fn encode_here(frame: &Frame<u8>, options: &EncodeOptions) -> Result<Vec<u8>> {
+    let frame = frame.at_full_depth();
+    let frame = frame.as_ref();
     let preset = match options.effort {
         Effort::Fast => Preset::BaselineFastest,
         Effort::Balanced => Preset::ProgressiveBalanced,
@@ -219,6 +272,26 @@ mod tests {
             }
         }
         Frame::from_vec(w, h, Layout::Rgb, data).unwrap()
+    }
+
+    #[test]
+    fn test_the_end_of_image_is_found_through_every_scan() {
+        let full = encode(&gradient(64, 48), &EncodeOptions::default()).unwrap();
+        assert!(reaches_end_of_image(&full));
+        // Bytes after the end (a maker's trailer) are allowed.
+        let mut trailer = full.clone();
+        trailer.extend_from_slice(b"trailer\xFF\x00");
+        assert!(reaches_end_of_image(&trailer));
+        // An end marker inside a segment before the scan does not count.
+        let mut thumb = full[..2].to_vec();
+        thumb.extend_from_slice(&[0xFF, 0xE1, 0, 6, 0xFF, 0xD9, 0, 0]);
+        thumb.extend_from_slice(&full[2..full.len() - 2]);
+        assert!(!reaches_end_of_image(&thumb));
+        for cut in [3, full.len() / 2, full.len() - 1] {
+            assert!(!reaches_end_of_image(&full[..cut]), "cut at {cut}");
+            let e = decode(&full[..cut], &Limits::default()).unwrap_err();
+            assert_eq!(e.code(), "refused.truncated", "cut at {cut}: {e}");
+        }
     }
 
     #[test]

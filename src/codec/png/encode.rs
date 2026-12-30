@@ -10,8 +10,10 @@
 //!    absolute values (none for palettes and depths under 8);
 //! 3. compress with compress-lib at its best level.
 //!
-//! The file holds IHDR, the colour description when it is not sRGB (`cICP`
-//! or `iCCP`), PLTE and tRNS when used, IDAT and IEND. No other metadata.
+//! The file holds IHDR, `sBIT` for a frame of fewer bits than its type
+//! (its samples are widened to the full depth first), the colour
+//! description when it is not sRGB (`cICP` or `iCCP`), PLTE and tRNS when
+//! used, IDAT and IEND. No other metadata.
 
 use std::collections::HashMap;
 
@@ -69,15 +71,26 @@ struct Plan {
 /// # Ok::<(), media_forge::Error>(())
 /// ```
 pub fn encode(pixels: &Pixels, options: &EncodeOptions) -> Result<Vec<u8>> {
+    // A frame of fewer bits than its type (10-bit samples in u16) is
+    // widened, and sBIT records how many of the written bits are real.
+    let depth = match pixels {
+        Pixels::U8(f) => f.bit_depth(),
+        Pixels::U16(f) => f.bit_depth(),
+    };
     let (plan, color) = match pixels {
-        Pixels::U8(f) => (plan_u8(f, options.reduce), f.color()),
+        Pixels::U8(f) => {
+            let f = f.at_full_depth();
+            (plan_u8(&f, options.reduce), f.color().clone())
+        }
         Pixels::U16(f) => {
+            let f = f.at_full_depth();
+            let f = f.as_ref();
             if options.reduce && f.as_slice().iter().all(|&v| v >> 8 == v & 0xFF) {
                 let narrow: Vec<u8> = f.as_slice().iter().map(|&v| (v >> 8) as u8).collect();
                 let f8 = Frame::from_vec(f.width(), f.height(), f.layout(), narrow)?;
-                (plan_u8(&f8, true), f.color())
+                (plan_u8(&f8, true), f.color().clone())
             } else {
-                (plan_u16(f), f.color())
+                (plan_u16(f), f.color().clone())
             }
         }
     };
@@ -92,7 +105,16 @@ pub fn encode(pixels: &Pixels, options: &EncodeOptions) -> Result<Vec<u8>> {
     ihdr.extend_from_slice(&plan.height.to_be_bytes());
     ihdr.extend_from_slice(&[plan.bits, plan.color_type, 0, 0, 0]);
     chunk(&mut out, b"IHDR", &ihdr);
-    write_color(&mut out, color);
+    if depth < plan.bits && plan.color_type != 3 {
+        let n = match plan.color_type {
+            0 => 1,
+            4 => 2,
+            2 => 3,
+            _ => 4,
+        };
+        chunk(&mut out, b"sBIT", &vec![depth; n]);
+    }
+    write_color(&mut out, &color);
     if plan.color_type == 3 {
         let plte: Vec<u8> = plan
             .palette
