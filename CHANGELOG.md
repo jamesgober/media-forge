@@ -17,6 +17,17 @@
   size, above the peak measured for every decoder, so a job stays under
   the estimate it is admitted by. `limits.job_memory` defaults to 2 GiB,
   which holds every format at the 100 MP the default limits accept.
+- A JPEG whose scan data stops before its end-of-image marker is refused
+  as `refused.truncated`, as PNG and WebP already were, instead of
+  decoding with the missing part filled in. Bytes after the marker are
+  still allowed.
+- Encoders widen a frame of fewer bits than its sample type (10 or 12 bit
+  samples in `u16`, as AVIF, HEIC and JPEG XL decode to) before writing:
+  PNG keeps the brightness and records the real depth in `sBIT`.
+  `Frame::at_full_depth` does the same for a host.
+- Two jobs at once on one original both stay in its manifest: a `Forge`
+  reads, merges and writes it under a lock per original. Processes that
+  share a store should leave the manifests to one of them.
 - HEIF and AVIF headers cost about their size to read: an item that names
   a property twice is refused, a profile over `limits.icc_bytes` is
   refused while the headers are read, and grid tiles are checked without

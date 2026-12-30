@@ -10,7 +10,11 @@
 //!   never rewritten. Its bytes are verified on every read.
 //! - A derived file's name is never reused for different bytes: a second write
 //!   of the same bytes is a no-op, of different bytes a [`StoreFailure::Conflict`](crate::StoreFailure::Conflict).
-//! - A manifest is replaced atomically.
+//! - A manifest is replaced atomically. A [`Forge`](crate::Forge) reads,
+//!   merges and writes an original's manifest under a lock of its own, so
+//!   jobs at once in one process all stay recorded; processes that share a
+//!   store each keep their own lock, so one process writes a store's
+//!   manifests (several may read).
 //! - Nothing appears under a final name before it is complete and synced.
 
 mod durable;

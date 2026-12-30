@@ -104,6 +104,7 @@ impl ForgeBuilder {
                 observer: self.observer,
                 workers,
                 queue: Mutex::new(Queue::default()),
+                manifests: std::array::from_fn(|_| Mutex::new(())),
             }),
         })
     }
@@ -143,6 +144,20 @@ struct Inner {
     observer: Option<Arc<dyn Observer>>,
     workers: usize,
     queue: Mutex<Queue>,
+    /// Held around reading, merging and writing one original's manifest,
+    /// so two jobs on it at once both stay recorded. Originals share a lock
+    /// by their key's hash; the time held is one read and one write.
+    manifests: [Mutex<()>; 64],
+}
+
+impl Inner {
+    fn manifest_lock(&self, key: &OriginalKey) -> MutexGuard<'_, ()> {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let h = BuildHasherDefault::<DefaultHasher>::default().hash_one(key);
+        self.manifests[(h % 64) as usize]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Default)]
@@ -387,6 +402,7 @@ impl Forge {
             if !store.has_derived(&r.name)? {
                 store.put_derived(&r.name, &r.bytes)?;
             }
+            let _held = inner.manifest_lock(original.key());
             if let Some(mut m) = self.manifest(original.key())? {
                 let hex = r.recipe.to_hex();
                 for e in m.renditions.iter_mut().filter(|e| e.recipe == hex) {
@@ -498,6 +514,7 @@ impl Forge {
                 }
             }
             let mut m = out.manifest();
+            let _held = inner.manifest_lock(original.key());
             if let Some(old) = self.manifest(original.key())? {
                 // Keep the files of presets this run did not touch.
                 let ran: BTreeSet<&str> = m.renditions.iter().map(|e| e.preset.as_str()).collect();
