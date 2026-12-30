@@ -282,6 +282,24 @@ impl Job {
         (ok != 0).then(|| units(info.total_user_time).saturating_add(units(info.total_kernel_time)))
     }
 
+    /// The most memory any process in the job has committed, in bytes.
+    pub(super) fn peak_process_memory(&self) -> Option<u64> {
+        let mut info = ExtendedLimit::default();
+        // SAFETY: `self.0` is a live job handle; `info` is a
+        // JOBOBJECT_EXTENDED_LIMIT_INFORMATION that outlives the call,
+        // passed with its size; the returned-length pointer may be null.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&raw mut info).cast(),
+                std::mem::size_of::<ExtendedLimit>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then(|| u64::try_from(info.peak_process_memory).unwrap_or(u64::MAX))
+    }
+
     /// End every process in the job now.
     pub(super) fn terminate(&self) {
         // SAFETY: `self.0` is a live job handle. A failure (the job is

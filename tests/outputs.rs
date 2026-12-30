@@ -8,8 +8,22 @@ use std::process::Command;
 
 use media_forge::{Config, OriginalKey, Result};
 
+/// ffmpeg on the PATH; without it the test is skipped, unless
+/// `MEDIA_FORGE_REQUIRE_FFMPEG` is set.
+fn have_ffmpeg() -> bool {
+    let ok = Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        ok || std::env::var_os("MEDIA_FORGE_REQUIRE_FFMPEG").is_none(),
+        "ffmpeg required"
+    );
+    ok
+}
+
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("mf-audit-{name}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("mf-outputs-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -66,6 +80,9 @@ fn names(d: &Path) -> Vec<String> {
 /// under a name the library also writes.
 #[test]
 fn original_survives_when_named_like_an_output_video() {
+    if !have_ffmpeg() {
+        return;
+    }
     let d = scratch("ovw-v");
     let i = d.join("180p.h264.mp4");
     ff(
@@ -87,6 +104,9 @@ fn original_survives_when_named_like_an_output_video() {
 
 #[test]
 fn original_survives_when_named_like_an_output_audio() {
+    if !have_ffmpeg() {
+        return;
+    }
     let d = scratch("ovw-a");
     let i = d.join("audio.aac.m4a");
     ff(&["-f", "lavfi", "-i", "sine=duration=2", "-c:a", "aac"], &i);
@@ -99,6 +119,9 @@ fn original_survives_when_named_like_an_output_audio() {
 /// An input inside `out_dir/cmaf` when a CMAF package is made.
 #[test]
 fn original_survives_inside_the_cmaf_folder() {
+    if !have_ffmpeg() {
+        return;
+    }
     let d = scratch("ovw-c");
     std::fs::create_dir_all(d.join("cmaf")).unwrap();
     let i = d.join("cmaf").join("holiday.mp4");
@@ -123,6 +146,9 @@ fn original_survives_inside_the_cmaf_folder() {
 /// Two jobs for the same file into the same folder at once.
 #[test]
 fn two_jobs_into_one_folder_never_report_a_broken_file() {
+    if !have_ffmpeg() {
+        return;
+    }
     let d = scratch("two");
     let (i, j) = (d.join("a.mp4"), d.join("b.mp4"));
     ff(
@@ -185,6 +211,9 @@ fn two_jobs_into_one_folder_never_report_a_broken_file() {
 /// A failed run leaves nothing under a finished name.
 #[test]
 fn failed_run_leaves_no_finished_names() {
+    if !have_ffmpeg() {
+        return;
+    }
     let d = scratch("fail");
     let i = d.join("a.mp4");
     ff(

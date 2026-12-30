@@ -126,6 +126,11 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
         };
         return output.write_all(&error_reply(&err));
     }
+    // For the probe: the parent, asked before the sandbox forbids asking.
+    #[cfg(unix)]
+    let parent = std::os::unix::process::parent_id();
+    #[cfg(not(unix))]
+    let parent = 0u32;
     let controls = match crate::sys::sandbox_this_process() {
         Ok(c) => c,
         Err(e) => {
@@ -184,7 +189,7 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
         }
         KIND_PROBE => {
             // Test request: try what the sandbox should stop, and report.
-            let detail = probe(&controls);
+            let detail = probe(&controls, parent);
             output.write_all(&error_reply(&Error::Isolation { detail }))
         }
         // Test requests, after the limits and the sandbox are in place, as
@@ -201,7 +206,7 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
 
 /// What a sandboxed worker can still do: open a file, start a process,
 /// start a thread, map executable memory.
-fn probe(controls: &[&str]) -> String {
+fn probe(controls: &[&str], parent: u32) -> String {
     let path = if cfg!(windows) {
         "C:\\Windows\\System32\\kernel32.dll"
     } else if cfg!(target_os = "linux") {
@@ -228,14 +233,32 @@ fn probe(controls: &[&str]) -> String {
     let thread = std::thread::spawn(|| 2 + 2).join().is_ok_and(|v| v == 4);
     let exec = crate::sys::can_map_executable();
     let yes = |b: bool| if b { "allowed" } else { "denied" };
-    format!(
+    let mut report = format!(
         "controls={} open={} spawn={} thread={} exec_memory={}",
         controls.join(","),
         yes(open),
         yes(spawn),
         yes(thread),
         yes(exec)
-    )
+    );
+    // Another process may be neither signalled nor have its limits read
+    // (let alone changed); its own process may.
+    if let (Some((sig, lim)), Some((own_sig, own_lim))) = (
+        crate::sys::can_reach(parent),
+        crate::sys::can_reach(std::process::id()),
+    ) {
+        let _ = std::fmt::Write::write_fmt(
+            &mut report,
+            format_args!(
+                " signal_parent={} parent_limits={} signal_self={} own_limits={}",
+                yes(sig),
+                yes(lim),
+                yes(own_sig),
+                yes(own_lim)
+            ),
+        );
+    }
+    report
 }
 
 /// True when `format` is decoded in a worker under `policy`.

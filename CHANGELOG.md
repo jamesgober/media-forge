@@ -12,6 +12,11 @@
 ## [Unreleased]
 
 ### Changed
+- ffmpeg and ffprobe runs of video and audio jobs decode no picture over
+  `limits.video_width` x `limits.video_height`, use at most 8 decoder
+  threads, and x264 one thread a core (at most 32) and SVT-AV1
+  parallelism level 4: as fast, with memory that does not grow with the
+  machine (an 8K source's AV1 encode takes half what it did).
 - Video and audio jobs, and the service client's media calls, build
   their files in a work folder of their own inside the output folder and
   move them into place when the job is complete; a job that fails leaves
@@ -42,6 +47,9 @@
   seconds (Windows error 10055).
 
 ### Added
+- `limits.ffmpeg_memory` (default 6 GiB): the memory one ffmpeg run of a
+  video or audio job may use. A run past it is stopped and the job
+  refused with `refused.memory`.
 - macOS: isolation workers enter the system's `pure-computation`
   sandbox profile after their resource limits, so a hostile file decoded
   there cannot open files, reach the network or start a process. The

@@ -3,7 +3,9 @@
 //!
 //! Allowed: reading and writing the pipes it already has, memory (without
 //! executable mappings), threads (`clone` with `CLONE_THREAD` only),
-//! futexes, signals for its own panics, clocks and random bytes. Every
+//! futexes, signals for its own panics, clocks and random bytes. Calls
+//! that name a process (`tgkill`, `prlimit64`, `sched_getaffinity`) are
+//! allowed only on the worker itself, and `prlimit64` only to read. Every
 //! other call fails with `EPERM`, so nothing can open a file, a socket or
 //! a process; `execve`, `execveat` and `ptrace` kill the process outright,
 //! as does a call from another architecture's table. `clone3` fails with
@@ -11,6 +13,8 @@
 //! can see.
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
+// Built elsewhere only for the tests of the filter's decisions.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::io;
 
@@ -58,6 +62,9 @@ const ARCH: u32 = 4;
 const fn arg_low(i: u32) -> u32 {
     16 + 8 * i
 }
+const fn arg_high(i: u32) -> u32 {
+    20 + 8 * i
+}
 
 #[cfg(target_arch = "x86_64")]
 mod nr {
@@ -84,19 +91,19 @@ mod nr {
         131, // sigaltstack
         186, // gettid
         202, // futex
-        204, // sched_getaffinity
         228, // clock_gettime
         230, // clock_nanosleep
         231, // exit_group
-        234, // tgkill
         262, // newfstatat
         273, // register the thread's futex list
-        302, // prlimit64
         318, // getrandom
         334, // rseq
     ];
     pub(super) const MMAP: u32 = 9;
     pub(super) const MPROTECT: u32 = 10;
+    pub(super) const TGKILL: u32 = 234;
+    pub(super) const PRLIMIT64: u32 = 302;
+    pub(super) const SCHED_GETAFFINITY: u32 = 204;
     pub(super) const CLONE: u32 = 56;
     pub(super) const CLONE3: u32 = 435;
     pub(super) const KILL: &[u32] = &[59, 322, 101]; // execve, execveat, ptrace
@@ -128,18 +135,18 @@ mod nr {
         132, // sigaltstack
         178, // gettid
         98,  // futex
-        123, // sched_getaffinity
         113, // clock_gettime
         115, // clock_nanosleep
         94,  // exit_group
-        131, // tgkill
         99,  // register the thread's futex list
-        261, // prlimit64
         278, // getrandom
         293, // rseq
     ];
     pub(super) const MMAP: u32 = 222;
     pub(super) const MPROTECT: u32 = 226;
+    pub(super) const TGKILL: u32 = 131;
+    pub(super) const PRLIMIT64: u32 = 261;
+    pub(super) const SCHED_GETAFFINITY: u32 = 123;
     pub(super) const CLONE: u32 = 220;
     pub(super) const CLONE3: u32 = 435;
     pub(super) const KILL: &[u32] = &[221, 281, 117]; // execve, execveat, ptrace
@@ -150,6 +157,8 @@ struct Program {
     code: Vec<SockFilter>,
     /// (instruction, exit, is the true branch) to patch.
     jumps: Vec<(usize, Exit, bool)>,
+    /// The process the filter is for: the only one its calls may name.
+    pid: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +169,12 @@ enum Exit {
     Kill,
     Clone,
     Memory,
+    /// `tgkill`: only to this process's threads.
+    Signal,
+    /// `prlimit64`: only this process's limits, and only to read them.
+    Rlimit,
+    /// `sched_getaffinity`: only this process's.
+    Affinity,
 }
 
 impl Program {
@@ -178,6 +193,31 @@ impl Program {
         self.op(JEQ_K, k);
     }
 
+    /// `if A == k` fall through, `else goto exit`.
+    fn jne(&mut self, k: u32, exit: Exit) {
+        self.jumps.push((self.code.len(), exit, false));
+        self.op(JEQ_K, k);
+    }
+
+    /// `if A == k` allow, else `EPERM`.
+    fn decide(&mut self, k: u32) {
+        self.jumps.push((self.code.len(), Exit::Allow, true));
+        self.jumps.push((self.code.len(), Exit::Eperm, false));
+        self.op(JEQ_K, k);
+    }
+
+    /// `if A == a || A == b` fall through, `else goto exit`.
+    fn either(&mut self, a: u32, b: u32, exit: Exit) {
+        // Equal to `a`: skip the second test.
+        self.code.push(SockFilter {
+            code: JEQ_K,
+            jt: 1,
+            jf: 0,
+            k: a,
+        });
+        self.jne(b, exit);
+    }
+
     fn build(mut self) -> io::Result<Vec<SockFilter>> {
         let mut at = Vec::new();
         // Clone: allowed only for threads.
@@ -192,6 +232,24 @@ impl Program {
         self.jumps.push((self.code.len(), Exit::Eperm, true));
         self.jumps.push((self.code.len(), Exit::Allow, false));
         self.op(JSET_K, PROT_EXEC);
+        // Calls that name a process. Process ids are `pid_t`, a 32-bit
+        // int whose upper half the kernel ignores; 0 names the caller.
+        let pid = self.pid;
+        at.push((Exit::Signal, self.code.len()));
+        self.op(LD_W_ABS, arg_low(0));
+        self.decide(pid);
+        at.push((Exit::Rlimit, self.code.len()));
+        self.op(LD_W_ABS, arg_low(0));
+        self.either(0, pid, Exit::Eperm);
+        // The new limit, a pointer: null in both halves.
+        self.op(LD_W_ABS, arg_low(2));
+        self.jne(0, Exit::Eperm);
+        self.op(LD_W_ABS, arg_high(2));
+        self.decide(0);
+        at.push((Exit::Affinity, self.code.len()));
+        self.op(LD_W_ABS, arg_low(0));
+        self.jeq(0, Exit::Allow);
+        self.decide(pid);
         for (exit, ret) in [
             (Exit::Eperm, RET_ERRNO | EPERM),
             (Exit::Enosys, RET_ERRNO | ENOSYS),
@@ -219,10 +277,12 @@ impl Program {
     }
 }
 
-fn filter() -> io::Result<Vec<SockFilter>> {
+/// The filter for process `pid`.
+fn filter(pid: u32) -> io::Result<Vec<SockFilter>> {
     let mut p = Program {
         code: Vec::new(),
         jumps: Vec::new(),
+        pid,
     };
     p.op(LD_W_ABS, ARCH);
     // Another architecture's table would give the numbers other meanings.
@@ -244,6 +304,9 @@ fn filter() -> io::Result<Vec<SockFilter>> {
     p.jeq(nr::CLONE, Exit::Clone);
     p.jeq(nr::MMAP, Exit::Memory);
     p.jeq(nr::MPROTECT, Exit::Memory);
+    p.jeq(nr::TGKILL, Exit::Signal);
+    p.jeq(nr::PRLIMIT64, Exit::Rlimit);
+    p.jeq(nr::SCHED_GETAFFINITY, Exit::Affinity);
     // Everything else.
     p.op(RET_K, RET_ERRNO | EPERM);
     p.build()
@@ -251,7 +314,7 @@ fn filter() -> io::Result<Vec<SockFilter>> {
 
 /// Install the filter on this thread (threads started later inherit it).
 pub(super) fn install() -> io::Result<()> {
-    let code = filter()?;
+    let code = filter(std::process::id())?;
     let prog = SockFprog {
         len: u16::try_from(code.len()).map_err(|_| io::Error::other("seccomp: too long"))?,
         filter: code.as_ptr(),
@@ -275,7 +338,7 @@ mod tests {
     use super::*;
 
     /// Run the program on one call, as the kernel would.
-    fn run(code: &[SockFilter], arch: u32, n: u32, args: [u32; 6]) -> u32 {
+    fn run(code: &[SockFilter], arch: u32, n: u32, args: [u64; 6]) -> u32 {
         let mut pc = 0usize;
         let mut a = 0u32;
         loop {
@@ -285,7 +348,15 @@ mod tests {
                     a = match i.k {
                         ARCH => arch,
                         NR => n,
-                        k => args[((k - 16) / 8) as usize],
+                        // Each argument is 8 bytes, the low half first.
+                        k => {
+                            let arg = args[((k - 16) / 8) as usize];
+                            if (k - 16) % 8 == 0 {
+                                arg as u32
+                            } else {
+                                (arg >> 32) as u32
+                            }
+                        }
                     };
                     pc += 1;
                 }
@@ -298,9 +369,11 @@ mod tests {
         }
     }
 
+    const PID: u32 = 4242;
+
     #[test]
     fn test_filter_decisions() {
-        let f = filter().unwrap();
+        let f = filter(PID).unwrap();
         let call = |n, args| run(&f, nr::AUDIT_ARCH, n, args);
         for &n in nr::ALLOW {
             assert_eq!(call(n, [0; 6]), RET_ALLOW, "{n}");
@@ -310,7 +383,7 @@ mod tests {
         }
         assert_eq!(call(nr::CLONE3, [0; 6]), RET_ERRNO | ENOSYS);
         assert_eq!(
-            call(nr::CLONE, [CLONE_THREAD | 0xF00, 0, 0, 0, 0, 0]),
+            call(nr::CLONE, [u64::from(CLONE_THREAD | 0xF00), 0, 0, 0, 0, 0]),
             RET_ALLOW
         );
         assert_eq!(call(nr::CLONE, [0x11, 0, 0, 0, 0, 0]), RET_ERRNO | EPERM);
@@ -325,5 +398,60 @@ mod tests {
             }
         }
         assert_eq!(run(&f, 0x4000_0003, 0, [0; 6]), RET_KILL_PROCESS);
+    }
+
+    #[test]
+    fn test_calls_that_name_a_process_name_only_this_one() {
+        let f = filter(PID).unwrap();
+        let call = |n, args| run(&f, nr::AUDIT_ARCH, n, args);
+        let me = u64::from(PID);
+        let other = me + 1;
+        const SIGABRT: u64 = 6;
+        const NOFILE: u64 = 7;
+        let ptr = 0x7fff_0000_1000u64;
+        // A panic's abort signals its own thread.
+        assert_eq!(call(nr::TGKILL, [me, me + 9, SIGABRT, 0, 0, 0]), RET_ALLOW);
+        // The kernel reads a pid_t: the upper half does not change whose.
+        assert_eq!(
+            call(nr::TGKILL, [me | 1 << 32, 1, SIGABRT, 0, 0, 0]),
+            RET_ALLOW
+        );
+        for pid in [other, 0, 1, u64::from(u32::MAX)] {
+            assert_eq!(
+                call(nr::TGKILL, [pid, pid, 15, 0, 0, 0]),
+                RET_ERRNO | EPERM,
+                "{pid}"
+            );
+        }
+        // Reading its own limits, by 0 or by its pid.
+        for pid in [0, me] {
+            assert_eq!(call(nr::PRLIMIT64, [pid, NOFILE, 0, ptr, 0, 0]), RET_ALLOW);
+        }
+        // Another process's, or setting any: a new-limit pointer in either half.
+        assert_eq!(
+            call(nr::PRLIMIT64, [other, NOFILE, 0, ptr, 0, 0]),
+            RET_ERRNO | EPERM
+        );
+        for new in [ptr, 0x1000, 1 << 32] {
+            assert_eq!(
+                call(nr::PRLIMIT64, [0, NOFILE, new, 0, 0, 0]),
+                RET_ERRNO | EPERM,
+                "{new:#x}"
+            );
+        }
+        for pid in [0, me] {
+            assert_eq!(
+                call(nr::SCHED_GETAFFINITY, [pid, 128, ptr, 0, 0, 0]),
+                RET_ALLOW
+            );
+        }
+        assert_eq!(
+            call(nr::SCHED_GETAFFINITY, [other, 128, ptr, 0, 0, 0]),
+            RET_ERRNO | EPERM
+        );
+        // None of them is on the plain list, where any arguments would pass.
+        for n in [nr::TGKILL, nr::PRLIMIT64, nr::SCHED_GETAFFINITY] {
+            assert!(!nr::ALLOW.contains(&n), "{n}");
+        }
     }
 }

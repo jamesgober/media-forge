@@ -23,9 +23,9 @@ on every push.
 
 | | Threat | Defence | Shown by |
 |---|---|---|---|
-| T1 | Decompression bomb: a small file declaring a huge image | Width, height and pixel count read from the headers and checked against `limits` before any decode; a memory estimate checked against the job budget. An AV1 frame may be no larger than its item declares (rav1d refuses it at the frame header), and neither may an HEVC picture (ffmpeg's decoder refuses it with `-max_pixels`), and an AV1 item holds at most four frames, so the bitstream cannot ask for more than the headers that were checked. A grid tile side is at most twice the image's (or 2048 pixels) | `t1_decompression_bombs_are_refused_from_the_headers`: PNG, JPEG, WebP, AVIF and HEIC headers declaring 50,000 x 50,000, and one side past the edge limit, refused within 50 ms; the AVIF module's `test_frames_larger_than_declared_are_refused_before_decoding` and `test_items_with_too_many_frames_are_refused`; the HEIF parser's `test_grid_tiles_larger_than_the_image_are_refused`; the HEIC module's `test_heic_tiles_larger_than_declared_are_refused` |
+| T1 | Decompression bomb: a small file declaring a huge image | Width, height and pixel count read from the headers and checked against `limits` before any decode; a memory estimate checked against the job budget. An AV1 frame may be no larger than its item declares (rav1d refuses it at the frame header), and neither may an HEVC picture (ffmpeg's decoder refuses it with `-max_pixels`), nor any frame of a video or audio input (every ffmpeg and ffprobe input gets `-max_pixels` from `video_width` x `video_height`, so a stream that grows part way is not decoded past the checked size), and an AV1 item holds at most four frames, so the bitstream cannot ask for more than the headers that were checked. A grid tile side is at most twice the image's (or 2048 pixels) | `t1_decompression_bombs_are_refused_from_the_headers`: PNG, JPEG, WebP, AVIF and HEIC headers declaring 50,000 x 50,000, and one side past the edge limit, refused within 50 ms; the AVIF module's `test_frames_larger_than_declared_are_refused_before_decoding` and `test_items_with_too_many_frames_are_refused`; the HEIF parser's `test_grid_tiles_larger_than_the_image_are_refused`; the HEIC module's `test_heic_tiles_larger_than_declared_are_refused`; `tests/media_limits.rs` `frames_larger_than_the_limits_are_never_decoded` (a WebM whose header says 320x180, with frames over the size limits after a second) |
 | T2 | Frame bomb: an animation declaring many frames | Frames counted from the headers; over 10,000 refused; only the first frame is ever decoded | `t2_frame_bombs_are_refused_from_the_headers`: GIF, APNG and animated WebP, with 10,000 frames accepted and 10,001 refused |
-| T3 | Memory exhaustion inside a decoder | ICC (4 MiB) and EXIF (1 MiB) size caps, checked before the block is read or inflated; the job memory budget; isolated decoders run under a memory limit | `t3_oversized_metadata_is_refused` (PNG iCCP and eXIf, WebP ICCP and EXIF, JPEG ICC across APP2 segments); the PNG decoder's `test_iccp_inflation_stops_at_the_limit`; `tests/worker.rs` `test_memory_limit_holds`; fuzzing with an RSS cap |
+| T3 | Memory exhaustion inside a decoder | ICC (4 MiB) and EXIF (1 MiB) size caps, checked before the block is read or inflated; the job memory budget; isolated decoders run under a memory limit; every ffmpeg run of a video or audio job is stopped past `limits.ffmpeg_memory` (refused with `refused.memory`), under a system limit above it | `t3_oversized_metadata_is_refused` (PNG iCCP and eXIf, WebP ICCP and EXIF, JPEG ICC across APP2 segments); the PNG decoder's `test_iccp_inflation_stops_at_the_limit`; `tests/worker.rs` `test_memory_limit_holds`; `tests/media_limits.rs`; fuzzing with an RSS cap |
 | T4 | Memory-safety bug in a decoder | Pure Rust decoders in process; C and heavy-`unsafe` decoders (AV1) in a sandboxed worker process, one per decode; ffmpeg always in its own process | `tests/worker.rs` (`test_worker_crash_fails_only_its_job`, `test_hostile_avif_fails_only_its_job`, `test_sandbox_stops_files_processes_and_executable_memory`); `tests/small_stack.rs`; the `decode` and `media` fuzz targets |
 | T5 | Polyglot files (an image that is also HTML, a ZIP or a PDF) | Formats are sniffed from magic bytes against an allowlist; markup, SVG, PDF and archives are refused; input bytes are never served, every output is encoded from pixels | `t5_polyglots_are_refused_or_neutralised`: markup and documents refused with their codes; a JPEG with HTML or a ZIP appended is accepted and no byte of the tail reaches any output |
 | T6 | Type confusion (a lying extension or MIME type) | The type comes from the bytes only; a declared type that disagrees can be refused | `t6_type_confusion_is_refused` |
@@ -79,12 +79,16 @@ trace of it. Never enable it in a build that takes uploads.
 | CPU time | `RLIMIT_CPU` | job object CPU limit | `RLIMIT_CPU` |
 | Wall time | parent stops the worker | parent stops the worker | parent stops the worker |
 | No new processes | seccomp, no new privileges | job object, one process | the system's `pure-computation` sandbox profile |
-| System calls | seccomp-bpf allowlist | process mitigation policies | `pure-computation` profile: no files, network or IPC |
+| System calls | seccomp-bpf allowlist; calls that name a process (`tgkill`, `prlimit64`, `sched_getaffinity`) only on the worker itself, and `prlimit64` only to read | process mitigation policies | `pure-computation` profile: no files, network or IPC |
 | Files | no file opened (seccomp); no writes (`RLIMIT_FSIZE` 0) | not restricted yet | no file opened (sandbox); no writes (`RLIMIT_FSIZE` 0) |
 | Network | denied by seccomp | not restricted yet | denied by the sandbox |
 
 ffmpeg and ffprobe run in a kill-on-close job object on Windows and in
-their own process group with resource limits on Linux and macOS.
+their own process group with resource limits on Linux and macOS. Every
+run of a video or audio job is held to `limits.ffmpeg_memory`, watched by
+the parent (committed memory on Windows, the resident set on Linux, the
+footprint on macOS) under a hard system limit above it, and its decoders
+to the size limits (`-max_pixels`).
 
 ## Known gaps
 
@@ -92,6 +96,13 @@ their own process group with resource limits on Linux and macOS.
   `pure-computation` through `sandbox_init`, which Apple marks deprecated
   but still ships; a worker that cannot enter it refuses to run. A custom
   profile could narrow it further. Linux is the production platform.
+- **A Linux worker can learn whether a path exists.** The C library's
+  `fstat` is `newfstatat` on newer systems, so the allowlist keeps it;
+  given a path instead of an open file it reports whether the path
+  exists and its metadata. It cannot open, read or change the file.
+- **ffmpeg itself is not sandboxed.** It runs as a separate program under
+  the limits above, with only the `file` protocol, but without seccomp,
+  a sandbox profile or mitigation policies.
 - **Windows workers are not in an AppContainer**, so their file and
   network access is not restricted. The job object and the mitigation
   policies apply.

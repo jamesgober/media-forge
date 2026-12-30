@@ -34,6 +34,35 @@ pub struct Ffmpeg {
     program: PathBuf,
     version: String,
     capabilities: Arc<OnceLock<Capabilities>>,
+    bounds: Option<Bounds>,
+}
+
+/// What every run of a job's ffmpeg is held to (see [`Ffmpeg::bounded`]).
+#[derive(Debug, Clone, Copy)]
+struct Bounds {
+    /// Largest picture a decoder may make, in pixels.
+    pixels: u64,
+    /// Memory a run may use, in bytes.
+    memory: u64,
+}
+
+/// Threads a decoder may use. Frame threads each hold pictures, so an 8K
+/// decode on 32 threads takes 3 GB; past 8 it gets no faster.
+fn decode_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+}
+
+/// The system limit above a run's memory budget: committed memory on
+/// Windows, address space on Linux (which counts thread stacks and other
+/// reserved space the budget does not). macOS takes none; the budget is
+/// watched there and everywhere.
+#[cfg(windows)]
+fn system_memory(budget: u64) -> Option<u64> {
+    Some(budget.saturating_add(256 << 20))
+}
+#[cfg(not(windows))]
+fn system_memory(budget: u64) -> Option<u64> {
+    Some(budget.saturating_mul(2).saturating_add(1 << 30))
 }
 
 /// What an ffmpeg build offers: its encoder and filter names.
@@ -401,7 +430,58 @@ impl Ffmpeg {
             program,
             version,
             capabilities: Arc::default(),
+            bounds: None,
         })
+    }
+
+    /// This ffmpeg with every run held to a job's limits: a decoder makes
+    /// no picture over `video_width` x `video_height` pixels, however
+    /// large a frame part way through the stream says it is, and a run
+    /// that uses more than `ffmpeg_memory` is stopped (the system limit
+    /// sits above it). Applies to ffprobe too.
+    #[must_use]
+    #[cfg_attr(not(feature = "hash"), allow(dead_code))]
+    pub(crate) fn bounded(&self, limits: &crate::limits::Limits) -> Self {
+        Self {
+            bounds: Some(Bounds {
+                pixels: u64::from(limits.video_width) * u64::from(limits.video_height),
+                memory: limits.ffmpeg_memory,
+            }),
+            ..self.clone()
+        }
+    }
+
+    /// `args` with `-max_pixels` and a decoder thread count before every
+    /// input.
+    fn bounded_args<'a>(
+        &self,
+        args: impl IntoIterator<Item = &'a std::ffi::OsString>,
+    ) -> Vec<std::ffi::OsString> {
+        let mut out = Vec::new();
+        for a in args {
+            if let Some(b) = self.bounds
+                && a == "-i"
+            {
+                out.push("-max_pixels".into());
+                out.push(b.pixels.to_string().into());
+                out.push("-threads".into());
+                out.push(decode_threads().to_string().into());
+            }
+            out.push(a.clone());
+        }
+        out
+    }
+
+    /// `given` with the memory limits filled in where it has none.
+    fn bounded_limits(&self, given: &ChildLimits) -> ChildLimits {
+        match self.bounds {
+            Some(b) => ChildLimits {
+                memory: given.memory.or_else(|| system_memory(b.memory)),
+                watch_memory: given.watch_memory.or(Some(b.memory)),
+                ..*given
+            },
+            None => *given,
+        }
     }
 
     /// The encoders and filters this build has, asked once and kept.
@@ -442,6 +522,9 @@ impl Ffmpeg {
     /// allowed, and parse what it says.
     pub fn probe(&self, input: &Path, timeout: Duration) -> Result<Probed> {
         let mut cmd = Command::new(self.ffprobe_program());
+        if let Some(b) = self.bounds {
+            cmd.args(["-max_pixels", &b.pixels.to_string()]);
+        }
         cmd.args([
             "-v",
             "error",
@@ -455,7 +538,11 @@ impl Ffmpeg {
             "default=noprint_wrappers=0",
         ]);
         cmd.arg(file_arg(input));
-        let out = run_process("ffprobe", cmd, &[], 256 * 1024, timeout).map_err(|e| match e {
+        let limits = self.bounded_limits(&ChildLimits::default());
+        let out =
+            run_limited("ffprobe", cmd, &[], 256 * 1024, timeout, &limits).map_err(
+                |e| {
+                    match e {
             Error::Engine { message, .. } if message.starts_with("could not start") => {
                 Error::EngineMissing {
                     engine: "ffprobe",
@@ -464,7 +551,9 @@ impl Ffmpeg {
                 }
             }
             e => e,
-        })?;
+        }
+                },
+            )?;
         Ok(Probed::parse(&String::from_utf8_lossy(&out)))
     }
 
@@ -499,8 +588,9 @@ impl Ffmpeg {
         }
         cmd.args(["-hide_banner", "-nostats", "-loglevel", "error", "-nostdin"]);
         cmd.args(["-progress", "pipe:1"]);
-        cmd.args(args);
+        cmd.args(self.bounded_args(args));
         let mut p = Progress::default();
+        let limits = &self.bounded_limits(limits);
         run_streaming("ffmpeg", cmd, timeout, limits, &mut |line| {
             if p.line(line) {
                 on_progress(p);
@@ -526,8 +616,15 @@ impl Ffmpeg {
     ) -> Result<Vec<u8>> {
         let mut cmd = Command::new(&self.program);
         cmd.args(["-hide_banner", "-nostats", "-nostdin", "-loglevel", "error"]);
-        cmd.args(args);
-        run_limited("ffmpeg", cmd, &[], max_out, timeout, limits)
+        cmd.args(self.bounded_args(args));
+        run_limited(
+            "ffmpeg",
+            cmd,
+            &[],
+            max_out,
+            timeout,
+            &self.bounded_limits(limits),
+        )
     }
 
     /// Run with arguments built by this crate and pass stdout to
@@ -543,8 +640,14 @@ impl Ffmpeg {
     ) -> Result<bool> {
         let mut cmd = Command::new(&self.program);
         cmd.args(["-hide_banner", "-nostats", "-nostdin", "-loglevel", "error"]);
-        cmd.args(args);
-        run_reading("ffmpeg", cmd, timeout, limits, on_chunk)
+        cmd.args(self.bounded_args(args));
+        run_reading(
+            "ffmpeg",
+            cmd,
+            timeout,
+            &self.bounded_limits(limits),
+            on_chunk,
+        )
     }
 
     /// Run with arguments built by this crate, feeding `input` on stdin and
@@ -559,8 +662,10 @@ impl Ffmpeg {
     ) -> Result<Vec<u8>> {
         let mut cmd = Command::new(&self.program);
         cmd.args(["-hide_banner", "-nostats", "-loglevel", "error"]);
-        cmd.args(args);
-        run_process("ffmpeg", cmd, input, max_out, timeout)
+        let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        cmd.args(self.bounded_args(&args));
+        let limits = self.bounded_limits(&ChildLimits::default());
+        run_limited("ffmpeg", cmd, input, max_out, timeout, &limits)
     }
 }
 
@@ -724,10 +829,7 @@ pub(crate) fn run_streaming(
             contained.kill();
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Error::engine(
-                engine,
-                "used more memory than its limit and was stopped",
-            ));
+            return Err(memory_refused(&contained));
         }
         if Instant::now() >= deadline {
             contained.kill();
@@ -736,6 +838,10 @@ pub(crate) fn run_streaming(
             return Err(Error::engine(engine, "timed out and was stopped"));
         }
     };
+    let overrun = contained
+        .memory_overrun()
+        .is_some()
+        .then(|| memory_refused(&contained));
     drop(contained);
     // The last lines written before exit.
     let until = Instant::now() + GRACE;
@@ -744,6 +850,11 @@ pub(crate) fn run_streaming(
     }
     let err = err_rx.recv_timeout(GRACE).unwrap_or_default();
     if !status.success() {
+        // An allocation refused by the system limit after the run went
+        // past its budget.
+        if let Some(e) = overrun {
+            return Err(e);
+        }
         let last = last_lines(&String::from_utf8_lossy(&err));
         return Err(Error::engine(
             engine,
@@ -751,6 +862,12 @@ pub(crate) fn run_streaming(
         ));
     }
     Ok(())
+}
+
+/// A run stopped, or failed, after it went past its memory budget.
+fn memory_refused(contained: &Contained) -> Error {
+    let (needed, budget) = contained.memory_overrun().unwrap_or_default();
+    Error::Refused(crate::error::Refusal::TooMuchMemory { needed, budget })
 }
 
 /// The last few non-empty stderr lines, joined: often the line that
@@ -844,6 +961,10 @@ pub(crate) fn run_reading(
         } else {
             std::thread::sleep(Duration::from_millis(5));
         }
+        if contained.over_memory() {
+            stop(&mut child, &contained);
+            return Err(memory_refused(&contained));
+        }
         if Instant::now() >= deadline {
             stop(&mut child, &contained);
             return Err(Error::engine(engine, "timed out and was stopped"));
@@ -861,9 +982,18 @@ pub(crate) fn run_reading(
             }
         }
     };
+    let overrun = contained
+        .memory_overrun()
+        .is_some()
+        .then(|| memory_refused(&contained));
     drop(contained);
     let err = err_rx.recv_timeout(GRACE).unwrap_or_default();
     if !status.success() {
+        // An allocation refused by the system limit after the run went
+        // past its budget.
+        if let Some(e) = overrun {
+            return Err(e);
+        }
         let last = last_lines(&String::from_utf8_lossy(&err));
         return Err(Error::engine(
             engine,
@@ -974,10 +1104,7 @@ pub(crate) fn run_limited(
             contained.kill();
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Error::engine(
-                engine,
-                "used more memory than its limit and was stopped",
-            ));
+            return Err(memory_refused(&contained));
         }
         if Instant::now() >= deadline {
             contained.kill();
@@ -991,6 +1118,10 @@ pub(crate) fn run_limited(
     // the output is complete once the reader thread runs. On a stalled
     // machine that can take seconds: wait until the run's own time limit,
     // and at least GRACE.
+    let overrun = contained
+        .memory_overrun()
+        .is_some()
+        .then(|| memory_refused(&contained));
     drop(contained);
     let output = match output {
         Some(r) => r,
@@ -1013,6 +1144,11 @@ pub(crate) fn run_limited(
         return Err(Error::engine(engine, "produced more output than expected"));
     }
     if !status.success() {
+        // An allocation refused by the system limit after the run went
+        // past its budget.
+        if let Some(e) = overrun {
+            return Err(e);
+        }
         let last = last_lines(&String::from_utf8_lossy(&err));
         return Err(Error::engine(
             engine,
@@ -1025,6 +1161,66 @@ pub(crate) fn run_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_bounded_ffmpeg_limits_every_input() {
+        let plain = Ffmpeg {
+            program: PathBuf::from("ffmpeg"),
+            version: String::new(),
+            capabilities: Arc::default(),
+            bounds: None,
+        };
+        let args: Vec<std::ffi::OsString> = ["-ss", "1", "-i", "a", "-i", "b", "-y", "c"]
+            .map(Into::into)
+            .to_vec();
+        assert_eq!(plain.bounded_args(&args), args);
+        let none = ChildLimits::default();
+        assert!(plain.bounded_limits(&none).memory.is_none());
+
+        let l = crate::limits::Limits {
+            video_width: 100,
+            video_height: 50,
+            ffmpeg_memory: 1 << 30,
+            ..crate::limits::Limits::default()
+        };
+        let f = plain.bounded(&l);
+        let got: Vec<String> = f
+            .bounded_args(&args)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let t = decode_threads().to_string();
+        let want = [
+            "-ss",
+            "1",
+            "-max_pixels",
+            "5000",
+            "-threads",
+            &t,
+            "-i",
+            "a",
+            "-max_pixels",
+            "5000",
+            "-threads",
+            &t,
+            "-i",
+            "b",
+            "-y",
+            "c",
+        ];
+        assert_eq!(got, want);
+        let c = f.bounded_limits(&none);
+        assert_eq!(c.watch_memory, Some(1 << 30));
+        assert!(c.memory.is_some_and(|m| m > 1 << 30));
+        // A limit the caller set is kept.
+        let own = ChildLimits {
+            memory: Some(7),
+            watch_memory: Some(5),
+            ..ChildLimits::default()
+        };
+        let c = f.bounded_limits(&own);
+        assert_eq!((c.memory, c.watch_memory), (Some(7), Some(5)));
+    }
 
     #[test]
     fn test_capability_lists_parse() {

@@ -92,6 +92,11 @@ impl Default for Options {
     }
 }
 
+/// Threads for x264: one a logical core, at most 32.
+fn x264_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(32))
+}
+
 /// Arguments for one MP4 rendition: first video stream, first audio stream
 /// if any, scaled (the source's rotation is applied by ffmpeg's decoder),
 /// tone-mapped when asked, every metadata and chapter dropped, fast start.
@@ -160,6 +165,11 @@ pub(crate) fn rendition_args(
             }
             push("-crf");
             push(&o.h264_crf.to_string());
+            // x264 starts 1.5 threads a core by default, each holding
+            // frames; one a core, at most 32, is as fast and keeps the
+            // memory the same on any machine.
+            push("-threads");
+            push(&x264_threads().to_string());
         }
         VideoCodec::Av1 => match enc.av1 {
             Some(Av1Encoder::Aom) => {
@@ -184,7 +194,19 @@ pub(crate) fn rendition_args(
                 push(&format!("{}k", r.max_kbps));
             }
             _ => {
-                for s in ["-c:v", "libsvtav1", "-preset", "7", "-pix_fmt", "yuv420p"] {
+                // Parallelism level 4: on a many-core machine as fast as
+                // SVT-AV1's own choice, at under half the memory (its
+                // buffers grow with the level; 1080p takes 1.6 GB, not 3.6).
+                for s in [
+                    "-c:v",
+                    "libsvtav1",
+                    "-preset",
+                    "7",
+                    "-svtav1-params",
+                    "lp=4",
+                    "-pix_fmt",
+                    "yuv420p",
+                ] {
                     push(s);
                 }
                 push("-crf");

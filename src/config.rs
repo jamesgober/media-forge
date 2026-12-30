@@ -701,6 +701,7 @@ impl Config {
             "audio_channels" => l.audio_channels = parse_u32(key, v)?,
             "audio_sample_rate" => l.audio_sample_rate = parse_u32(key, v)?,
             "job_memory" => l.job_memory = parse_size(key, v)?,
+            "ffmpeg_memory" => l.ffmpeg_memory = parse_size(key, v)?,
             "memory_total" => l.memory_total = parse_size(key, v)?,
             "queue_jobs" => l.queue_jobs = parse_u32(key, v)?,
             "image_time_ms" => {
@@ -882,6 +883,7 @@ impl Config {
             ("limits.image_edge", u64::from(l.image_edge)),
             ("limits.video_bytes", l.video_bytes),
             ("limits.job_memory", l.job_memory),
+            ("limits.ffmpeg_memory", l.ffmpeg_memory),
             ("limits.memory_total", l.memory_total),
             ("limits.queue_jobs", u64::from(l.queue_jobs)),
             ("limits.image_time_ms", l.image_time_ms.unwrap_or(1)),

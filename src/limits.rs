@@ -132,6 +132,12 @@ pub struct Limits {
     pub audio_sample_rate: u32,
     /// Memory budget for one job, in bytes. Default 1 GiB.
     pub job_memory: u64,
+    /// Memory one ffmpeg run of a video or audio job may use, in bytes.
+    /// A run that goes past it is stopped and the job refused with
+    /// `refused.memory`. Default 6 GiB: the heaviest run at the default
+    /// 1080p ladder (an 8K source) with half again to spare. A 2160p
+    /// ladder needs about 9 GiB.
+    pub ffmpeg_memory: u64,
     /// Memory budget for all jobs running under `Forge::submit` at once, in
     /// bytes: a job starts only when its estimate fits beside the running
     /// ones. Default 4 GiB.
@@ -206,6 +212,7 @@ impl Default for Limits {
             audio_channels: 8,
             audio_sample_rate: 192_000,
             job_memory: 1 << 30,
+            ffmpeg_memory: 6 << 30,
             memory_total: 4 << 30,
             queue_jobs: 64,
             image_time_ms: None,

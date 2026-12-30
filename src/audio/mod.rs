@@ -197,7 +197,7 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
             reason: "an image has no audio",
         }));
     }
-    let ffmpeg = Ffmpeg::find(config.video.ffmpeg.as_deref())?;
+    let ffmpeg = Ffmpeg::find(config.video.ffmpeg.as_deref())?.bounded(&config.limits);
     let deadline = started + Duration::from_millis(limits.audio_time_ms);
     let key = std::fs::File::open(input)
         .and_then(OriginalKey::of_reader)

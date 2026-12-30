@@ -3,9 +3,13 @@
 //! This is the only place, besides C-engine adapters, where `unsafe` is
 //! allowed. Every block carries a `// SAFETY:` comment.
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    // The filter's decisions are tested on any x86_64 host.
+    all(test, target_arch = "x86_64")
 ))]
 mod seccomp;
 pub(crate) mod simd;
@@ -158,10 +162,12 @@ pub(crate) struct ChildLimits {
     /// Largest file the process may write (Unix only; Windows has no such
     /// limit and the caller checks output sizes itself).
     pub(crate) file_bytes: Option<u64>,
-    /// Physical memory above which the parent stops the child, checked
-    /// while it waits: on macOS, where no address-space limit can be set
-    /// (D-049). Elsewhere the operating-system limit holds and this is not
-    /// read.
+    /// Memory above which the parent stops the child, checked while it
+    /// waits: committed memory on Windows, the peak resident set on Linux,
+    /// the footprint on macOS (where no address-space limit can be set,
+    /// D-049). Set below `memory`, it turns a run that grows too large
+    /// into a clear refusal before the operating-system limit makes an
+    /// allocation fail.
     pub(crate) watch_memory: Option<u64>,
 }
 
@@ -187,8 +193,9 @@ pub(crate) struct Contained {
     job: windows::Job,
     #[cfg(all(unix, target_pointer_width = "64"))]
     group: u32,
-    #[cfg(target_os = "macos")]
     watch_memory: Option<u64>,
+    /// The most memory seen the child use, kept for after it exits.
+    peak: Cell<u64>,
     started: Instant,
     /// The last reading of the child's CPU time (Unix): nanoseconds, when
     /// it was taken, and whether the child had exited by then.
@@ -204,6 +211,7 @@ impl Contained {
         child: &mut std::process::Child,
     ) -> io::Result<Option<std::process::ExitStatus>> {
         self.note_cpu();
+        self.note_memory();
         child.try_wait()
     }
 
@@ -236,18 +244,55 @@ impl Contained {
         }
     }
 
-    /// True when the child uses more memory than `watch_memory` (macOS
-    /// only; elsewhere the operating system enforces the limit).
+    /// True when the child uses more memory than `watch_memory`. Windows,
+    /// Linux, Android and macOS can tell; elsewhere this is always false.
+    /// Only while the child is not yet reaped.
     pub(crate) fn over_memory(&self) -> bool {
+        self.watch_memory.is_some() && {
+            self.note_memory();
+            self.memory_overrun().is_some()
+        }
+    }
+
+    /// The `watch_memory` limit, and the most memory the child was seen
+    /// to use when it went over it: for a run that failed, whether it
+    /// failed for want of memory.
+    pub(crate) fn memory_overrun(&self) -> Option<(u64, u64)> {
+        let limit = self.watch_memory?;
+        // The job object outlives the process, so it can be read now.
+        #[cfg(windows)]
+        self.note_memory();
+        let peak = self.peak_memory()?;
+        (peak > limit).then_some((peak, limit))
+    }
+
+    /// The most memory the child was seen to use, as `watch_memory`
+    /// counts it.
+    pub(crate) fn peak_memory(&self) -> Option<u64> {
+        let peak = self.peak.get();
+        (peak > 0).then_some(peak)
+    }
+
+    /// Read the child's memory use now. Only while it is not yet reaped:
+    /// after that its pid may name another process.
+    fn note_memory(&self) {
+        if self.watch_memory.is_none() {
+            return;
+        }
+        #[cfg(windows)]
+        let now = self.job.peak_process_memory();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let now = unix::peak_resident(self.group);
         #[cfg(target_os = "macos")]
-        {
-            self.watch_memory
-                .is_some_and(|limit| unix::footprint(self.group).is_some_and(|f| f > limit))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        let now = unix::footprint(self.group);
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos"
+        )))]
+        let now: Option<u64> = None;
+        self.peak.set(self.peak.get().max(now.unwrap_or(0)));
     }
 
     /// Stop the child and every process it started.
@@ -283,25 +328,28 @@ pub(crate) fn contain_child(
     {
         Ok(Contained {
             job: windows::contain(child, limits.memory, limits.cpu_ms)?,
+            watch_memory: limits.watch_memory,
+            peak: Cell::new(0),
             started: Instant::now(),
             reading: Cell::new(None),
         })
     }
     #[cfg(all(unix, target_pointer_width = "64"))]
     {
-        let _ = limits;
         Ok(Contained {
             group: child.id(),
-            #[cfg(target_os = "macos")]
             watch_memory: limits.watch_memory,
+            peak: Cell::new(0),
             started: Instant::now(),
             reading: Cell::new(None),
         })
     }
     #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
     {
-        let _ = (child, limits);
+        let _ = child;
         Ok(Contained {
+            watch_memory: limits.watch_memory,
+            peak: Cell::new(0),
             started: Instant::now(),
             reading: Cell::new(None),
         })
@@ -363,6 +411,26 @@ pub(crate) fn sandbox_this_process() -> io::Result<Vec<&'static str>> {
     )))]
     {
         Ok(Vec::new())
+    }
+}
+
+/// Whether this process may signal process `pid` and read its limits
+/// (Linux with the seccomp filter's architectures; elsewhere `None`).
+pub(crate) fn can_reach(pid: u32) -> Option<(bool, bool)> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        Some(unix::can_reach(pid))
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        let _ = pid;
+        None
     }
 }
 

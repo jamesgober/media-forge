@@ -202,7 +202,7 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
         .ok_or(Error::Refused(Refusal::Corrupt {
             reason: "no video track",
         }))?;
-    let ffmpeg = Ffmpeg::find(config.video.ffmpeg.as_deref())?;
+    let ffmpeg = Ffmpeg::find(config.video.ffmpeg.as_deref())?.bounded(&config.limits);
     // ffprobe runs inside the same wall-time limit as the encodes.
     let deadline = started + Duration::from_millis(limits.video_time_ms);
     let probed = ffmpeg.probe(input, deadline.saturating_duration_since(Instant::now()))?;

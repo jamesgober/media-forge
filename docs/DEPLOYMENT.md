@@ -96,9 +96,26 @@ gives the same lists, and `Capabilities::require` names what is missing.
 Every ffmpeg and ffprobe run is contained (a job object on Windows, a
 process group with resource limits on Linux and macOS), has a wall-time
 limit (`limits.video_time_ms`, `limits.audio_time_ms`), and writes only
-into the output folder given. Temporary files are dot-prefixed `.part`
-files in that folder, removed on failure. Plan disk space for the
-renditions plus one rendition's partial file.
+into the output folder given, in a work folder of the job's own that is
+removed when the job ends. Plan disk space for the renditions twice over
+while a job runs.
+
+Each run's decoders make no picture over `limits.video_width` x
+`limits.video_height` pixels, whatever a frame part way through the
+stream says, and use at most 8 threads; x264 uses one thread a core, at
+most 32, and SVT-AV1 parallelism level 4, so a run's memory does not grow
+with the machine. A run may use
+`limits.ffmpeg_memory` (default 6 GiB): past it the job is stopped
+and refused with `refused.memory`. The parent watches committed memory
+on Windows, the resident set on Linux and the footprint on macOS; the
+system holds a hard limit above that (Windows: the budget plus 256 MiB of
+committed memory; Linux: twice the budget plus 1 GiB of address space,
+which also counts reserved space such as thread stacks). The default
+covers the heaviest run measured at the default 1080p ladder (an 8K
+10-bit HEVC source encoded to 1080p, about 3.9 GB) with half again to
+spare. A 2160p
+ladder needs about 9 GiB. Two media jobs at once (`max_media_jobs`) can
+use twice the budget.
 
 ---
 

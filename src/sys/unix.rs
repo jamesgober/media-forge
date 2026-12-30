@@ -80,6 +80,57 @@ pub(super) fn child_cpu(pid: u32) -> Option<(u64, bool)> {
     Some((ticks.saturating_mul(10_000_000), exited))
 }
 
+/// The most physical memory child `pid` (not yet reaped) has held, in
+/// bytes: its peak resident set.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn peak_resident(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
+    let kib: u64 = line
+        .trim_start_matches("VmHWM:")
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib.saturating_mul(1024))
+}
+
+/// Whether this process may signal process `pid` (signal 0, which only
+/// asks) and read its limits: what a sandboxed worker must not do to any
+/// process but itself.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn can_reach(pid: u32) -> (bool, bool) {
+    unsafe extern "C" {
+        fn syscall(n: i64, ...) -> i64;
+    }
+    #[cfg(target_arch = "x86_64")]
+    const TGKILL_PRLIMIT64: (i64, i64) = (234, 302);
+    #[cfg(target_arch = "aarch64")]
+    const TGKILL_PRLIMIT64: (i64, i64) = (131, 261);
+    const RLIMIT_NOFILE: i64 = 7;
+    let pid = i64::from(pid);
+    let mut old = RLimit { cur: 0, max: 0 };
+    // SAFETY: tgkill with signal 0 only checks that the process exists and
+    // may be signalled; it takes integers and sends nothing.
+    let signal = unsafe { syscall(TGKILL_PRLIMIT64.0, pid, pid, 0i64) } == 0;
+    // SAFETY: prlimit64 with a null new limit only reads; `old` is a live
+    // `struct rlimit` the call may write.
+    let limits = unsafe {
+        syscall(
+            TGKILL_PRLIMIT64.1,
+            pid,
+            RLIMIT_NOFILE,
+            std::ptr::null::<RLimit>(),
+            &raw mut old,
+        )
+    } == 0;
+    (signal, limits)
+}
+
 /// True when this process may map executable memory (the probe of the
 /// seccomp filter's W^X rule).
 pub(super) fn can_map_executable() -> bool {
@@ -269,6 +320,12 @@ pub(super) fn prepare(
 ) {
     use std::os::unix::process::CommandExt;
     cmd.process_group(0);
+    // glibc reserves 64 MiB of address space for each thread's arena,
+    // which an address-space limit would count; two arenas are plenty for
+    // ffmpeg.
+    if memory.is_some() && cfg!(target_os = "linux") {
+        cmd.env("MALLOC_ARENA_MAX", "2");
+    }
     let hook = move || -> io::Result<()> {
         set(RLIMIT_CORE, 0)?;
         if let Some(b) = file_bytes {

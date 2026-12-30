@@ -128,6 +128,15 @@ fn test_sandbox_stops_files_processes_and_executable_memory() {
         assert!(report.contains("open=denied"), "{report}");
         assert!(report.contains("spawn=denied"), "{report}");
         assert!(report.contains("exec_memory=denied"), "{report}");
+        // Calls that name a process work only on the worker itself.
+        for want in [
+            "signal_parent=denied",
+            "parent_limits=denied",
+            "signal_self=allowed",
+            "own_limits=allowed",
+        ] {
+            assert!(report.contains(want), "{want}: {report}");
+        }
     }
     if cfg!(target_os = "macos") {
         // The system's pure-computation profile: no files, no processes.
