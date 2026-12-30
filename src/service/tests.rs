@@ -528,11 +528,11 @@ fn test_bad_frame_after_auth_drops_the_connection() {
     let server = serve(forge);
     let mut s = std::net::TcpStream::connect(server.addr().unwrap()).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut c = Conn {
-        stream: Stream::Tcp(s.try_clone().unwrap()),
-        side: Side::Client,
-        session: None,
-    };
+    let mut c = Conn::new(
+        Stream::Tcp(s.try_clone().unwrap()),
+        Side::Client,
+        Duration::from_secs(60),
+    );
     let Message::Hello { public: sn, .. } = c.recv().unwrap() else {
         panic!("hello")
     };
@@ -729,11 +729,7 @@ fn test_service_overhead() {
     let handshake = time(&mut || {
         let s = std::net::TcpStream::connect(addr).unwrap();
         s.set_nodelay(true).unwrap();
-        let mut c = Conn {
-            stream: Stream::Tcp(s),
-            side: Side::Client,
-            session: None,
-        };
+        let mut c = Conn::new(Stream::Tcp(s), Side::Client, Duration::from_secs(60));
         let Message::Hello { public: sn, .. } = c.recv().unwrap() else {
             panic!("hello")
         };

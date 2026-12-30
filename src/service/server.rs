@@ -215,6 +215,7 @@ impl Server {
     }
 }
 
+#[derive(Clone)]
 enum Wake {
     Tcp(SocketAddr),
     #[cfg(unix)]
@@ -261,15 +262,34 @@ impl ServerHandle {
         // Wake the blocking accept. The wake is a connect, which fails
         // while the system has no local port free (a burst of closed
         // connections leaves thousands waiting), so keep trying until the
-        // accept returns.
+        // accept returns, for a while. A server bound to every address
+        // (0.0.0.0 or ::) is woken through loopback: some systems refuse a
+        // connect to the unspecified address.
+        let wake = match &self.wake {
+            Wake::Tcp(a) if a.ip().is_unspecified() => {
+                let ip: std::net::IpAddr = if a.is_ipv4() {
+                    std::net::Ipv4Addr::LOCALHOST.into()
+                } else {
+                    std::net::Ipv6Addr::LOCALHOST.into()
+                };
+                Wake::Tcp(SocketAddr::new(ip, a.port()))
+            }
+            other => other.clone(),
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(10);
         while !t.is_finished() {
-            let woke = match &self.wake {
+            let woke = match &wake {
                 Wake::Tcp(a) => TcpStream::connect_timeout(a, Duration::from_secs(2)).is_ok(),
                 #[cfg(unix)]
                 Wake::Unix(p) => std::os::unix::net::UnixStream::connect(p).is_ok(),
             };
             if woke {
                 break;
+            }
+            if std::time::Instant::now() >= until {
+                // The thread stops at its next connection; it is not
+                // waited for.
+                return Err(Error::service("the server could not be woken to stop"));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -286,11 +306,7 @@ impl Drop for ServerHandle {
 
 fn turn_away(stream: Stream, timeout: Duration) {
     let _ = stream.set_timeout(timeout);
-    let mut c = Conn {
-        stream,
-        side: Side::Server,
-        session: None,
-    };
+    let mut c = Conn::new(stream, Side::Server, timeout);
     let _ = c.send(&Message::Failed {
         code: "busy".into(),
         detail: "connection limit reached".into(),
@@ -308,11 +324,8 @@ fn serve_conn(ctx: &Ctx, stream: Stream) -> Result<()> {
     stream
         .set_timeout(ctx.handshake_timeout)
         .map_err(|e| io("timeout", &e))?;
-    let mut c = Conn {
-        stream,
-        side: Side::Server,
-        session: None,
-    };
+    // One deadline for the whole handshake, not a limit per read.
+    let mut c = Conn::new(stream, Side::Server, ctx.handshake_timeout);
     let exchange = Exchange::new(Side::Server)?;
     let server_public = exchange.public();
     c.send(&Message::Hello {
@@ -336,10 +349,7 @@ fn serve_conn(ctx: &Ctx, stream: Stream) -> Result<()> {
         security(SecurityEvent::AuthFailed { peer });
         return Ok(());
     };
-    c.session = Some(session);
-    c.stream
-        .set_timeout(ctx.idle_timeout)
-        .map_err(|e| io("timeout", &e))?;
+    c.shaken(session, ctx.idle_timeout)?;
     loop {
         let m = match c.recv_or_close() {
             Ok(Some(m)) => m,

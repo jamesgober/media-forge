@@ -28,6 +28,11 @@
 - Two jobs at once on one original both stay in its manifest: a `Forge`
   reads, merges and writes it under a lock per original. Processes that
   share a store should leave the manifests to one of them.
+- Service: `handshake_timeout` is one deadline for the whole handshake,
+  and a client's `connect_timeout` likewise; each read and write gets only
+  the time left. `ServerHandle::stop` returns for a server bound to
+  `0.0.0.0` or `::` (it wakes the server through loopback) and gives up
+  with an error after 10 s instead of trying for ever.
 - HEIF and AVIF headers cost about their size to read: an item that names
   a property twice is refused, a profile over `limits.icc_bytes` is
   refused while the headers are read, and grid tiles are checked without

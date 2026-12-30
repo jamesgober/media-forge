@@ -31,7 +31,7 @@ mod server;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use client::Client;
 pub use protocol::ServiceKey;
@@ -48,6 +48,22 @@ enum Stream {
 }
 
 impl Stream {
+    fn set_read_timeout(&self, d: Duration) -> std::io::Result<()> {
+        match self {
+            Stream::Tcp(s) => s.set_read_timeout(Some(d)),
+            #[cfg(unix)]
+            Stream::Unix(s) => s.set_read_timeout(Some(d)),
+        }
+    }
+
+    fn set_write_timeout(&self, d: Duration) -> std::io::Result<()> {
+        match self {
+            Stream::Tcp(s) => s.set_write_timeout(Some(d)),
+            #[cfg(unix)]
+            Stream::Unix(s) => s.set_write_timeout(Some(d)),
+        }
+    }
+
     fn set_timeout(&self, d: Duration) -> std::io::Result<()> {
         match self {
             Stream::Tcp(s) => {
@@ -109,9 +125,65 @@ struct Conn {
     stream: Stream,
     side: Side,
     session: Option<Session>,
+    /// While set (the handshake), every read and write gets only the time
+    /// left before it: a peer that sends a byte now and then is still
+    /// dropped when the time is up.
+    deadline: Option<Instant>,
 }
 
 impl Conn {
+    /// A connection whose handshake must finish within `limit`.
+    fn new(stream: Stream, side: Side, limit: Duration) -> Self {
+        Conn {
+            stream,
+            side,
+            session: None,
+            deadline: Some(Instant::now() + limit),
+        }
+    }
+
+    /// The handshake is done: each read and write may now take `timeout`.
+    fn shaken(&mut self, session: Session, timeout: Duration) -> Result<()> {
+        self.session = Some(session);
+        self.deadline = None;
+        self.stream
+            .set_timeout(timeout)
+            .map_err(|e| io("timeout", &e))
+    }
+
+    /// Give the next read or write only the time left before the deadline.
+    fn time_left(&self, write: bool) -> Result<()> {
+        let Some(deadline) = self.deadline else {
+            return Ok(());
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::service("handshake took too long"));
+        }
+        let r = if write {
+            self.stream.set_write_timeout(left)
+        } else {
+            self.stream.set_read_timeout(left)
+        };
+        r.map_err(|e| io("timeout", &e))
+    }
+
+    /// Fill `buf`; `Ok(false)` when the peer closed before its first byte.
+    fn read_full(&mut self, buf: &mut [u8]) -> Result<bool> {
+        let mut got = 0;
+        while got < buf.len() {
+            self.time_left(false)?;
+            match self.stream.read(&mut buf[got..]) {
+                Ok(0) if got == 0 => return Ok(false),
+                Ok(0) => return Err(Error::service("connection closed inside a frame")),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(io("receive", &e)),
+            }
+        }
+        Ok(true)
+    }
+
     fn peer_side(&self) -> Side {
         match self.side {
             Side::Client => Side::Server,
@@ -124,6 +196,7 @@ impl Conn {
             Some(s) => s.seal(self.side, m)?,
             None => protocol::plain(m),
         };
+        self.time_left(true)?;
         self.stream.write_all(&frame).map_err(|e| io("send", &e))
     }
 
@@ -131,15 +204,8 @@ impl Conn {
     /// frames.
     fn recv_or_close(&mut self) -> Result<Option<Message>> {
         let mut header = [0u8; 4];
-        let mut got = 0;
-        while got < 4 {
-            match self.stream.read(&mut header[got..]) {
-                Ok(0) if got == 0 => return Ok(None),
-                Ok(0) => return Err(Error::service("connection closed inside a frame")),
-                Ok(n) => got += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(io("receive", &e)),
-            }
+        if !self.read_full(&mut header)? {
+            return Ok(None);
         }
         let max = if self.session.is_some() {
             MAX_FRAME
@@ -148,9 +214,9 @@ impl Conn {
         };
         let n = protocol::body_len(header, max)?;
         let mut body = vec![0u8; n];
-        self.stream
-            .read_exact(&mut body)
-            .map_err(|e| io("receive", &e))?;
+        if n > 0 && !self.read_full(&mut body)? {
+            return Err(Error::service("connection closed inside a frame"));
+        }
         let peer = self.peer_side();
         match &mut self.session {
             Some(s) => s.open(peer, &body).map(Some),

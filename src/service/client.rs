@@ -159,11 +159,7 @@ impl Client {
         stream
             .set_timeout(self.connect_timeout)
             .map_err(|e| io("timeout", &e))?;
-        let mut c = Conn {
-            stream,
-            side: Side::Client,
-            session: None,
-        };
+        let mut c = Conn::new(stream, Side::Client, self.connect_timeout);
         let server_public = match c.recv()? {
             Message::Hello { version, public } if version == VERSION => public,
             Message::Hello { version, .. } => {
@@ -185,10 +181,7 @@ impl Client {
             public: client_public,
             tag: self.key.auth_tag(&server_public, &client_public),
         })?;
-        c.session = Some(exchange.finish(&self.key, &server_public)?);
-        c.stream
-            .set_timeout(self.timeout)
-            .map_err(|e| io("timeout", &e))?;
+        c.shaken(exchange.finish(&self.key, &server_public)?, self.timeout)?;
         Ok(c)
     }
 
