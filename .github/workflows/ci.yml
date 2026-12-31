@@ -59,6 +59,9 @@ jobs:
         run: cargo clippy --all-targets --no-default-features -- -D warnings
       - name: Test (default features)
         run: cargo test
+      # How far a fast-growing child gets past the memory watch, printed.
+      - name: Memory watch overshoot
+        run: cargo test --lib -- ffmpeg::tests::test_memory_watch_overshoot --nocapture
       - name: Test (all features)
         run: cargo test --all-features
       - name: Test (no default features)

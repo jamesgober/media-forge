@@ -122,7 +122,11 @@
 ### Added
 - `limits.ffmpeg_memory` (default 6 GiB): the memory one ffmpeg run of a
   video or audio job may use. A run past it is stopped and the job
-  refused with `refused.memory`.
+  refused with `refused.memory`. A running video or audio job holds it,
+  plus 256 MiB, of `limits.memory_total`; one that does not fit beside the
+  jobs running is `busy`, and image jobs wait for room. With the defaults
+  one media job runs at a time. On Linux such runs are marked first to be
+  ended if the system runs out of memory (`oom_score_adj` 1000).
 - macOS: isolation workers enter the system's `pure-computation`
   sandbox profile after their resource limits, so a hostile file decoded
   there cannot open files, reach the network or start a process. The

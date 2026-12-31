@@ -88,7 +88,9 @@ their own process group with resource limits on Linux and macOS. Every
 run of a video or audio job is held to `limits.ffmpeg_memory`, watched by
 the parent (committed memory on Windows, the resident set on Linux, the
 footprint on macOS) under a hard system limit above it, and its decoders
-to the size limits (`-max_pixels`).
+to the size limits (`-max_pixels`). Each running media job holds its
+share of `limits.memory_total`, so jobs together stay within it. On Linux
+such runs carry `oom_score_adj` 1000.
 
 ## Known gaps
 

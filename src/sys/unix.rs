@@ -20,6 +20,29 @@ unsafe extern "C" {
     fn munmap(addr: *mut u8, len: usize) -> i32;
     fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
     fn geteuid() -> u32;
+    fn open(path: *const std::ffi::c_char, flags: i32, ...) -> i32;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+}
+
+/// Linux: mark the calling process as the first the kernel ends when the
+/// system runs out of memory, ahead of the host that started it. Best
+/// effort; runs between fork and exec, so it allocates nothing.
+fn first_to_end_when_out_of_memory() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    const O_WRONLY: i32 = 1;
+    // SAFETY: open, write and close are async-signal-safe system calls; the
+    // path is a NUL-terminated static string and the buffer a static slice
+    // with its length. A failure leaves the score as it was.
+    unsafe {
+        let fd = open(c"/proc/self/oom_score_adj".as_ptr(), O_WRONLY);
+        if fd >= 0 {
+            let _ = write(fd, b"1000".as_ptr().cast(), 4);
+            let _ = close(fd);
+        }
+    }
 }
 
 /// The effective user id of this process.
@@ -348,10 +371,16 @@ pub(super) fn prepare(
         {
             set(RLIMIT_AS, m)?;
         }
+        // A child with a memory budget goes first if the system runs out,
+        // should its watchers be late.
+        if memory.is_some() {
+            first_to_end_when_out_of_memory();
+        }
         Ok(())
     };
     // SAFETY: the hook runs in the forked child before exec. It only calls
-    // setrlimit (async-signal-safe), allocates nothing and takes no locks;
+    // setrlimit and open/write/close (async-signal-safe), allocates nothing
+    // and takes no locks;
     // the captured values are plain integers copied into the closure.
     unsafe {
         cmd.pre_exec(hook);

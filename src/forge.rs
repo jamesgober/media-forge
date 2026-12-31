@@ -164,6 +164,8 @@ impl Inner {
 struct Queue {
     waiting: VecDeque<Task>,
     running: usize,
+    /// Video and audio jobs running, each holding a share of `memory`.
+    media: usize,
     memory: u64,
 }
 
@@ -477,7 +479,9 @@ impl Forge {
 
     /// Queue a job for the worker threads (`workers`, default one per
     /// logical core). A job starts when a worker is free and its memory
-    /// estimate fits beside the running jobs under `limits.memory_total`;
+    /// estimate fits beside the running jobs under `limits.memory_total`
+    /// (a running video or audio job counts `limits.ffmpeg_memory` and
+    /// 256 MiB, and one that does not fit beside the others is `busy`);
     /// jobs start in the order they came. A job over `limits.job_memory` is
     /// refused at once, and a full queue (`limits.queue_jobs` waiting)
     /// answers [`Error::Busy`] with a retry hint.
@@ -620,6 +624,7 @@ impl VideoJob {
             Some(name) => Some(f.mark(&name)?),
             None => None,
         };
+        let _share = MediaShare::take(&f.inner)?;
         f.observe(|o| o.job_started(JobKind::Video));
         let started = (std::time::Instant::now(), crate::limits::cpu_spent_ns());
         let out = crate::video::run(
@@ -696,6 +701,7 @@ impl AudioJob {
             config.audio.waveform = false;
         }
         config.validate()?;
+        let _share = MediaShare::take(&f.inner)?;
         f.observe(|o| o.job_started(JobKind::Audio));
         let started = (std::time::Instant::now(), crate::limits::cpu_spent_ns());
         let out = crate::audio::process_with(&config, &self.input, out_dir.as_ref());
@@ -708,13 +714,57 @@ fn lock(q: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
     q.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A video or audio job's share of `limits.memory_total`: what one of its
+/// ffmpeg runs may use, and room for the job itself.
+fn media_share(limits: &crate::limits::Limits) -> u64 {
+    limits.ffmpeg_memory.saturating_add(256 << 20)
+}
+
+/// A running video or audio job's share of the memory budget, given back
+/// when the job ends.
+struct MediaShare {
+    inner: Arc<Inner>,
+    share: u64,
+}
+
+impl MediaShare {
+    /// Take a share, or `busy` when it does not fit beside the jobs
+    /// running (a job alone always starts).
+    fn take(inner: &Arc<Inner>) -> Result<Self> {
+        let share = media_share(&inner.config.limits);
+        let mut q = lock(&inner.queue);
+        if (q.running > 0 || q.media > 0)
+            && q.memory.saturating_add(share) > inner.config.limits.memory_total
+        {
+            return Err(Error::Busy {
+                retry_after_ms: 5_000,
+            });
+        }
+        q.media += 1;
+        q.memory = q.memory.saturating_add(share);
+        Ok(Self {
+            inner: Arc::clone(inner),
+            share,
+        })
+    }
+}
+
+impl Drop for MediaShare {
+    fn drop(&mut self) {
+        let mut q = lock(&self.inner.queue);
+        q.media -= 1;
+        q.memory = q.memory.saturating_sub(self.share);
+        dispatch(&self.inner, &mut q);
+    }
+}
+
 /// Start waiting jobs while a worker is free and the head job's estimate
 /// fits (the head always starts when nothing runs, so a job within
 /// `job_memory` can never wait forever).
 fn dispatch(inner: &Arc<Inner>, q: &mut Queue) {
     while q.running < inner.workers {
         let Some(head) = q.waiting.front() else { break };
-        if q.running > 0
+        if (q.running > 0 || q.media > 0)
             && q.memory.saturating_add(head.estimate) > inner.config.limits.memory_total
         {
             break;

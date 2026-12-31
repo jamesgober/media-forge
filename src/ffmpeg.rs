@@ -1749,6 +1749,80 @@ mod tests {
         }
     }
 
+    /// With `MF_TEST_GROW` naming a file: take memory as fast as possible,
+    /// 64 MiB at a time with every page touched, writing after each step
+    /// how much is held and since when, up to 1.5 GiB. A no-op otherwise.
+    /// Steps of 16 MiB: what it held when stopped is known to that.
+    #[test]
+    fn test_memory_grower() {
+        let Some(log) = std::env::var_os("MF_TEST_GROW") else {
+            return;
+        };
+        let start = Instant::now();
+        let mut held: Vec<Vec<u8>> = Vec::new();
+        for step in 1..=96u64 {
+            let mut v = vec![0u8; 16 << 20];
+            for i in (0..v.len()).step_by(4096) {
+                v[i] = 1;
+            }
+            held.push(v);
+            let line = format!("{} {}", step * 16, start.elapsed().as_micros());
+            std::fs::write(&log, line).unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(30));
+        drop(held);
+    }
+
+    /// How far a child that grows by gigabytes a second gets past the
+    /// memory watch before it is stopped, on the run loop ffmpeg runs use.
+    /// Printed for the record; CI runs it with output on every system.
+    #[test]
+    #[allow(clippy::print_stdout)]
+    fn test_memory_watch_overshoot() {
+        let dir = std::env::temp_dir().join(format!("mf-grow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("held");
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "ffmpeg::tests::test_memory_grower",
+            "--test-threads",
+            "1",
+        ])
+        .env("MF_TEST_GROW", &log);
+        let limit: u64 = 256 << 20;
+        let limits = ChildLimits {
+            watch_memory: Some(limit),
+            ..ChildLimits::default()
+        };
+        let e = run_limited(
+            "grower",
+            cmd,
+            &[],
+            1 << 20,
+            Duration::from_secs(60),
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), "refused.memory", "{e}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let mut it = text.split(' ').map(|v| v.parse::<u64>().unwrap());
+        let (held_mib, micros) = (it.next().unwrap(), it.next().unwrap());
+        let rate = held_mib as f64 / 1024.0 / (micros as f64 / 1e6);
+        let over = (held_mib << 20).saturating_sub(limit) >> 20;
+        let seen = match &e {
+            Error::Refused(crate::error::Refusal::TooMuchMemory { needed, .. }) => needed >> 20,
+            _ => 0,
+        };
+        let (os, top, most) = (std::env::consts::OS, held_mib + 16, over + 16);
+        println!(
+            "memory watch on {os}: limit 256 MiB, child held {held_mib} to {top} MiB when \
+             stopped (over by up to {most} MiB, last reading {seen} MiB), growing {rate:.1} GiB/s"
+        );
+        assert!(held_mib < 96 * 16, "the child was never stopped");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn test_time_limit_holds_when_a_child_keeps_the_pipes() {
         let start = Instant::now();

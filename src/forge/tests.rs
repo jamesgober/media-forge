@@ -284,6 +284,35 @@ fn test_memory_admission_runs_jobs_one_at_a_time() {
     }
 }
 
+/// A video or audio job holds `ffmpeg_memory` and 256 MiB of the memory
+/// budget: a second one that does not fit is `busy`, and image jobs wait.
+#[test]
+fn test_media_jobs_hold_a_share_of_the_memory_budget() {
+    let mut c = config();
+    c.workers = 2;
+    c.limits.ffmpeg_memory = 1 << 30;
+    // One share (1.25 GiB) and nothing more.
+    c.limits.memory_total = (1 << 30) + (256 << 20);
+    c.limits.job_memory = 512 << 20;
+    let o = Original::new(&photo(64, 48, 7), &c.limits).unwrap();
+    let forge = Forge::new(c).unwrap();
+    let a = MediaShare::take(&forge.inner).unwrap();
+    let e = MediaShare::take(&forge.inner).err().unwrap();
+    assert_eq!(e.code(), "busy", "{e}");
+    let t = forge.submit(forge.image(&o).preset("card")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(t.try_wait().is_none(), "an image job waits beside it");
+    drop(a);
+    assert!(t.wait().is_ok());
+    // Alone, a share always starts, even over the budget.
+    let mut c = config();
+    c.limits.memory_total = 64 << 20;
+    c.limits.job_memory = 64 << 20;
+    let small = Forge::new(c).unwrap();
+    drop(MediaShare::take(&small.inner).unwrap());
+    assert_eq!(lock(&small.inner.queue).memory, 0);
+}
+
 #[test]
 fn test_video_and_audio_jobs_refuse_unknown_names_first() {
     let mut c = config();

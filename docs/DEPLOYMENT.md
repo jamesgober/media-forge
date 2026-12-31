@@ -114,8 +114,17 @@ which also counts reserved space such as thread stacks). The default
 covers the heaviest run measured at the default 1080p ladder (an 8K
 10-bit HEVC source encoded to 1080p, about 3.9 GB) with half again to
 spare. A 2160p
-ladder needs about 9 GiB. Two media jobs at once (`max_media_jobs`) can
-use twice the budget.
+ladder needs about 9 GiB. A running video or audio job holds
+`limits.ffmpeg_memory` plus 256 MiB of `limits.memory_total`, the budget
+image jobs share; one that does not fit beside the jobs running is
+`busy` (a job alone always starts). With the defaults (4 GiB total, 6 GiB
+a run) one media job runs at a time: raise `limits.memory_total` to the
+memory the jobs may have together before raising `max_media_jobs`. On
+Linux a run is also marked first to be ended if the system runs out of
+memory (`oom_score_adj` 1000), ahead of the host, should the watch be
+late. The watch reads memory every few milliseconds: a test child that
+grows by about 2 GiB a second is stopped within 16 MiB of its limit on
+Windows and Linux.
 
 ---
 

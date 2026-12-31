@@ -521,4 +521,20 @@ mod tests {
             "{text}"
         );
     }
+
+    /// Linux: a child with a memory budget is the first the system ends
+    /// when memory runs out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_bounded_child_goes_first_when_memory_runs_out() {
+        let mut cmd = super::command("/bin/cat");
+        cmd.arg("/proc/self/oom_score_adj");
+        let limits = super::ChildLimits {
+            memory: Some(1 << 30),
+            ..super::ChildLimits::default()
+        };
+        super::prepare_child(&mut cmd, &limits);
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1000");
+    }
 }
