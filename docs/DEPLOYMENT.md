@@ -123,8 +123,9 @@ memory the jobs may have together before raising `max_media_jobs`. On
 Linux a run is also marked first to be ended if the system runs out of
 memory (`oom_score_adj` 1000), ahead of the host, should the watch be
 late. The watch reads memory every few milliseconds: a test child that
-grows by about 2 GiB a second is stopped within 16 MiB of its limit on
-Windows and Linux.
+grows by 2 to 8 GiB a second is stopped within 16 MiB of its limit on
+Windows and Linux and within 32 MiB on macOS
+(`ffmpeg::tests::test_memory_watch_overshoot`, printed in CI).
 
 ---
 
