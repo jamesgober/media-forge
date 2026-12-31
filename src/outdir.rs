@@ -128,16 +128,32 @@ pub(crate) struct WorkDir {
     alive: Option<std::fs::File>,
     /// Held for the job's life; dropped after the work folder is gone.
     lock: Option<Lock>,
+    /// This job made `out`: it is removed again if the job leaves it empty.
+    made_out: bool,
 }
 
 impl WorkDir {
     /// Make `out` if needed and a new work folder in it. `input` is the
     /// job's source; `replace` whether a file of an output's name is
     /// replaced (else the job is refused). Work folders other jobs left in
-    /// `out` when they ended without cleaning up are cleared first.
+    /// `out` when they ended without cleaning up are cleared first. A job
+    /// that made `out` and ends without an output removes it again.
     pub(crate) fn new(out: &Path, input: &Path, replace: bool) -> Result<Self> {
         let input = Input::open(input)?;
+        let made_out = matches!(
+            std::fs::symlink_metadata(out),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
         std::fs::create_dir_all(out).map_err(|e| io("create output folder", &e))?;
+        let made = Self::make(out, input, replace, made_out);
+        if made.is_err() && made_out {
+            // Empty unless someone else has put something there since.
+            let _ = std::fs::remove_dir(out);
+        }
+        made
+    }
+
+    fn make(out: &Path, input: Input, replace: bool, made_out: bool) -> Result<Self> {
         let lock = lock(out)?;
         sweep(out);
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -160,6 +176,7 @@ impl WorkDir {
                         replace,
                         alive,
                         lock: Some(lock),
+                        made_out,
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -292,6 +309,11 @@ impl Drop for WorkDir {
         let _ = std::fs::remove_dir_all(&self.path);
         // The output folder is free once the work folder is gone.
         drop(self.lock.take());
+        if self.made_out {
+            // Fails, as it should, unless the folder is empty: no output
+            // was committed and nobody else has put anything there.
+            let _ = std::fs::remove_dir(&self.out);
+        }
     }
 }
 
@@ -365,6 +387,12 @@ fn lock(out: &Path) -> Result<Lock> {
             .open(&path)
         {
             Ok(f) => f,
+            // The folder was removed by a job that made it and left it
+            // empty: make it again.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(out).map_err(|e| io("create output folder", &e))?;
+                continue;
+            }
             // Windows: the file is being removed by the job before.
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 std::thread::sleep(Duration::from_millis(5));
@@ -594,6 +622,26 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["a.mp4", "poster"]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A job that made the output folder and ends without an output
+    /// removes it again; a folder that was there, or holds an output, stays.
+    #[test]
+    fn test_a_job_without_output_leaves_no_new_folder() {
+        let d = scratch("made");
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let out = d.join("new").join("out");
+        drop(WorkDir::new(&out, &input, true).unwrap());
+        assert!(!out.exists(), "an empty folder was left");
+        assert!(d.join("new").exists(), "only the folder itself goes");
+        std::fs::create_dir_all(&out).unwrap();
+        drop(WorkDir::new(&out, &input, true).unwrap());
+        assert!(out.exists(), "a folder that was there stays");
+        std::fs::remove_dir(&out).unwrap();
+        job(&out, &input, b"new", "new.jpg").unwrap();
+        assert!(out.join("a.mp4").exists());
         std::fs::remove_dir_all(&d).ok();
     }
 
