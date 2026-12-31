@@ -248,8 +248,7 @@ fn run_within(config: &Config, input: &Path, out_dir: &Path) -> Result<AudioOutp
     }
     // Everything is written in a work folder and moved into `out_dir` at
     // the end; no output may replace the input.
-    let work =
-        crate::outdir::WorkDir::new(out_dir, input, Duration::from_millis(limits.audio_time_ms))?;
+    let work = crate::outdir::WorkDir::new(out_dir, input, config.replace_outputs)?;
     let mut finals: Vec<&str> = codecs.iter().map(|c| c.file_name()).collect();
     finals.push("waveform.json");
     work.check(&finals)?;

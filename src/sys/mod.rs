@@ -83,6 +83,13 @@ pub(crate) struct FileId {
     file: u128,
 }
 
+impl FileId {
+    /// Whether the system gave a real id: some file systems answer 0.
+    pub(crate) fn usable(&self) -> bool {
+        self.file != 0
+    }
+}
+
 /// The id of `path`. `follow` false names a symbolic link itself rather
 /// than what it points to (replacing or removing a link leaves its target
 /// alone).

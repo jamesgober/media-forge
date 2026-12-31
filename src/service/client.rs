@@ -38,6 +38,7 @@ pub struct Client {
     timeout: Duration,
     max_idle: usize,
     idle_timeout: Duration,
+    replace_outputs: bool,
     pool: Arc<Pool>,
 }
 
@@ -91,6 +92,7 @@ impl Client {
             timeout: Duration::from_secs(3600),
             max_idle: 8,
             idle_timeout: Duration::from_secs(30),
+            replace_outputs: true,
             pool: Arc::default(),
         }
     }
@@ -115,6 +117,15 @@ impl Client {
     #[must_use]
     pub fn idle_timeout(mut self, d: Duration) -> Self {
         self.idle_timeout = d;
+        self
+    }
+
+    /// Whether a video or audio call replaces a file of an output's name
+    /// in its output folder (default) or is refused, as `replace_outputs`
+    /// in the config.
+    #[must_use]
+    pub fn replace_outputs(mut self, on: bool) -> Self {
+        self.replace_outputs = on;
         self
     }
 
@@ -446,13 +457,15 @@ fn media(
         .len();
     let key = OriginalKey::of_reader(std::fs::File::open(input).map_err(|e| io("open input", &e))?)
         .map_err(|e| io("hash input", &e))?;
+    // Taken before the upload: the folder is the job's, and its input held,
+    // while the server works.
+    let work = crate::outdir::WorkDir::new(out_dir, input, client.replace_outputs)?;
     let mut c = client.start(&header(size), Resend::No)?;
     c.send_data(std::io::BufReader::new(file), size)?;
     let manifest = MediaManifest::from_json(&recv_manifest(&mut c)?)?;
     if manifest.original.key != key {
         return Err(Error::corrupt("service: manifest is for another original"));
     }
-    let work = crate::outdir::WorkDir::new(out_dir, input, std::time::Duration::ZERO)?;
     let mut tops: Vec<String> = Vec::new();
     for f in &manifest.files {
         let top = f.path.split('/').next().unwrap_or_default().to_string();

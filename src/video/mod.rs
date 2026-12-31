@@ -269,8 +269,7 @@ fn run_within(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> Resul
     };
     // Everything is written in a work folder and moved into `out_dir` at
     // the end; no output may replace the input.
-    let work =
-        crate::outdir::WorkDir::new(out_dir, input, Duration::from_millis(limits.video_time_ms))?;
+    let work = crate::outdir::WorkDir::new(out_dir, input, config.replace_outputs)?;
     let mut finals: Vec<String> = plan
         .iter()
         .map(|r| format!("{}p.{}.mp4", r.short_edge, r.codec.name()))

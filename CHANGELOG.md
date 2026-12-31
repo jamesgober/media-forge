@@ -60,9 +60,8 @@
 - Service: an upload has `handshake_timeout` plus its size at 1 MiB/s,
   then it is dropped; a video or audio job takes its slot once its upload
   is in; failed accepts back off up to 1 s; the work folder is created
-  for this user alone (mode 0700 on Unix) and job folders a crash left
-  in it are removed once older than twice `limits.video_time_ms` or a
-  day. The client refuses an image file the server states as over
+  for this user alone (mode 0700 on Unix) and job folders whose jobs
+  ended without cleaning up are removed at start. The client refuses an image file the server states as over
   1 GiB, and reserves memory for a file as its bytes arrive.
 - Service: `handshake_timeout` is one deadline for the whole handshake,
   and a client's `connect_timeout` likewise; each read and write gets only
@@ -87,7 +86,15 @@
   their files in a work folder of their own inside the output folder and
   move them into place when the job is complete; a job that fails leaves
   no finished names. One job at a time writes into a folder: a second
-  gets `busy`.
+  gets `busy`. The input is held open while the job runs. A folder of an
+  output's name is replaced only when everything in it was made there by
+  this library (each such folder carries a `.media-forge` list); a file
+  of an output's name is replaced, or the job refused with the new
+  `replace_outputs` setting off (`Client::replace_outputs` likewise). A
+  job holds a lock in its work folder while it lives, and a later job
+  clears only folders whose lock it can take, putting back an old folder
+  a crash left moved aside. The service clears its job folders the same
+  way, not by age.
 - An image job's time limit counts the CPU time the job uses, on every
   thread and in the isolated decoders and ffmpeg runs it starts, not the
   wall time: a busy machine no longer stops real photos. A job starved of

@@ -2,7 +2,7 @@
 //! no more than the handshake timeout in total, quiet uploads hold no job
 //! slot and are dropped at their minimum rate, a server that states a huge
 //! size cannot exhaust the client, a file other than the manifest names is
-//! refused, the work folder is private and cleared of old jobs, and
+//! refused, the work folder is private and cleared of ended jobs, and
 //! stopping a server returns whatever address it was bound to.
 #![cfg(all(feature = "service", feature = "jpeg"))]
 
@@ -357,37 +357,26 @@ fn a_quiet_upload_is_dropped_at_its_minimum_rate() {
     );
 }
 
-/// Sets a folder's modification time `days` back.
-fn age_folder(dir: &std::path::Path, days: u64) {
-    let then = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
-    #[cfg(windows)]
-    let f = {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS to open a
-        // folder.
-        std::fs::File::options()
-            .access_mode(0x100)
-            .custom_flags(0x0200_0000)
-            .open(dir)
-    };
-    #[cfg(not(windows))]
-    let f = std::fs::File::open(dir);
-    f.unwrap().set_modified(then).unwrap();
-}
-
-/// The work folder is made for this user alone, and job folders a crash
-/// left there are cleared once old; nothing else in it is touched.
+/// The work folder is made for this user alone, and job folders whose
+/// jobs ended without cleaning up (their liveness file can be locked) are
+/// cleared; a running job's folder and anything else in it are left.
 #[test]
-fn the_work_folder_is_private_and_old_jobs_are_cleared() {
+fn the_work_folder_is_private_and_ended_jobs_are_cleared() {
     let d = std::env::temp_dir().join(format!("mf-work-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    let (old, new, other) = (d.join("job-old"), d.join("job-new"), d.join("kept-old"));
-    for f in [&old, &new, &other] {
+    let (ended, live, unknown, other) = (
+        d.join("job-ended"),
+        d.join("job-live"),
+        d.join("job-unknown"),
+        d.join("kept"),
+    );
+    for f in [&ended, &live, &unknown, &other] {
         std::fs::create_dir_all(f).unwrap();
+        std::fs::write(f.join("input"), b"x").unwrap();
     }
-    std::fs::write(old.join("input"), b"x").unwrap();
-    age_folder(&old, 3);
-    age_folder(&other, 3);
+    std::fs::write(ended.join(".mf-alive"), b"").unwrap();
+    let held = std::fs::File::create(live.join(".mf-alive")).unwrap();
+    held.try_lock().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -398,8 +387,12 @@ fn the_work_folder_is_private_and_old_jobs_are_cleared() {
         .work_dir(&d)
         .spawn()
         .unwrap();
-    assert!(!old.exists(), "an old job folder is cleared");
-    assert!(new.exists(), "a recent one may be a running job");
+    assert!(!ended.exists(), "an ended job's folder is cleared");
+    assert!(
+        live.join("input").exists(),
+        "a running job's folder is left"
+    );
+    assert!(unknown.exists(), "a folder without a liveness file is left");
     assert!(other.exists(), "only job folders are cleared");
     #[cfg(unix)]
     {
@@ -408,6 +401,7 @@ fn the_work_folder_is_private_and_old_jobs_are_cleared() {
         assert_eq!(mode & 0o777, 0o700, "{mode:o}");
     }
     h.stop().unwrap();
+    drop(held);
     std::fs::remove_dir_all(&d).ok();
 }
 

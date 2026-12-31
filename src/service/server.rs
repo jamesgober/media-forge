@@ -545,8 +545,11 @@ fn media(
         name.push_str(&format!("{b:02x}"));
     }
     let dir = ctx.work_dir.join(name);
-    std::fs::create_dir_all(&dir).map_err(|e| io("create job folder", &e))?;
-    let _cleanup = Cleanup(dir.clone());
+    std::fs::create_dir(&dir).map_err(|e| io("create job folder", &e))?;
+    let _cleanup = Cleanup {
+        alive: crate::outdir::hold_alive(&dir).map_err(|e| io("lock job folder", &e))?,
+        dir: dir.clone(),
+    };
     let input = dir.join("input");
     let out = dir.join("out");
     c.send(&Message::Ready)?;
@@ -586,9 +589,9 @@ fn media(
 
 /// Make the work folder ready before serving: created private to this user
 /// (on Unix, mode 0700, and refused when another user owns it, since the
-/// default is a fixed name in a shared temp folder), and job folders a
-/// crash left there removed once they are older than twice the video time
-/// limit, or a day.
+/// default is a fixed name in a shared temp folder), and job folders
+/// whose jobs ended without cleaning up (their liveness file can be locked)
+/// removed; where files cannot be locked they are left.
 fn prepare_work_dir(ctx: &Ctx) -> Result<()> {
     let dir = &ctx.work_dir;
     #[cfg(all(unix, target_pointer_width = "64"))]
@@ -613,18 +616,17 @@ fn prepare_work_dir(ctx: &Ctx) -> Result<()> {
     }
     #[cfg(not(all(unix, target_pointer_width = "64")))]
     std::fs::create_dir_all(dir).map_err(|e| io("create work folder", &e))?;
-    let limit = ctx.forge.config().limits.video_time_ms;
-    let stale = Duration::from_millis(limit.saturating_mul(2)).max(Duration::from_secs(86_400));
     let entries = std::fs::read_dir(dir).map_err(|e| io("read work folder", &e))?;
     for e in entries.flatten() {
-        let old = e
-            .metadata()
-            .ok()
-            .filter(std::fs::Metadata::is_dir)
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > stale);
-        if old && e.file_name().to_string_lossy().starts_with("job-") {
+        if !e.file_name().to_string_lossy().starts_with("job-")
+            || !e.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        // A job holds its folder's liveness file locked while it runs, in
+        // this server or another sharing the folder.
+        if let crate::outdir::Left::Dead(held) = crate::outdir::left(&e.path()) {
+            drop(held);
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -662,11 +664,16 @@ impl Drop for Slot<'_> {
     }
 }
 
-/// Removes a job folder this server made.
-struct Cleanup(PathBuf);
+/// A job folder this server made, held locked while the job runs and
+/// removed when it ends.
+struct Cleanup {
+    dir: PathBuf,
+    alive: Option<std::fs::File>,
+}
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(self.alive.take());
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

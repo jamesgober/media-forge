@@ -50,6 +50,11 @@ pub struct Config {
     pub worker_program: Option<PathBuf>,
     /// Worker threads for `Forge::submit`; 0 means one per logical core.
     pub workers: usize,
+    /// Whether a video or audio job replaces a file of an output's name in
+    /// its output folder (default) or is refused. A folder of an output's
+    /// name is replaced only when everything in it was made there by this
+    /// library, either way.
+    pub replace_outputs: bool,
     /// Named presets.
     pub presets: BTreeMap<String, Preset>,
 }
@@ -396,6 +401,7 @@ impl Default for Config {
             isolation: Isolation::CEngines,
             worker_program: None,
             workers: 0,
+            replace_outputs: true,
             presets,
         }
     }
@@ -649,6 +655,7 @@ impl Config {
                 };
             }
             "workers" => self.workers = parse_usize(key, v)?,
+            "replace_outputs" => self.replace_outputs = parse_bool(key, v)?,
             _ => {
                 if let Some(field) = key.strip_prefix("limits.") {
                     return self.set_limit(key, field, v);
