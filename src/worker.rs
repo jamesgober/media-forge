@@ -92,7 +92,9 @@ pub fn run_if_worker() {
 
 /// Serve one request from stdin to stdout. Returns the exit code: 0 when a
 /// reply (a frame or an error) was written, 2 when the request itself was
-/// unreadable.
+/// unreadable. Only for a worker process: it first closes every file,
+/// socket or handle the process inherited but its standard streams, then
+/// limits and sandboxes the process.
 pub fn main() -> i32 {
     warn_test_hooks();
     let mut input = io::stdin().lock();
@@ -115,6 +117,14 @@ fn os_limits(limits: &Limits) -> (u64, u64) {
 }
 
 fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+    // Nothing the parent left open but the pipes: a file or socket handed
+    // down could otherwise be read and written past the sandbox.
+    if let Err(e) = crate::sys::close_inherited() {
+        let err = Error::Isolation {
+            detail: format!("the worker could not close what it inherited: {e}"),
+        };
+        return output.write_all(&error_reply(&err));
+    }
     let mut header = [0u8; HEADER];
     input.read_exact(&mut header)?;
     let (kind, format, limits) = parse_header(&header)?;
@@ -188,7 +198,18 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
         }
         KIND_PROBE => {
             // Test request: try what the sandbox should stop, and report.
-            let detail = probe(&controls, parent);
+            let mut d = [0u8; 8];
+            input.read_exact(&mut d)?;
+            let mut detail = probe(&controls, parent);
+            let d = u64::from_le_bytes(d);
+            if d != u64::MAX {
+                let got = crate::sys::read_descriptor(d).is_some_and(|b| !b.is_empty());
+                detail.push_str(if got {
+                    " inherited=allowed"
+                } else {
+                    " inherited=denied"
+                });
+            }
             output.write_all(&error_reply(&Error::Isolation { detail }))
         }
         // Test requests, after the limits and the sandbox are in place, as
@@ -768,7 +789,20 @@ pub fn allocate_in_worker(program: &Path, bytes: u64, limits: &Limits) -> Result
 /// `controls=... open=... spawn=... thread=... exec_memory=...`.
 #[doc(hidden)]
 pub fn probe_worker(program: &Path, limits: &Limits) -> Result<String> {
-    let request = header(KIND_PROBE, Format::Png, limits);
+    probe_worker_with(program, limits, None)
+}
+
+/// [`probe_worker`], also asking whether the worker can read the host's
+/// open descriptor (Unix) or handle (Windows) `inherited`: adds
+/// `inherited=allowed` or `inherited=denied`.
+#[doc(hidden)]
+pub fn probe_worker_with(
+    program: &Path,
+    limits: &Limits,
+    inherited: Option<u64>,
+) -> Result<String> {
+    let mut request = header(KIND_PROBE, Format::Png, limits);
+    request.extend_from_slice(&inherited.unwrap_or(u64::MAX).to_le_bytes());
     let reply = exchange(program, &request, limits)?;
     match parse_reply(&reply, &Limits::default()) {
         Err(Error::Isolation { detail }) => Ok(detail),
@@ -777,6 +811,16 @@ pub fn probe_worker(program: &Path, limits: &Limits) -> Result<String> {
             detail: "probe: unexpected image".into(),
         }),
     }
+}
+
+/// Let workers started from now on inherit `file`, as a careless host
+/// might; returns the descriptor or handle value to pass to
+/// [`probe_worker_with`] (tests of what a worker inherits; `test-hooks`
+/// only).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn share_with_children(file: &std::fs::File) -> io::Result<u64> {
+    crate::sys::make_inheritable(file)
 }
 
 /// Ask a worker to crash: it aborts after limiting and sandboxing itself.

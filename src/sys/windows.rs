@@ -45,6 +45,177 @@ unsafe extern "system" {
         len: u32,
         written: *mut u32,
     ) -> i32;
+    fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32;
+    fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    fn GetStdHandle(which: u32) -> *mut c_void;
+    fn GetFileType(file: *mut c_void) -> u32;
+    fn ReadFile(
+        file: *mut c_void,
+        buf: *mut c_void,
+        len: u32,
+        read: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process: *mut c_void,
+        class: u32,
+        info: *mut c_void,
+        len: u32,
+        written: *mut u32,
+    ) -> i32;
+}
+
+const HANDLE_FLAG_INHERIT: u32 = 1;
+const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 2;
+
+/// `PROCESS_HANDLE_TABLE_ENTRY_INFO`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HandleEntry {
+    value: usize,
+    handle_count: usize,
+    pointer_count: usize,
+    access: u32,
+    type_index: u32,
+    attributes: u32,
+    reserved: u32,
+}
+
+/// The values of every handle this process holds (`ProcessHandleInformation`,
+/// Windows 8 and later). Reading the table uses none of them, so it is safe
+/// under the strict handle check.
+fn own_handles() -> io::Result<Vec<usize>> {
+    const PROCESS_HANDLE_INFORMATION: u32 = 51;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    let header = 2 * size_of::<usize>();
+    let mut words: Vec<u64> = vec![0; 512];
+    loop {
+        let len = u32::try_from(words.len() * 8).unwrap_or(u32::MAX);
+        let mut written = 0u32;
+        // SAFETY: the buffer is valid and writable for `len` bytes and
+        // aligned for the snapshot's fields; `written` is a valid out value.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                GetCurrentProcess(),
+                PROCESS_HANDLE_INFORMATION,
+                words.as_mut_ptr().cast(),
+                len,
+                &raw mut written,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let want = (written as usize).max(words.len() * 16) / 8 + 64;
+            if want > (64 << 20) / 8 {
+                return Err(io::Error::other("handle table too large"));
+            }
+            words.resize(want, 0);
+            continue;
+        }
+        if status < 0 {
+            return Err(io::Error::other(format!(
+                "handle table: status {status:#x}"
+            )));
+        }
+        let bytes = words.len() * 8;
+        let count = words[0] as usize;
+        let entry = size_of::<HandleEntry>();
+        if header + count.saturating_mul(entry) > bytes {
+            return Err(io::Error::other("handle table: short reply"));
+        }
+        let base = words.as_ptr().cast::<u8>();
+        return Ok((0..count)
+            .map(|i| {
+                // SAFETY: entry `i` lies within the buffer (checked above);
+                // read_unaligned makes no alignment assumption.
+                unsafe {
+                    base.add(header + i * entry)
+                        .cast::<HandleEntry>()
+                        .read_unaligned()
+                        .value
+                }
+            })
+            .collect());
+    }
+}
+
+/// Close every inheritable handle but the standard streams: what a worker
+/// was handed by its parent beyond its pipes.
+pub(super) fn close_inherited() -> io::Result<()> {
+    const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+    // SAFETY: GetStdHandle takes a constant and returns a handle value (or
+    // null); nothing is dereferenced.
+    let keep: Vec<usize> = STD_HANDLES
+        .iter()
+        .map(|&w| unsafe { GetStdHandle(w) } as usize)
+        .collect();
+    for value in own_handles()? {
+        if keep.contains(&value) {
+            continue;
+        }
+        let handle = value as *mut c_void;
+        let mut flags = 0u32;
+        // SAFETY: `handle` was in this process's handle table a moment ago
+        // and nothing in this single-threaded start closes handles; the
+        // flags are written to a valid out value.
+        let known = unsafe { GetHandleInformation(handle, &raw mut flags) } != 0;
+        if known && flags & HANDLE_FLAG_INHERIT != 0 && flags & HANDLE_FLAG_PROTECT_FROM_CLOSE == 0
+        {
+            // SAFETY: an inheritable handle that is not a standard stream:
+            // one the parent passed down, which nothing here uses.
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Up to 16 bytes read from handle `value` when it is an open disk file in
+/// this process, else `None` (the probe of what a worker inherited). The
+/// handle table is checked first: under the strict handle check, using a
+/// handle that is not open would end the process.
+pub(super) fn read_descriptor(value: u64) -> Option<Vec<u8>> {
+    const FILE_TYPE_DISK: u32 = 1;
+    let value = usize::try_from(value).ok()?;
+    if !own_handles().ok()?.contains(&value) {
+        return None;
+    }
+    let handle = value as *mut c_void;
+    // SAFETY: the handle is open in this process (checked above).
+    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    let mut read = 0u32;
+    // SAFETY: a disk file handle, a writable buffer of the length given, a
+    // valid out value and no overlapped structure.
+    let ok = unsafe {
+        ReadFile(
+            handle,
+            buf.as_mut_ptr().cast(),
+            16,
+            &raw mut read,
+            std::ptr::null_mut(),
+        )
+    } != 0;
+    ok.then(|| buf[..read as usize].to_vec())
+}
+
+/// Let children started from now on inherit `file` (tests of what a
+/// worker inherits). Returns its handle value.
+#[cfg(feature = "test-hooks")]
+pub(super) fn make_inheritable(file: &std::fs::File) -> io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    let handle = file.as_raw_handle();
+    // SAFETY: a handle this process owns; only its inherit flag changes.
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(handle as u64)
 }
 
 /// `PROCESS_MITIGATION_POLICY` values used here.

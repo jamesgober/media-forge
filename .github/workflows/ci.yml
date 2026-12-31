@@ -85,6 +85,19 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
 
+  # The worker's seccomp filter has its own call table on aarch64: run it
+  # on a native arm runner (an emulator translates the calls itself, so it
+  # would not test the filter).
+  linux-arm:
+    name: Test (ubuntu-24.04-arm / stable)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Library and isolation worker
+        run: cargo test --features test-hooks --lib --test worker
+
   # macos-latest above is aarch64, so the test job runs the NEON kernels
   # there and the AVX2 kernels on the x86-64 runners (D-047).
   miri:

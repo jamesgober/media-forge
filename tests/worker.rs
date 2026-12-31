@@ -115,6 +115,28 @@ fn test_pipeline_isolates_avif() {
     let _ = Pixels::U8(frame(Layout::Gray));
 }
 
+/// A worker keeps only its pipes: a file the host left open for children
+/// to inherit is closed before the worker reads its request.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn test_a_worker_inherits_nothing_but_its_pipes() {
+    let dir = std::env::temp_dir().join(format!("mf-inherit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("secret");
+    std::fs::write(&path, b"host secret").unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let d = media_forge::worker::share_with_children(&file).unwrap();
+    let report = media_forge::worker::probe_worker_with(
+        std::path::Path::new(WORKER),
+        &Limits::default(),
+        Some(d),
+    )
+    .expect("probe");
+    drop(file);
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(report.contains("inherited=denied"), "{report}");
+}
+
 #[test]
 fn test_sandbox_stops_files_processes_and_executable_memory() {
     let report = probe_worker(std::path::Path::new(WORKER), &Limits::default()).expect("probe");

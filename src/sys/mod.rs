@@ -480,6 +480,60 @@ pub(crate) fn own_uid() -> u32 {
     unix::own_uid()
 }
 
+/// Close every descriptor this process inherited beyond its standard
+/// streams (an isolation worker, first thing).
+pub(crate) fn close_inherited() -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::close_inherited()
+    }
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        unix::close_inherited()
+    }
+    #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+    {
+        Ok(())
+    }
+}
+
+/// Up to 16 bytes read from descriptor (Unix) or handle (Windows) `d`, or
+/// `None` when this process has no such open file.
+pub(crate) fn read_descriptor(d: u64) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        windows::read_descriptor(d)
+    }
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        unix::read_descriptor(d)
+    }
+    #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+    {
+        let _ = d;
+        None
+    }
+}
+
+/// Let children started from now on inherit `file`; its descriptor or
+/// handle value (tests of what a worker inherits).
+#[cfg(feature = "test-hooks")]
+pub(crate) fn make_inheritable(file: &std::fs::File) -> io::Result<u64> {
+    #[cfg(windows)]
+    {
+        windows::make_inheritable(file)
+    }
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        unix::make_inheritable(file)
+    }
+    #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+    {
+        let _ = file;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
 /// True when this process may map writable executable memory.
 pub(crate) fn can_map_executable() -> bool {
     #[cfg(windows)]

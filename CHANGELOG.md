@@ -57,6 +57,10 @@
   environment that keeps only `PATH`, the temporary folder, locale, home,
   library path and Windows system folder variables, and
   `MEDIA_FORGE_SIMD`.
+- The isolation worker closes every file, socket or handle it inherited
+  but its three pipes before it reads a request, on Linux, macOS and
+  Windows, so a descriptor the host left open to children cannot be read
+  or written past the sandbox.
 - Service: an upload has `handshake_timeout` plus its size at 1 MiB/s,
   then it is dropped; a video or audio job takes its slot once its upload
   is in; failed accepts back off up to 1 s; the work folder is created

@@ -23,6 +23,91 @@ unsafe extern "C" {
     fn open(path: *const std::ffi::c_char, flags: i32, ...) -> i32;
     fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
     fn close(fd: i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn getrlimit(resource: i32, limit: *mut RLimit) -> i32;
+}
+
+/// Close every descriptor from 3 up: what a worker inherited beyond its
+/// standard streams. Linux uses `close_range` (kernel 5.9 and later);
+/// otherwise the open descriptors are listed from `/proc/self/fd` or
+/// `/dev/fd`, and failing that every number below the descriptor limit is
+/// closed.
+pub(super) fn close_inherited() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn syscall(n: i64, ...) -> i64;
+        }
+        // The same number on x86_64 and aarch64.
+        const CLOSE_RANGE: i64 = 436;
+        // SAFETY: close_range takes integers and closes this process's
+        // descriptors from 3 up; nothing in this single-threaded start
+        // holds one.
+        if unsafe { syscall(CLOSE_RANGE, 3i64, i64::from(u32::MAX), 0i64) } == 0 {
+            return Ok(());
+        }
+    }
+    let list = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    let fds: Vec<i32> = match std::fs::read_dir(list) {
+        // The listing's own descriptor is among them, closed when the
+        // iterator is dropped; closing it again fails harmlessly.
+        Ok(dir) => dir
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|&fd| fd > 2)
+            .collect(),
+        Err(_) => {
+            #[cfg(target_os = "linux")]
+            const RLIMIT_NOFILE: i32 = 7;
+            #[cfg(not(target_os = "linux"))]
+            const RLIMIT_NOFILE: i32 = 8;
+            let mut l = RLimit { cur: 0, max: 0 };
+            // SAFETY: `l` is a valid out value for getrlimit.
+            if unsafe { getrlimit(RLIMIT_NOFILE, &raw mut l) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let top = i32::try_from(l.cur.min(1 << 20)).unwrap_or(1 << 20);
+            (3..top).collect()
+        }
+    };
+    for fd in fds {
+        // SAFETY: closing a descriptor number takes no memory; one that is
+        // not open fails with EBADF.
+        unsafe {
+            close(fd);
+        }
+    }
+    Ok(())
+}
+
+/// Up to 16 bytes read from descriptor `fd`, or `None` when it is not open
+/// or cannot be read (the probe of what a worker inherited).
+pub(super) fn read_descriptor(fd: u64) -> Option<Vec<u8>> {
+    let fd = i32::try_from(fd).ok()?;
+    let mut buf = [0u8; 16];
+    // SAFETY: `buf` is a valid writable buffer of the length given; read
+    // on a descriptor that is not open fails with EBADF and touches nothing.
+    let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    usize::try_from(n).ok().map(|n| buf[..n].to_vec())
+}
+
+/// Let children started from now on inherit `file` (tests of what a
+/// worker inherits). Returns its descriptor.
+#[cfg(feature = "test-hooks")]
+pub(super) fn make_inheritable(file: &std::fs::File) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    const F_SETFD: i32 = 2;
+    let fd = file.as_raw_fd();
+    // SAFETY: fcntl F_SETFD on a descriptor this process owns sets its
+    // flags to 0 (no close-on-exec); no memory is involved.
+    if unsafe { fcntl(fd, F_SETFD, 0i32) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd as u64)
 }
 
 /// Linux: mark the calling process as the first the kernel ends when the
