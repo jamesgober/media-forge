@@ -64,7 +64,8 @@ impl LocalStore {
         for d in ["originals", "derived", "manifests"] {
             durable::ensure_dirs(&root, &[d]).map_err(|e| io_err("create store directory", &e))?;
         }
-        durable::sweep_temps(&root).map_err(|e| io_err("sweep temporary files", &e))?;
+        durable::sweep_temps(&root, &["originals", "derived", "manifests"])
+            .map_err(|e| io_err("sweep temporary files", &e))?;
         Ok(Self { root })
     }
 
@@ -350,7 +351,7 @@ mod tests {
     fn test_open_sweeps_crash_leftovers() {
         let (_, d) = store("sweep");
         let leftover = d.join("derived").join(".x.1.1.tmp");
-        std::fs::write(&leftover, b"partial").unwrap();
+        durable::tests::aged(&leftover, 2);
         let _ = LocalStore::open(&d).unwrap();
         assert!(!leftover.exists());
         std::fs::remove_dir_all(&d).unwrap();

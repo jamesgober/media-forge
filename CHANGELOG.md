@@ -28,6 +28,9 @@
 - Two jobs at once on one original both stay in its manifest: a `Forge`
   reads, merges and writes it under a lock per original. Processes that
   share a store should leave the manifests to one of them.
+- `LocalStore::open` removes only its own temporary files, in its own
+  folders, and only ones over an hour old: opening a store while another
+  handle writes to it no longer breaks those writes.
 - `metadata::strip` keeps the JFIF header without its thumbnail and drops
   JFXX extensions, which only carry thumbnails.
 - PNG encoding keeps an RGB picture with a colour profile as RGB even when

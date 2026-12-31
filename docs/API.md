@@ -272,7 +272,7 @@ pub trait Store: Send + Sync {
 - Manifests are replaced atomically.
 - Nothing appears under a final name before it is complete and synced; the crash tests check every power-cut state.
 
-`LocalStore` **(in)**: `open(root)` (sweeps temporary files a crash left), `root()`, `scrub_originals() -> ScrubReport { checked, damaged }`.
+`LocalStore` **(in)**: `open(root)` (sweeps its own temporary files over an hour old, which a crash left), `root()`, `scrub_originals() -> ScrubReport { checked, damaged }`.
 
 In WASP the host owns storage: the gateway's originals store holds originals, and wasp writes the renditions media-forge returns. media-forge is given bytes and a key and returns bytes and a manifest.
 

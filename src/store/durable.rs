@@ -116,10 +116,28 @@ pub(crate) fn remove(dir: &Path, name: &str) -> io::Result<bool> {
     }
 }
 
-/// Remove temporary files left by a crash, anywhere under `root`.
-pub(crate) fn sweep_temps(root: &Path) -> io::Result<usize> {
+/// A temporary file older than this was left by a crash: a write finishes
+/// in one call, long before.
+const STALE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// True for a name this module gives temporary files:
+/// `.{name}.{pid}.{n}.tmp`.
+fn is_temp_name(name: &str) -> bool {
+    let Some(inner) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")) else {
+        return false;
+    };
+    let mut parts = inner.rsplitn(3, '.');
+    let digits =
+        |s: Option<&str>| s.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    digits(parts.next()) && digits(parts.next()) && parts.next().is_some_and(|n| !n.is_empty())
+}
+
+/// Remove temporary files left by a crash under `root`'s folders `dirs`:
+/// only names this module gives, and only ones older than an hour, so a
+/// write in progress (in this process or another) is left alone.
+pub(crate) fn sweep_temps(root: &Path, dirs: &[&str]) -> io::Result<usize> {
     let mut removed = 0;
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack: Vec<PathBuf> = dirs.iter().map(|d| root.join(d)).collect();
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(e) => e,
@@ -133,9 +151,22 @@ pub(crate) fn sweep_temps(root: &Path) -> io::Result<usize> {
             let name = name.to_string_lossy();
             if entry.file_type()?.is_dir() {
                 stack.push(path);
-            } else if name.starts_with('.') && name.ends_with(".tmp") {
-                fs::remove_file(&path)?;
-                removed += 1;
+            } else if is_temp_name(&name) {
+                let old = entry
+                    .metadata()?
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age > STALE);
+                if !old {
+                    continue;
+                }
+                match fs::remove_file(&path) {
+                    Ok(()) => removed += 1,
+                    // Another handle swept it first.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
     }
@@ -214,7 +245,7 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(all(test, not(outage)))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn tempdir(tag: &str) -> PathBuf {
@@ -230,7 +261,11 @@ mod tests {
         assert_eq!(write_new(&d, "a", b"one").unwrap(), Put::Written);
         assert_eq!(write_new(&d, "a", b"two").unwrap(), Put::AlreadyPresent);
         assert_eq!(std::fs::read(d.join("a")).unwrap(), b"one");
-        assert_eq!(sweep_temps(&d).unwrap(), 0, "no temporary file left behind");
+        let temps = std::fs::read_dir(&d)
+            .unwrap()
+            .filter(|e| is_temp_name(&e.as_ref().unwrap().file_name().to_string_lossy()))
+            .count();
+        assert_eq!(temps, 0, "no temporary file left behind");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -245,14 +280,52 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A file written `hours` ago.
+    pub(crate) fn aged(path: &Path, hours: u64) {
+        std::fs::write(path, b"partial").unwrap();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+
     #[test]
-    fn test_sweep_removes_only_temps() {
+    fn test_sweep_removes_only_old_temps_of_its_own() {
         let d = tempdir("sweep");
         let sub = ensure_dirs(&d, &["x", "y"]).unwrap();
-        std::fs::write(sub.join(".a.1.2.tmp"), b"partial").unwrap();
+        aged(&sub.join(".a.1.2.tmp"), 2);
+        // Fresh: a write in progress.
+        aged(&sub.join(".b.1.3.tmp"), 0);
+        // Not a name this module gives.
+        aged(&sub.join(".mine.tmp"), 2);
         std::fs::write(sub.join("keep"), b"data").unwrap();
-        assert_eq!(sweep_temps(&d).unwrap(), 1);
-        assert!(sub.join("keep").exists());
+        // Outside the folders swept.
+        let other = ensure_dirs(&d, &["notes"]).unwrap();
+        aged(&other.join(".c.1.4.tmp"), 2);
+        assert_eq!(sweep_temps(&d, &["x"]).unwrap(), 1);
+        assert!(!sub.join(".a.1.2.tmp").exists());
+        for kept in [
+            sub.join(".b.1.3.tmp"),
+            sub.join(".mine.tmp"),
+            sub.join("keep"),
+            other.join(".c.1.4.tmp"),
+        ] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        assert!(is_temp_name(".a.b.12.3.tmp"));
+        for name in [
+            ".tmp",
+            "..1.2.tmp",
+            ".a.1.tmp",
+            ".a.x.2.tmp",
+            "a.1.2.tmp",
+            ".a.1.2.tmp.x",
+        ] {
+            assert!(!is_temp_name(name), "{name}");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
