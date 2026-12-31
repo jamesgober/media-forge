@@ -183,6 +183,17 @@ pub fn process_watermarked(
 }
 
 pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> Result<VideoOutput> {
+    // Every step runs on what is left of one limit; whichever step it ran
+    // out in, the job reports the job's limit.
+    run_within(config, input, out_dir, job).map_err(|e| match e {
+        Error::Timeout { .. } => Error::Timeout {
+            limit_ms: config.limits.video_time_ms,
+        },
+        e => e,
+    })
+}
+
+fn run_within(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> Result<VideoOutput> {
     let mark = job.mark;
     if mark.is_some() && !cfg!(feature = "png") {
         return Err(Error::unsupported(
@@ -268,6 +279,13 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
     work.check(&finals)?;
     let dir = work.path().to_path_buf();
     let source_ms = probed.duration_ms.max(media.map_or(0, |m| m.duration_ms));
+    // The picture's own length: the sound can run much longer, and frames
+    // are only taken where there is picture.
+    let picture_ms = probed
+        .video()
+        .map(|v| v.duration_ms)
+        .filter(|&ms| ms > 0 && ms < source_ms)
+        .unwrap_or(source_ms);
 
     let mut marks = Marks {
         mark,
@@ -286,8 +304,9 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
                 Metric::Ssimulacra2
             },
             hdr,
-            windows: search::windows(source_ms),
+            windows: search::windows(picture_ms),
             deadline,
+            limit_ms: limits.video_time_ms,
         })
     } else {
         None
@@ -317,7 +336,9 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
         let path = dir.join(&name);
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(Error::engine("ffmpeg", "the video time limit ran out"));
+            return Err(Error::Timeout {
+                limit_ms: limits.video_time_ms,
+            });
         }
         let m = marks.for_size(r.width, r.height)?;
         let args = encode::rendition_args(input, &part, r, &options, &encoders, m.as_ref());
@@ -378,7 +399,9 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
     let cmaf = if source_ms > u64::from(config.video.cmaf_over_s) * 1000 {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(Error::engine("ffmpeg", "the video time limit ran out"));
+            return Err(Error::Timeout {
+                limit_ms: limits.video_time_ms,
+            });
         }
         Some(cmaf::package(
             &ffmpeg,
@@ -396,14 +419,16 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
     let left = || {
         let d = deadline.saturating_duration_since(Instant::now());
         if d.is_zero() {
-            Err(Error::engine("ffmpeg", "the video time limit ran out"))
+            Err(Error::Timeout {
+                limit_ms: limits.video_time_ms,
+            })
         } else {
             Ok(d)
         }
     };
     let poster_ms = match job.poster_at {
-        Some(ms) => ms.min(source_ms.saturating_sub(1)),
-        None => frames::poster_time(&ffmpeg, input, source_ms, display, hdr, left()?)?,
+        Some(ms) => ms.min(picture_ms.saturating_sub(1)),
+        None => frames::poster_time(&ffmpeg, input, picture_ms, display, hdr, left()?)?,
     };
     let poster = poster(
         config,
@@ -418,7 +443,7 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
     )?;
 
     let preview_ms = u64::from(config.video.preview_s) * 1000;
-    let preview = if preview_ms > 0 && source_ms >= 2 * preview_ms {
+    let preview = if preview_ms > 0 && picture_ms >= 2 * preview_ms {
         let small = plan
             .iter()
             .filter(|r| r.codec == VideoCodec::H264)
@@ -426,7 +451,7 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
             .or_else(|| plan.iter().rfind(|r| r.codec == VideoCodec::H264))
             .copied()
             .unwrap_or(plan[0]);
-        let start = poster_ms.min(source_ms - preview_ms);
+        let start = poster_ms.min(picture_ms - preview_ms);
         let o = encode::Options {
             hdr_to_sdr: hdr,
             audio_kbps: None,
@@ -461,7 +486,7 @@ pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> R
         config,
         &ffmpeg,
         input,
-        source_ms,
+        picture_ms,
         display,
         hdr,
         &dir,
@@ -693,7 +718,17 @@ fn poster(
         watermark: mark.map(|_| Some(POSTER_MARK.to_string())),
         ..crate::plan::Request::default()
     };
-    let out = crate::image::run(config, &marks, &original, &request)?;
+    // The poster is part of the video job: it gets what is left of the
+    // video's time, not an image job's limit of its own.
+    let mut within = config.clone();
+    let left_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    within.limits.image_time_ms = Some(
+        config
+            .limits
+            .image_time_ms_for(u64::from(top.width) * u64::from(top.height))
+            .min(left_ms),
+    );
+    let out = crate::image::run(&within, &marks, &original, &request)?;
     let dir = out_dir.join("poster");
     std::fs::create_dir_all(&dir).map_err(|e| io("create poster folder", &e))?;
     for r in &out.renditions {

@@ -270,6 +270,20 @@ fn recv_manifest(c: &mut Conn) -> Result<Vec<u8>> {
     }
 }
 
+/// The largest image file a server may send, and the most memory set
+/// aside for one before its bytes arrive: the buffer grows with the data,
+/// so a size a server states costs nothing until it is sent.
+const MAX_FILE: u64 = 1 << 30;
+const FIRST_RESERVE: u64 = 16 << 20;
+
+/// A buffer for a file of `size` bytes from the server.
+fn file_buffer(size: u64) -> Result<Vec<u8>> {
+    if size > MAX_FILE {
+        return Err(Error::corrupt("service: file size out of bounds"));
+    }
+    Ok(Vec::with_capacity(size.min(FIRST_RESERVE) as usize))
+}
+
 fn hex_eq(a: &[u8; 32], hex: &str) -> bool {
     ContentId::parse(hex).is_ok_and(|c| c == ContentId::from_bytes(*a))
 }
@@ -298,7 +312,7 @@ impl Processor for Client {
         for (e, b) in &built {
             match c.recv()? {
                 Message::File { path, size } if path == e.name.as_path() && size == b.bytes => {
-                    let mut bytes = Vec::with_capacity(size as usize);
+                    let mut bytes = file_buffer(size)?;
                     let hash = c.recv_data(size, &mut bytes)?;
                     if !hex_eq(&hash, &b.content) {
                         return Err(Error::corrupt("service: file is not the manifest's"));
@@ -361,11 +375,7 @@ impl Processor for Client {
                 if name.original() != &key {
                     return Err(Error::corrupt("service: file is for another original"));
                 }
-                let limit = 1u64 << 30;
-                if size > limit {
-                    return Err(Error::corrupt("service: file size out of bounds"));
-                }
-                let mut bytes = Vec::with_capacity(size as usize);
+                let mut bytes = file_buffer(size)?;
                 c.recv_data(size, &mut bytes)?;
                 (name, bytes)
             }

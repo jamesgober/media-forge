@@ -19,6 +19,14 @@ unsafe extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
     fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+    fn geteuid() -> u32;
+}
+
+/// The effective user id of this process.
+#[cfg_attr(not(feature = "service"), allow(dead_code))]
+pub(super) fn own_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments, cannot fail and touches no memory.
+    unsafe { geteuid() }
 }
 
 /// `struct timespec` with 64-bit fields.

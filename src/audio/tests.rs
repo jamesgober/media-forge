@@ -28,6 +28,26 @@ fn measured(channels: usize, parts: &[Vec<f32>]) -> Meter {
 }
 
 #[test]
+fn test_a_figure_from_a_few_edges_is_not_judged() {
+    // A steady level with no sound in it (an offset): only the step at the
+    // start passes K-weighting, so the figure rests on a few blocks.
+    let step = measured(1, &[vec![0.0625; 48_000 * 2]]);
+    assert!(step.loudness().integrated_lufs.is_finite());
+    assert!(
+        step.gated_blocks() < CHECK_BLOCKS,
+        "{}",
+        step.gated_blocks()
+    );
+    // Two seconds of a tone are judged.
+    let tone = measured(1, &[sine(1, 2.0, -20.0)]);
+    assert!(
+        tone.gated_blocks() >= CHECK_BLOCKS,
+        "{}",
+        tone.gated_blocks()
+    );
+}
+
+#[test]
 fn test_bs1770_reference_tones() {
     // EBU Tech 3341 case 1: a stereo 1 kHz tone at -23 dBFS is -23 LUFS.
     let l = measured(2, &[sine(2, 20.0, -23.0)]).loudness();
@@ -577,4 +597,61 @@ fn test_loudness_at_other_rates_and_layouts() {
     assert!(loudness(&tone, 4_000, 1).is_err());
     assert!(loudness(&tone, 48_000, 9).is_err());
     assert!(loudness(&tone, 48_000, 0).is_err());
+}
+
+/// A finished output at another level than planned is refused, and one of
+/// the wrong length too.
+#[test]
+fn test_an_output_is_held_to_its_planned_level_and_length() {
+    if !ffmpeg_ok() {
+        return;
+    }
+    let dir = scratch("judge");
+    let src = dir.join("src.wav");
+    let out = dir.join("out.webm");
+    make(
+        &src,
+        "sine=frequency=1000:duration=3",
+        &["-ar", "48000", "-ac", "1"],
+    );
+    make(
+        &out,
+        "sine=frequency=1000:duration=3",
+        &["-ar", "48000", "-ac", "1", "-c:a", "libopus", "-b:a", "64k"],
+    );
+    let ff = Ffmpeg::find(None).unwrap();
+    let probed = ff.probe(&src, Duration::from_secs(30)).unwrap();
+    let left = || Ok(Duration::from_secs(60));
+    let check = |decoded_ms: u64, lufs: Option<f64>| {
+        let e = Expect {
+            codec: AudioCodec::Opus,
+            channels: 1,
+            source: &probed,
+            decoded_ms,
+            lufs,
+        };
+        check_rendition(
+            &ff,
+            &out,
+            &e,
+            &Limits::default(),
+            &left,
+            &ChildLimits::default(),
+        )
+    };
+    let level = check(3_000, None)
+        .unwrap()
+        .loudness
+        .unwrap()
+        .integrated_lufs;
+    assert!(level.is_finite(), "{level}");
+    check(3_000, Some(level + 0.5)).unwrap();
+    for off in [-3.0, 3.0] {
+        let e = check(3_000, Some(level + off)).unwrap_err();
+        assert_eq!(e.code(), "engine.failed", "{e}");
+        assert!(e.to_string().contains("measured"), "{e}");
+    }
+    let e = check(6_000, None).unwrap_err();
+    assert!(e.to_string().contains("ms long"), "{e}");
+    std::fs::remove_dir_all(&dir).ok();
 }

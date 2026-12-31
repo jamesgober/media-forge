@@ -35,6 +35,35 @@
   JFXX extensions, which only carry thumbnails.
 - PNG encoding keeps an RGB picture with a colour profile as RGB even when
   every pixel is grey, so the profile still matches the samples.
+- A video or audio job that runs out of time is `limit.time` with the
+  job's limit, whichever step it was in, and an ffmpeg run stopped at its
+  timeout is `limit.time` as well; both were `engine.failed`.
+- Audio length is held to the decoded samples: the length limit as
+  before, and now the check of each output too, so a file whose header
+  gives only an estimate (MP3 without a Xing header, raw AAC) is
+  accepted. Opus encodes take float samples, so a mix of more than two
+  channels keeps its level. An output's loudness is held within 1 LU of
+  the plan when the source's figure rests on at least about 1.3 s of
+  sound above the gates; silence and a few clicks are not judged.
+- Poster, preview, sprite and the quality search take frames within the
+  picture's own length, when the sound runs longer than the picture.
+  `ProbedStream` gains `duration_ms`.
+- ffmpeg and ffprobe are given the demuxer for every input file, chosen
+  from its first bytes; a file of a format this crate does not take is
+  refused as `unsupported` before ffmpeg reads it. Every ffmpeg input is
+  a file opened with the `file` protocol alone, or a pipe with `pipe`
+  alone, checked in one place for every run.
+- ffmpeg, ffprobe and the isolation worker start with a cleared
+  environment that keeps only `PATH`, the temporary folder, locale, home,
+  library path and Windows system folder variables, and
+  `MEDIA_FORGE_SIMD`.
+- Service: an upload has `handshake_timeout` plus its size at 1 MiB/s,
+  then it is dropped; a video or audio job takes its slot once its upload
+  is in; failed accepts back off up to 1 s; the work folder is created
+  for this user alone (mode 0700 on Unix) and job folders a crash left
+  in it are removed once older than twice `limits.video_time_ms` or a
+  day. The client refuses an image file the server states as over
+  1 GiB, and reserves memory for a file as its bytes arrive.
 - Service: `handshake_timeout` is one deadline for the whole handshake,
   and a client's `connect_timeout` likewise; each read and write gets only
   the time left. `ServerHandle::stop` returns for a server bound to

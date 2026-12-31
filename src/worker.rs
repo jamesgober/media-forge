@@ -21,7 +21,6 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -321,7 +320,7 @@ pub(crate) fn decode_isolated(
 /// failure of the process (a crash, a limit, a timeout) is
 /// [`Error::Isolation`].
 fn exchange(program: &Path, request: &[u8], limits: &Limits) -> Result<Vec<u8>> {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::sys::command(program);
     cmd.arg(FLAG).env(ENV, "1");
     let max_out = max_reply(limits);
     let timeout = Duration::from_millis(limits.image_time_ms_for(limits.image_pixels).max(1));

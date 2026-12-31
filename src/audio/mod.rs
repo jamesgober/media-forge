@@ -43,6 +43,12 @@ pub const MAX_GAIN_DB: f64 = 60.0;
 /// How far an output's measured loudness may be from what was planned.
 pub(crate) const CHECK_LU: f64 = 1.0;
 
+/// Gating blocks (one every 100 ms) the source's loudness must rest on for
+/// an output to be held to [`CHECK_LU`]: about 1.3 s of sound. Below it the
+/// figure comes from a few edges (a click, a step in level), which a
+/// codec's filters move by more than that, and nothing is judged.
+const CHECK_BLOCKS: usize = 10;
+
 /// An audio codec of an output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCodec {
@@ -188,6 +194,16 @@ pub fn process(input: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<Aud
 /// Process audio (an audio file, or the first audio track of a video)
 /// with a config, writing into `out_dir`.
 pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<AudioOutput> {
+    // Whichever step ran out of time, the job reports the job's limit.
+    run_within(config, input, out_dir).map_err(|e| match e {
+        Error::Timeout { .. } => Error::Timeout {
+            limit_ms: config.limits.audio_time_ms,
+        },
+        e => e,
+    })
+}
+
+fn run_within(config: &Config, input: &Path, out_dir: &Path) -> Result<AudioOutput> {
     let started = Instant::now();
     let limits = &config.limits;
     let a = &config.audio;
@@ -205,7 +221,9 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
     let left = || {
         let d = deadline.saturating_duration_since(Instant::now());
         if d.is_zero() {
-            Err(Error::engine("ffmpeg", "the audio time limit ran out"))
+            Err(Error::Timeout {
+                limit_ms: limits.audio_time_ms,
+            })
         } else {
             Ok(d)
         }
@@ -252,6 +270,7 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
         peaks.as_mut(),
     )?;
     let source = meter.loudness();
+    let judged = source.integrated_lufs.is_finite() && meter.gated_blocks() >= CHECK_BLOCKS;
     let frames = meter.frames();
     let class = a.class.unwrap_or(if meter.speech_like() {
         AudioClass::Voice
@@ -288,28 +307,14 @@ pub fn process_with(config: &Config, input: &Path, out_dir: &Path) -> Result<Aud
             if codec == AudioCodec::Opus && a.normalize == Gain::Tag {
                 set_opus_gain(&part, gain_db)?;
             }
-            let out = check_output(&ffmpeg, &part, codec, channels, &probed, left()?)?;
-            let loudness = if codec == AudioCodec::Flac {
-                None
-            } else {
-                let m = measure(&ffmpeg, &part, channels, limits, left()?, &child, None)?;
-                let got = m.loudness();
-                let planned = source.integrated_lufs + gain_db;
-                if source.integrated_lufs.is_finite()
-                    && (got.integrated_lufs - planned).abs() > CHECK_LU
-                {
-                    return Err(Error::engine(
-                        "ffmpeg",
-                        format!(
-                            "{} output measured {:.1} LUFS, planned {planned:.1}",
-                            codec.name(),
-                            got.integrated_lufs
-                        ),
-                    ));
-                }
-                Some(got)
+            let expect = Expect {
+                codec,
+                channels,
+                source: &probed,
+                decoded_ms: frames * 1000 / u64::from(loudness::RATE),
+                lufs: judged.then_some(source.integrated_lufs + gain_db),
             };
-            Ok(AudioRendition { loudness, ..out })
+            check_rendition(&ffmpeg, &part, &expect, limits, &left, &child)
         })();
         let out = match done {
             Ok(out) => out,
@@ -470,7 +475,11 @@ fn encode_args(
     let rate = kbps.to_string() + "k";
     match codec {
         AudioCodec::Opus => {
-            push(&["-ac", &ch, "-ar", "48000", "-c:a", "libopus", "-b:a", &rate]);
+            // Float samples, so a downmix is made as `measure` makes it:
+            // into 16-bit samples, the resampler scales the mix down to
+            // avoid clipping (5.1 to stereo by 7.7 dB).
+            push(&["-ac", &ch, "-ar", "48000", "-sample_fmt", "flt"]);
+            push(&["-c:a", "libopus", "-b:a", &rate]);
             push(&["-vbr", "on", "-frame_duration", "20"]);
             let app = match class {
                 AudioClass::Music => "audio",
@@ -588,13 +597,9 @@ fn check_probed(p: &Probed, limits: &Limits) -> Result<()> {
             reason: "audio channels or sample rate over the limit",
         }));
     }
-    if p.duration_ms > limits.audio_duration_ms {
-        return Err(Refusal::TooLong {
-            limit_ms: limits.audio_duration_ms,
-            actual_ms: p.duration_ms,
-        }
-        .into());
-    }
+    // The length a container states can be an estimate, several times off
+    // (raw AAC, VBR MP3 without a header): the limit is held to the decoded
+    // samples, in `measure`.
     if p.streams.len() as u64 > u64::from(limits.video_streams) {
         return Err(Refusal::TooManyStreams {
             limit: limits.video_streams.into(),
@@ -606,13 +611,70 @@ fn check_probed(p: &Probed, limits: &Limits) -> Result<()> {
 }
 
 /// Probe an output and compare it with its plan: one audio stream of the
-/// codec, the channels, and the source's duration within 300 ms.
+/// codec, the channels, and the source's decoded length within 300 ms (a
+/// container's own length can be an estimate: VBR MP3 without a header,
+/// raw AAC).
+/// What a finished output must be.
+pub(crate) struct Expect<'a> {
+    pub(crate) codec: AudioCodec,
+    pub(crate) channels: u32,
+    pub(crate) source: &'a Probed,
+    /// The source's length from its decoded samples.
+    pub(crate) decoded_ms: u64,
+    /// The loudness it must measure within [`CHECK_LU`], when the source's
+    /// own figure can be judged.
+    pub(crate) lufs: Option<f64>,
+}
+
+/// Check a finished output against what was planned: one audio stream of
+/// the codec and channels, the source's length, and its measured loudness
+/// (FLAC masters keep the source's level and are not measured).
+pub(crate) fn check_rendition(
+    ffmpeg: &Ffmpeg,
+    path: &Path,
+    e: &Expect,
+    limits: &Limits,
+    left: &dyn Fn() -> Result<Duration>,
+    child: &ChildLimits,
+) -> Result<AudioRendition> {
+    let out = check_output(
+        ffmpeg,
+        path,
+        e.codec,
+        e.channels,
+        e.source,
+        e.decoded_ms,
+        left()?,
+    )?;
+    if e.codec == AudioCodec::Flac {
+        return Ok(out);
+    }
+    let got = measure(ffmpeg, path, e.channels, limits, left()?, child, None)?.loudness();
+    if let Some(planned) = e.lufs
+        && (got.integrated_lufs - planned).abs() > CHECK_LU
+    {
+        return Err(Error::engine(
+            "ffmpeg",
+            format!(
+                "{} output measured {:.1} LUFS, planned {planned:.1}",
+                e.codec.name(),
+                got.integrated_lufs
+            ),
+        ));
+    }
+    Ok(AudioRendition {
+        loudness: Some(got),
+        ..out
+    })
+}
+
 fn check_output(
     ffmpeg: &Ffmpeg,
     path: &Path,
     codec: AudioCodec,
     channels: u32,
     source: &Probed,
+    decoded_ms: u64,
     timeout: Duration,
 ) -> Result<AudioRendition> {
     let p = ffmpeg.probe(path, timeout)?;
@@ -639,11 +701,8 @@ fn check_output(
     if s.channels != want {
         return bad(format!("{} channels, planned {want}", s.channels));
     }
-    if source.duration_ms > 0 && p.duration_ms.abs_diff(source.duration_ms) > 300 {
-        return bad(format!(
-            "{} ms long, source {} ms",
-            p.duration_ms, source.duration_ms
-        ));
+    if p.duration_ms.abs_diff(decoded_ms) > 300 {
+        return bad(format!("{} ms long, source {decoded_ms} ms", p.duration_ms));
     }
     let bytes = std::fs::metadata(path)
         .map_err(|e| io("read output size", &e))?

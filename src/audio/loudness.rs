@@ -247,16 +247,27 @@ impl Meter {
     }
 
     fn integrated(&self) -> f64 {
-        let blocks: Vec<f64> = self.blocks(4).filter(|&z| lufs(z) > -70.0).collect();
-        if blocks.is_empty() {
-            return f64::NEG_INFINITY;
-        }
-        let relative = lufs(mean(&blocks)) - 10.0;
-        let gated: Vec<f64> = blocks.into_iter().filter(|&z| lufs(z) > relative).collect();
+        let gated = self.gated();
         if gated.is_empty() {
             return f64::NEG_INFINITY;
         }
         lufs(mean(&gated))
+    }
+
+    /// The gating blocks the integrated loudness is the mean of.
+    fn gated(&self) -> Vec<f64> {
+        let blocks: Vec<f64> = self.blocks(4).filter(|&z| lufs(z) > -70.0).collect();
+        if blocks.is_empty() {
+            return blocks;
+        }
+        let relative = lufs(mean(&blocks)) - 10.0;
+        blocks.into_iter().filter(|&z| lufs(z) > relative).collect()
+    }
+
+    /// How many 400 ms blocks the integrated loudness rests on.
+    #[must_use]
+    pub(crate) fn gated_blocks(&self) -> usize {
+        self.gated().len()
     }
 
     /// EBU Tech 3342: 3 s short-term blocks every second, gated at -70

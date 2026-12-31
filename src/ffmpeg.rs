@@ -23,6 +23,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::sniff::Format;
 use crate::sys::{self, ChildLimits, Contained};
 
 /// Most stderr kept for an error message.
@@ -176,6 +177,9 @@ pub struct ProbedStream {
     /// Side data types attached (`Display Matrix`, `DOVI configuration
     /// record`).
     pub side_data: Vec<String>,
+    /// The stream's own length in milliseconds, 0 when the file does not
+    /// say (a picture can be much shorter than its sound).
+    pub duration_ms: u64,
 }
 
 impl ProbedStream {
@@ -272,6 +276,9 @@ impl ProbedStream {
             "color_range" => self.color_range = v.to_string(),
             "rotation" => self.rotation = v.parse::<i32>().unwrap_or(0).clamp(-360, 360),
             "side_data_type" if self.side_data.len() < 16 => self.side_data.push(v.to_string()),
+            "duration" => self.duration_ms = seconds_to_ms(v),
+            // Matroska keeps a stream's length in a tag, `HH:MM:SS.fff`.
+            "TAG:DURATION" if self.duration_ms == 0 => self.duration_ms = clock_to_ms(v),
             _ => {}
         }
     }
@@ -305,6 +312,55 @@ fn ratio_milli(v: &str) -> u32 {
 }
 
 /// `12.345678` seconds as milliseconds.
+/// The ffmpeg demuxer for a file, by its first bytes; formats this crate
+/// does not take are refused.
+fn demuxer(path: &Path) -> Result<&'static str> {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(4096);
+    std::fs::File::open(path)
+        .and_then(|f| f.take(4096).read_to_end(&mut head))
+        .map_err(|e| Error::engine("ffmpeg", format!("read input: {e}")))?;
+    Ok(match crate::sniff::sniff(&head)? {
+        Format::Mp4 | Format::Mov | Format::ThreeGp | Format::M4a => "mov",
+        Format::WebM | Format::Mkv => "matroska",
+        Format::Mp3 => "mp3",
+        Format::Aac => "aac",
+        Format::Flac => "flac",
+        Format::Wav => "wav",
+        Format::Aiff => "aiff",
+        Format::Ogg => "ogg",
+        Format::Png => "png_pipe",
+        Format::Jpeg => "jpeg_pipe",
+        f => {
+            return Err(Error::unsupported(
+                "ffmpeg input",
+                format!("{} is not a format ffmpeg is given", f.name()),
+            ));
+        }
+    })
+}
+
+/// A run stopped at its time limit: `limit.time`, the time the run had.
+fn timed_out(timeout: Duration) -> Error {
+    Error::Timeout {
+        limit_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+    }
+}
+
+/// `HH:MM:SS.fraction` to milliseconds; 0 when it is not that.
+fn clock_to_ms(v: &str) -> u64 {
+    let mut parts = v.splitn(3, ':');
+    let (Some(h), Some(m), Some(s)) = (parts.next(), parts.next(), parts.next()) else {
+        return 0;
+    };
+    let (Ok(h), Ok(m)) = (h.parse::<u64>(), m.parse::<u64>()) else {
+        return 0;
+    };
+    h.saturating_mul(3_600_000)
+        .saturating_add(m.saturating_mul(60_000))
+        .saturating_add(seconds_to_ms(s))
+}
+
 fn seconds_to_ms(v: &str) -> u64 {
     let (whole, frac) = v.split_once('.').unwrap_or((v, ""));
     let Ok(s) = whole.parse::<u64>() else {
@@ -414,7 +470,7 @@ impl Ffmpeg {
             engine: "ffmpeg",
             install: "install ffmpeg 6 or later, or set video.ffmpeg to its path".into(),
         };
-        let mut cmd = Command::new(&program);
+        let mut cmd = sys::command(&program);
         cmd.arg("-hide_banner").arg("-version");
         let out = run_process("ffmpeg", cmd, &[], 64 * 1024, Duration::from_secs(10))
             .map_err(|e| missing_or(e, missing))?;
@@ -451,25 +507,87 @@ impl Ffmpeg {
         }
     }
 
-    /// `args` with `-max_pixels` and a decoder thread count before every
-    /// input.
+    /// `args` with, before every input: the one protocol it may use
+    /// (`file` for a `file:` input, `pipe` for `pipe:`; any other input is
+    /// refused, as is a wider list a caller gave), and when bounded,
+    /// `-max_pixels`, a decoder thread count and, for a file, the demuxer
+    /// for what its first bytes show: ffmpeg never picks one itself (a file
+    /// that starts like MP3 may hold a stream of another kind behind its
+    /// tag) and never reaches the network or another file through one.
     fn bounded_args<'a>(
         &self,
         args: impl IntoIterator<Item = &'a std::ffi::OsString>,
-    ) -> Vec<std::ffi::OsString> {
-        let mut out = Vec::new();
-        for a in args {
-            if let Some(b) = self.bounds
-                && a == "-i"
-            {
+    ) -> Result<Vec<std::ffi::OsString>> {
+        let mut out: Vec<std::ffi::OsString> = Vec::new();
+        let mut args = args.into_iter();
+        // Options given since the last input: they belong to the next one.
+        let mut allowed: Option<std::ffi::OsString> = None;
+        let mut format: Option<std::ffi::OsString> = None;
+        while let Some(a) = args.next() {
+            if a == "-protocol_whitelist" {
+                allowed = args.next().cloned();
+                continue;
+            }
+            if a == "-f" {
+                out.push(a.clone());
+                if let Some(f) = args.next() {
+                    format = Some(f.clone());
+                    out.push(f.clone());
+                }
+                continue;
+            }
+            if a != "-i" {
+                out.push(a.clone());
+                continue;
+            }
+            let input = args
+                .next()
+                .ok_or_else(|| Error::engine("ffmpeg", "an input option without an input"))?;
+            let text = input.to_string_lossy();
+            let protocol = if text.starts_with("file:") {
+                Some("file")
+            } else if text.starts_with("pipe:") {
+                Some("pipe")
+            } else if cfg!(test) && format.as_ref().is_some_and(|f| f == "lavfi") {
+                None
+            } else {
+                return Err(Error::engine(
+                    "ffmpeg",
+                    "an input that is neither a file nor a pipe",
+                ));
+            };
+            if let Some(p) = protocol {
+                if allowed.as_ref().is_some_and(|a| a != p) {
+                    return Err(Error::engine(
+                        "ffmpeg",
+                        format!("an input may use the {p} protocol and no other"),
+                    ));
+                }
+                out.push("-protocol_whitelist".into());
+                out.push(p.into());
+            }
+            if let Some(b) = self.bounds {
+                if protocol == Some("file") && format.is_none() {
+                    let path = input
+                        .to_str()
+                        .and_then(|t| t.strip_prefix("file:"))
+                        .ok_or_else(|| {
+                            Error::engine("ffmpeg", "an input path that is not UTF-8")
+                        })?;
+                    out.push("-f".into());
+                    out.push(demuxer(Path::new(path))?.into());
+                }
                 out.push("-max_pixels".into());
                 out.push(b.pixels.to_string().into());
                 out.push("-threads".into());
                 out.push(decode_threads().to_string().into());
             }
             out.push(a.clone());
+            out.push(input.clone());
+            allowed = None;
+            format = None;
         }
-        out
+        Ok(out)
     }
 
     /// `given` with the memory limits filled in where it has none.
@@ -490,7 +608,7 @@ impl Ffmpeg {
             return Ok(c);
         }
         let ask = |what: &str| -> Result<String> {
-            let mut cmd = Command::new(&self.program);
+            let mut cmd = sys::command(&self.program);
             cmd.args(["-hide_banner", what]);
             let out = run_process("ffmpeg", cmd, &[], 4 << 20, Duration::from_secs(20))?;
             Ok(String::from_utf8_lossy(&out).into_owned())
@@ -521,9 +639,10 @@ impl Ffmpeg {
     /// Run ffprobe on a file, contained, with only the `file` protocol
     /// allowed, and parse what it says.
     pub fn probe(&self, input: &Path, timeout: Duration) -> Result<Probed> {
-        let mut cmd = Command::new(self.ffprobe_program());
+        let mut cmd = sys::command(self.ffprobe_program());
         if let Some(b) = self.bounds {
             cmd.args(["-max_pixels", &b.pixels.to_string()]);
+            cmd.args(["-f", demuxer(input)?]);
         }
         cmd.args([
             "-v",
@@ -533,7 +652,8 @@ impl Ffmpeg {
             "-show_entries",
             "format=duration,bit_rate:stream=index,codec_type,codec_name,width,height,\
              pix_fmt,color_primaries,color_transfer,color_space,color_range,avg_frame_rate,\
-             bit_rate,channels,sample_rate:stream_side_data=rotation,side_data_type",
+             bit_rate,channels,sample_rate,duration:stream_tags=DURATION:\
+             stream_side_data=rotation,side_data_type",
             "-of",
             "default=noprint_wrappers=0",
         ]);
@@ -582,13 +702,13 @@ impl Ffmpeg {
         limits: &ChildLimits,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<()> {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = sys::command(&self.program);
         if let Some(d) = dir {
             cmd.current_dir(d);
         }
         cmd.args(["-hide_banner", "-nostats", "-loglevel", "error", "-nostdin"]);
         cmd.args(["-progress", "pipe:1"]);
-        cmd.args(self.bounded_args(args));
+        cmd.args(self.bounded_args(args)?);
         let mut p = Progress::default();
         let limits = &self.bounded_limits(limits);
         run_streaming("ffmpeg", cmd, timeout, limits, &mut |line| {
@@ -614,9 +734,9 @@ impl Ffmpeg {
         timeout: Duration,
         limits: &ChildLimits,
     ) -> Result<Vec<u8>> {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = sys::command(&self.program);
         cmd.args(["-hide_banner", "-nostats", "-nostdin", "-loglevel", "error"]);
-        cmd.args(self.bounded_args(args));
+        cmd.args(self.bounded_args(args)?);
         run_limited(
             "ffmpeg",
             cmd,
@@ -638,9 +758,9 @@ impl Ffmpeg {
         limits: &ChildLimits,
         on_chunk: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<bool> {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = sys::command(&self.program);
         cmd.args(["-hide_banner", "-nostats", "-nostdin", "-loglevel", "error"]);
-        cmd.args(self.bounded_args(args));
+        cmd.args(self.bounded_args(args)?);
         run_reading(
             "ffmpeg",
             cmd,
@@ -660,10 +780,10 @@ impl Ffmpeg {
         max_out: usize,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = sys::command(&self.program);
         cmd.args(["-hide_banner", "-nostats", "-loglevel", "error"]);
         let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
-        cmd.args(self.bounded_args(&args));
+        cmd.args(self.bounded_args(&args)?);
         let limits = self.bounded_limits(&ChildLimits::default());
         run_limited("ffmpeg", cmd, input, max_out, timeout, &limits)
     }
@@ -835,7 +955,7 @@ pub(crate) fn run_streaming(
             contained.kill();
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Error::engine(engine, "timed out and was stopped"));
+            return Err(timed_out(timeout));
         }
     };
     let overrun = contained
@@ -967,7 +1087,7 @@ pub(crate) fn run_reading(
         }
         if Instant::now() >= deadline {
             stop(&mut child, &contained);
-            return Err(Error::engine(engine, "timed out and was stopped"));
+            return Err(timed_out(timeout));
         }
         // Read everything already written before looking at the exit.
         if open {
@@ -1110,7 +1230,7 @@ pub(crate) fn run_limited(
             contained.kill();
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Error::engine(engine, "timed out and was stopped"));
+            return Err(timed_out(timeout));
         }
         std::thread::sleep(Duration::from_millis(2));
     };
@@ -1170,13 +1290,64 @@ mod tests {
             capabilities: Arc::default(),
             bounds: None,
         };
-        let args: Vec<std::ffi::OsString> = ["-ss", "1", "-i", "a", "-i", "b", "-y", "c"]
-            .map(Into::into)
-            .to_vec();
-        assert_eq!(plain.bounded_args(&args), args);
+        let dir = std::env::temp_dir().join(format!("mf-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("a.wav");
+        std::fs::write(&wav, b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0").unwrap();
+        let gif = dir.join("a.gif");
+        std::fs::write(&gif, b"GIF89a\x01\0\x01\0").unwrap();
+        let text = |v: Vec<std::ffi::OsString>| -> Vec<String> {
+            v.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let w = file_arg(&wav).to_string_lossy().into_owned();
+        let os = |v: &[&str]| -> Vec<std::ffi::OsString> { v.iter().map(Into::into).collect() };
+
+        // Unbounded: each input gets its one protocol and nothing else.
+        let args = os(&["-ss", "1", "-i", &w, "-i", "pipe:0", "-y", "c"]);
+        let want = [
+            "-ss",
+            "1",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            &w,
+            "-protocol_whitelist",
+            "pipe",
+            "-i",
+            "pipe:0",
+            "-y",
+            "c",
+        ];
+        assert_eq!(text(plain.bounded_args(&args).unwrap()), want);
         let none = ChildLimits::default();
         assert!(plain.bounded_limits(&none).memory.is_none());
 
+        // A caller's own list is held to the same one protocol.
+        let same = os(&["-protocol_whitelist", "file", "-i", &w]);
+        assert_eq!(
+            text(plain.bounded_args(&same).unwrap()),
+            ["-protocol_whitelist", "file", "-i", &w]
+        );
+        for wider in ["file,http,tcp,crypto,data", "http", "pipe"] {
+            let e = plain
+                .bounded_args(&os(&["-protocol_whitelist", wider, "-i", &w]))
+                .unwrap_err();
+            assert_eq!(e.code(), "engine.failed", "{wider}: {e}");
+        }
+        // An input that is a URL or a bare name is refused.
+        for input in [
+            "http://example.invalid/a.mp4",
+            "a.mp4",
+            "concat:a|b",
+            "data:,x",
+        ] {
+            let e = plain.bounded_args(&os(&["-i", input])).unwrap_err();
+            assert_eq!(e.code(), "engine.failed", "{input}: {e}");
+        }
+
+        // Bounded: a file input also gets the demuxer for what it is; a
+        // named one keeps its own; a format this crate does not take is
+        // refused.
         let l = crate::limits::Limits {
             video_width: 100,
             video_height: 50,
@@ -1184,31 +1355,43 @@ mod tests {
             ..crate::limits::Limits::default()
         };
         let f = plain.bounded(&l);
-        let got: Vec<String> = f
-            .bounded_args(&args)
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
         let t = decode_threads().to_string();
+        let args = os(&[
+            "-ss", "1", "-i", &w, "-f", "lavfi", "-i", "testsrc", "-y", "c",
+        ]);
         let want = [
             "-ss",
             "1",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "wav",
             "-max_pixels",
             "5000",
             "-threads",
             &t,
             "-i",
-            "a",
+            &w,
+            "-f",
+            "lavfi",
             "-max_pixels",
             "5000",
             "-threads",
             &t,
             "-i",
-            "b",
+            "testsrc",
             "-y",
             "c",
         ];
-        assert_eq!(got, want);
+        assert_eq!(text(f.bounded_args(&args).unwrap()), want);
+        let named = os(&["-f", "mp3", "-i", &w]);
+        assert_eq!(text(f.bounded_args(&named).unwrap())[..2], ["-f", "mp3"]);
+        let e = f
+            .bounded_args(&[os(&["-i"])[0].clone(), file_arg(&gif)])
+            .unwrap_err();
+        assert_eq!(e.code(), "unsupported", "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+
         let c = f.bounded_limits(&none);
         assert_eq!(c.watch_memory, Some(1 << 30));
         assert!(c.memory.is_some_and(|m| m > 1 << 30));
@@ -1272,10 +1455,11 @@ mod tests {
     fn test_ffprobe_output_parses() {
         let text = "[STREAM]\nindex=0\ncodec_name=h264\ncodec_type=video\nwidth=640\n\
             height=360\npix_fmt=yuv420p10le\ncolor_transfer=arib-std-b67\n\
-            avg_frame_rate=30000/1001\nbit_rate=799232\n[SIDE_DATA]\n\
+            avg_frame_rate=30000/1001\nbit_rate=799232\nduration=2.002000\n[SIDE_DATA]\n\
             side_data_type=Display Matrix\nrotation=90\n[/SIDE_DATA]\n[/STREAM]\n\
             [STREAM]\nindex=1\ncodec_type=audio\ncodec_name=aac\nsample_rate=48000\n\
-            channels=2\n[/STREAM]\n[FORMAT]\nduration=12.3456\nbit_rate=808672\n[/FORMAT]\n";
+            channels=2\nduration=N/A\nTAG:DURATION=00:00:12.345000000\n[/STREAM]\n\
+            [FORMAT]\nduration=12.3456\nbit_rate=808672\n[/FORMAT]\n";
         let p = Probed::parse(text);
         assert_eq!((p.duration_ms, p.bit_rate), (12_345, 808_672));
         let v = p.video().unwrap();
@@ -1285,6 +1469,10 @@ mod tests {
         assert!(v.is_hdr());
         let a = p.audio().unwrap();
         assert_eq!((a.sample_rate, a.channels), (48_000, 2));
+        // Each stream's own length, from the field or Matroska's tag.
+        assert_eq!((v.duration_ms, a.duration_ms), (2_002, 12_345));
+        assert_eq!(clock_to_ms("01:02:03.5"), 3_723_500);
+        assert_eq!(clock_to_ms("N/A"), 0);
         // Hostile output: bounded, never a panic.
         let junk = format!(
             "[STREAM]\ncodec_name={}\nwidth=-1\navg_frame_rate=1/0\n",
@@ -1403,7 +1591,7 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap_err();
-        assert!(e.to_string().contains("timed out"), "{e}");
+        assert_eq!(e.code(), "limit.time", "{e}");
         assert!(start.elapsed() < Duration::from_secs(10));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1566,7 +1754,7 @@ mod tests {
         let start = Instant::now();
         let cmd = shell("ping -n 30 127.0.0.1", "sleep 30; true");
         let e = run_process("ffmpeg", cmd, &[], 1 << 20, Duration::from_millis(300)).unwrap_err();
-        assert!(e.to_string().contains("timed out"), "{e}");
+        assert_eq!(e.code(), "limit.time", "{e}");
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "{:?}",
@@ -1668,7 +1856,7 @@ mod tests {
         let e = f
             .run(&args, &[], 1024, Duration::from_millis(500))
             .unwrap_err();
-        assert!(e.to_string().contains("timed out"), "{e}");
+        assert_eq!(e.code(), "limit.time", "{e}");
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

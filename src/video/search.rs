@@ -84,6 +84,8 @@ pub(crate) struct Searcher<'a> {
     pub(crate) hdr: bool,
     pub(crate) windows: Vec<(u64, u64)>,
     pub(crate) deadline: Instant,
+    /// The video job's time limit, reported when the deadline passes.
+    pub(crate) limit_ms: u64,
 }
 
 impl Searcher<'_> {
@@ -171,7 +173,9 @@ impl Searcher<'_> {
     fn left(&self) -> Result<Duration> {
         let d = self.deadline.saturating_duration_since(Instant::now());
         if d.is_zero() {
-            Err(Error::engine("ffmpeg", "the video time limit ran out"))
+            Err(Error::Timeout {
+                limit_ms: self.limit_ms,
+            })
         } else {
             Ok(d)
         }

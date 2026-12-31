@@ -46,7 +46,9 @@ jobs:
         run: choco install ffmpeg -y --no-progress
       - name: Require ffmpeg in tests
         shell: bash
-        run: echo "MEDIA_FORGE_REQUIRE_FFMPEG=1" >> "$GITHUB_ENV"
+        run: |
+          echo "MEDIA_FORGE_REQUIRE_FFMPEG=1" >> "$GITHUB_ENV"
+          ffmpeg -hide_banner -version | head -n 1
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy (default features)
@@ -61,6 +63,14 @@ jobs:
         run: cargo test --all-features
       - name: Test (no default features)
         run: cargo test --no-default-features
+      # A video job whose output folder fills up: a 1 MiB file system.
+      - name: Video job out of disk (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo mkdir -p /mnt/mf-full
+          sudo mount -t tmpfs -o size=1m tmpfs /mnt/mf-full
+          sudo chown "$(id -u):$(id -g)" /mnt/mf-full
+          MF_TEST_FULL_DISK=/mnt/mf-full cargo test --test media_cases -- --ignored --exact a_video_job_out_of_disk_fails_cleanly --nocapture
       - name: Crash tests (outage)
         run: cargo test --no-default-features --features hash --test crash
         env:

@@ -119,6 +119,10 @@ fn io(what: &str, e: &std::io::Error) -> Error {
     Error::service(format!("{what}: {e}"))
 }
 
+/// Bytes a second an upload must keep up on average, after the handshake
+/// timeout's worth of grace.
+const MIN_UPLOAD_RATE: u64 = 1 << 20;
+
 /// One side of a connection: frames out and in, sealed once the
 /// handshake has given a session.
 struct Conn {
@@ -140,6 +144,26 @@ impl Conn {
             session: None,
             deadline: Some(Instant::now() + limit),
         }
+    }
+
+    /// Receive `size` bytes of `Data` into `w`, at no less than
+    /// [`MIN_UPLOAD_RATE`] on average after `grace`: a sender that goes
+    /// quiet does not hold the connection until the idle limit.
+    fn recv_upload(
+        &mut self,
+        size: u64,
+        w: &mut dyn Write,
+        grace: Duration,
+        idle: Duration,
+    ) -> Result<[u8; 32]> {
+        let allowed = grace + Duration::from_secs(size / MIN_UPLOAD_RATE);
+        self.deadline = Some(Instant::now() + allowed);
+        let r = self.recv_data(size, w);
+        self.deadline = None;
+        self.stream
+            .set_timeout(idle)
+            .map_err(|e| io("timeout", &e))?;
+        r
     }
 
     /// The handshake is done: each read and write may now take `timeout`.

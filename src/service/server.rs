@@ -148,11 +148,13 @@ impl Server {
 
     /// Serve until the process ends, on the calling thread.
     pub fn serve(self) -> Result<()> {
+        prepare_work_dir(&self.ctx)?;
         self.serve_until(&AtomicBool::new(false))
     }
 
     /// Serve on a thread of its own; the handle stops it.
     pub fn spawn(self) -> Result<ServerHandle> {
+        prepare_work_dir(&self.ctx)?;
         let stop = Arc::new(AtomicBool::new(false));
         let wake = match &self.listener {
             Listener::Tcp(l) => Wake::Tcp(l.local_addr().map_err(|e| io("address", &e))?),
@@ -174,6 +176,7 @@ impl Server {
     fn serve_until(self, stop: &AtomicBool) -> Result<()> {
         let Server { listener, ctx } = self;
         let shared = Arc::new(ctx);
+        let mut pause = Duration::ZERO;
         loop {
             let accepted = match &listener {
                 Listener::Tcp(l) => l.accept().map(|(s, _)| {
@@ -187,10 +190,28 @@ impl Server {
                 return Ok(());
             }
             let stream = match accepted {
-                Ok(s) => s,
-                // A peer that reset before accept, or a full descriptor
-                // table: keep serving.
-                Err(_) => continue,
+                Ok(s) => {
+                    pause = Duration::ZERO;
+                    s
+                }
+                // A peer that reset before accept: try again at once.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                // A full descriptor table, or another failure that does not
+                // clear at once: keep serving, with a growing pause.
+                Err(_) => {
+                    pause = (pause * 2).clamp(Duration::from_millis(10), Duration::from_secs(1));
+                    std::thread::sleep(pause);
+                    continue;
+                }
             };
             let ctx = Arc::clone(&shared);
             let n = ctx.connections.fetch_add(1, Ordering::SeqCst);
@@ -202,15 +223,17 @@ impl Server {
                     .observe(|o| o.security(&SecurityEvent::ConnectionLimit { peer }));
                 continue;
             }
+            // The place is given back however the connection ends, a
+            // panic included.
+            let place = Place(Arc::clone(&ctx));
             let spawned = std::thread::Builder::new()
                 .name("media-forge-conn".into())
                 .spawn(move || {
+                    let _place = place;
                     let _ = serve_conn(&ctx, stream);
-                    ctx.connections.fetch_sub(1, Ordering::SeqCst);
                 });
-            if spawned.is_err() {
-                shared.connections.fetch_sub(1, Ordering::SeqCst);
-            }
+            // A thread that could not start dropped its place with it.
+            drop(spawned);
         }
     }
 }
@@ -365,7 +388,7 @@ fn serve_conn(ctx: &Ctx, stream: Stream) -> Result<()> {
             Message::Capabilities => capabilities(ctx, &mut c),
             Message::Image { request, size } => {
                 let limit = ctx.forge.config().limits.image_bytes;
-                match receive_bytes(&mut c, size, limit)? {
+                match receive_bytes(ctx, &mut c, size, limit)? {
                     Some(bytes) => image(&forge, &mut c, &bytes, &request),
                     None => {
                         refused(JobKind::Image, size, limit);
@@ -375,7 +398,7 @@ fn serve_conn(ctx: &Ctx, stream: Stream) -> Result<()> {
             }
             Message::Deferred { recipe, size } => {
                 let limit = ctx.forge.config().limits.image_bytes;
-                match receive_bytes(&mut c, size, limit)? {
+                match receive_bytes(ctx, &mut c, size, limit)? {
                     Some(bytes) => deferred(&forge, &mut c, &bytes, recipe),
                     None => {
                         refused(JobKind::Image, size, limit);
@@ -421,7 +444,7 @@ fn failed(c: &mut Conn, e: &Error) -> Result<()> {
 
 /// Accept or refuse `size` bytes against `limit`, then read them.
 /// `Ok(None)` when refused (the refusal was sent).
-fn receive_bytes(c: &mut Conn, size: u64, limit: u64) -> Result<Option<Vec<u8>>> {
+fn receive_bytes(ctx: &Ctx, c: &mut Conn, size: u64, limit: u64) -> Result<Option<Vec<u8>>> {
     if size == 0 || size > limit {
         failed(c, &refusal(size, limit))?;
         return Ok(None);
@@ -434,7 +457,7 @@ fn receive_bytes(c: &mut Conn, size: u64, limit: u64) -> Result<Option<Vec<u8>>>
             budget: limit,
         })
     })?;
-    c.recv_data(size, &mut bytes)?;
+    c.recv_upload(size, &mut bytes, ctx.handshake_timeout, ctx.idle_timeout)?;
     Ok(Some(bytes))
 }
 
@@ -517,14 +540,6 @@ fn media(
         forge.security_for(kind, &e);
         return failed(c, &e);
     }
-    let Some(_slot) = Slot::take(&ctx.media_jobs, ctx.max_media_jobs) else {
-        return failed(
-            c,
-            &Error::Busy {
-                retry_after_ms: 5_000,
-            },
-        );
-    };
     let mut name = String::from("job-");
     for b in &protocol::nonce()?[..12] {
         name.push_str(&format!("{b:02x}"));
@@ -538,9 +553,19 @@ fn media(
     {
         let file = std::fs::File::create(&input).map_err(|e| io("create input", &e))?;
         let mut w = std::io::BufWriter::new(file);
-        c.recv_data(size, &mut w)?;
+        c.recv_upload(size, &mut w, ctx.handshake_timeout, ctx.idle_timeout)?;
         std::io::Write::flush(&mut w).map_err(|e| io("write input", &e))?;
     }
+    // A slot is taken once the input is in: a client that is slow to send
+    // holds no job slot.
+    let Some(_slot) = Slot::take(&ctx.media_jobs, ctx.max_media_jobs) else {
+        return failed(
+            c,
+            &Error::Busy {
+                retry_after_ms: 5_000,
+            },
+        );
+    };
     let manifest = match run(&input, &out) {
         Ok(m) => m,
         Err(e) => return failed(c, &e),
@@ -557,6 +582,62 @@ fn media(
         c.send_data(std::io::BufReader::new(file), f.bytes)?;
     }
     c.send(&Message::Done)
+}
+
+/// Make the work folder ready before serving: created private to this user
+/// (on Unix, mode 0700, and refused when another user owns it, since the
+/// default is a fixed name in a shared temp folder), and job folders a
+/// crash left there removed once they are older than twice the video time
+/// limit, or a day.
+fn prepare_work_dir(ctx: &Ctx) -> Result<()> {
+    let dir = &ctx.work_dir;
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| io("create work folder", &e))?;
+        let m = std::fs::symlink_metadata(dir).map_err(|e| io("work folder", &e))?;
+        if !m.is_dir() || m.uid() != crate::sys::own_uid() {
+            return Err(Error::service(format!(
+                "work folder {} is not a folder of this user",
+                dir.display()
+            )));
+        }
+        if m.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| io("work folder", &e))?;
+        }
+    }
+    #[cfg(not(all(unix, target_pointer_width = "64")))]
+    std::fs::create_dir_all(dir).map_err(|e| io("create work folder", &e))?;
+    let limit = ctx.forge.config().limits.video_time_ms;
+    let stale = Duration::from_millis(limit.saturating_mul(2)).max(Duration::from_secs(86_400));
+    let entries = std::fs::read_dir(dir).map_err(|e| io("read work folder", &e))?;
+    for e in entries.flatten() {
+        let old = e
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_dir)
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > stale);
+        if old && e.file_name().to_string_lossy().starts_with("job-") {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    Ok(())
+}
+
+/// A connection's place in `connections`, given back on drop.
+struct Place(Arc<Ctx>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// One of `max` slots, released on drop.

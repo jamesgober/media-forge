@@ -550,7 +550,7 @@ mod video {
     /// The message of a job stopped at its time limit: by the ffmpeg run's
     /// own timer or by the job's budget, whichever came first.
     fn stopped_for_time(message: &str) -> bool {
-        message.contains("timed out and was stopped") || message.contains("time limit ran out")
+        message.contains("job stopped after its")
     }
 
     fn no_partial_files(dir: &Path) {
@@ -672,7 +672,8 @@ mod video {
         let out = dir.join("o3");
         let t = Instant::now();
         let e = media_forge::video::process_with(&c, &slow, &out).unwrap_err();
-        assert_eq!(e.code(), "engine.failed", "{e}");
+        assert_eq!(e.code(), "limit.time", "{e}");
+        assert!(e.to_string().contains("1500 ms"), "the job's limit: {e}");
         assert!(stopped_for_time(&e.to_string()), "{e}");
         assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
         no_partial_files(&out);
@@ -793,7 +794,8 @@ mod video {
         let out = dir.join("o");
         let t = Instant::now();
         let e = media_forge::audio::process_with(&c, &src, &out).unwrap_err();
-        assert_eq!(e.code(), "engine.failed", "{e}");
+        assert_eq!(e.code(), "limit.time", "{e}");
+        assert!(e.to_string().contains("400 ms"), "the job's limit: {e}");
         assert!(stopped_for_time(&e.to_string()), "{e}");
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         no_partial_files(&out);

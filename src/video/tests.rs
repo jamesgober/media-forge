@@ -770,6 +770,8 @@ fn test_per_title_ssimulacra2_search() {
         hdr: false,
         windows: super::search::windows(3_000),
         deadline: Instant::now() + Duration::from_secs(120),
+
+        limit_ms: 600_000,
     };
     let mut config = Config::default();
     let enc = Encoders { av1: None };
@@ -836,6 +838,8 @@ fn test_per_title_ssimulacra2_search_on_hdr() {
         hdr: true,
         windows: super::search::windows(3_000),
         deadline: Instant::now() + Duration::from_secs(120),
+
+        limit_ms: 600_000,
     };
     let mut config = Config::default();
     config.video.ladder = vec![Rung {
@@ -852,5 +856,48 @@ fn test_per_title_ssimulacra2_search_on_hdr() {
         .find(&config, &r, &options, &Encoders { av1: None })
         .unwrap();
     assert!(q.met && q.score >= q.target, "{q:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A finished rendition whose length is not the source's is refused.
+#[test]
+fn test_a_rendition_is_held_to_the_source_length() {
+    if !ffmpeg_ok() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mf-video-length-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip = dir.join("r.mp4");
+    let o = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg("testsrc2=size=64x64:rate=25:duration=2")
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&clip)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let ff = Ffmpeg::find(None).unwrap();
+    let r = PlannedRendition {
+        width: 64,
+        height: 64,
+        short_edge: 64,
+        codec: VideoCodec::H264,
+        max_kbps: 1_000,
+        sar: (1, 1),
+    };
+    let limits = Limits::default();
+    verify(&ff, &clip, &r, 2_000, false, &limits).unwrap();
+    for source_ms in [1_000, 4_000] {
+        let e = verify(&ff, &clip, &r, source_ms, false, &limits).unwrap_err();
+        assert!(e.to_string().contains("duration"), "{source_ms}: {e}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

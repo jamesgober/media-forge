@@ -186,3 +186,63 @@ fn add_alpha<T: Sample>(f: Frame<T>, alpha: &[T]) -> Result<Frame<T>> {
         .with_bit_depth(depth)?
         .with_color(color))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::yuv::{ChromaPosition, Subsampling};
+    use crate::frame::Layout;
+
+    fn alpha_plane(bit_depth: u8, full_range: bool, y: Vec<u16>) -> Yuv {
+        Yuv {
+            width: y.len() as u32,
+            height: 1,
+            bit_depth,
+            subsampling: Subsampling::I400,
+            position: ChromaPosition::Vertical,
+            matrix: 2,
+            full_range,
+            primaries: 2,
+            transfer: 2,
+            y,
+            u: Vec::new(),
+            v: Vec::new(),
+        }
+    }
+
+    fn alpha_of(rgb: Rgb) -> Vec<u32> {
+        match rgb {
+            Rgb::U8(f) => f.as_slice().chunks(4).map(|p| u32::from(p[3])).collect(),
+            Rgb::U16(f) => f.as_slice().chunks(4).map(|p| u32::from(p[3])).collect(),
+        }
+    }
+
+    /// Limited-range alpha runs from 16 to 235 (scaled for depth): those
+    /// are clear and opaque, not 6 % and 92 %.
+    #[test]
+    fn test_alpha_follows_its_range() {
+        let rgb8 = || Rgb::U8(Frame::<u8>::new(3, 1, Layout::Rgb).unwrap());
+        let limited = alpha_plane(8, false, vec![16, 235, 126]);
+        assert_eq!(
+            alpha_of(attach_alpha(rgb8(), &limited).unwrap()),
+            [0, 255, 128]
+        );
+        let full = alpha_plane(8, true, vec![16, 235, 126]);
+        assert_eq!(
+            alpha_of(attach_alpha(rgb8(), &full).unwrap()),
+            [16, 235, 126]
+        );
+        // 10-bit limited: 64 to 940, into a 10-bit picture.
+        let rgb10 = Rgb::U16(
+            Frame::<u16>::new(2, 1, Layout::Rgb)
+                .unwrap()
+                .with_bit_depth(10)
+                .unwrap(),
+        );
+        let limited10 = alpha_plane(10, false, vec![64, 940]);
+        assert_eq!(
+            alpha_of(attach_alpha(rgb10, &limited10).unwrap()),
+            [0, 1023]
+        );
+    }
+}

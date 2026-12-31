@@ -171,6 +171,38 @@ pub(crate) struct ChildLimits {
     pub(crate) watch_memory: Option<u64>,
 }
 
+/// Environment variables a child process keeps; every other one of the
+/// host's (keys, tokens) is left out. What remains finds system libraries
+/// and temporary folders, and the crate's own `MEDIA_FORGE_SIMD`.
+const KEEP_ENV: [&str; 13] = [
+    "PATH",
+    "SystemRoot",
+    "windir",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "FONTCONFIG_FILE",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "MEDIA_FORGE_SIMD",
+];
+
+/// A command for a child process (ffmpeg, ffprobe, the isolated worker)
+/// with only the variables of [`KEEP_ENV`] from this process's environment.
+pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.env_clear();
+    for k in KEEP_ENV {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    cmd
+}
+
 /// Set up a command before it is spawned. Unix: a new process group and
 /// the limits, applied between fork and exec. Windows: nothing; the limits
 /// come with `contain` right after the spawn.
@@ -434,6 +466,13 @@ pub(crate) fn can_reach(pid: u32) -> Option<(bool, bool)> {
     }
 }
 
+/// The effective user id of this process (Unix).
+#[cfg(all(unix, target_pointer_width = "64"))]
+#[cfg_attr(not(feature = "service"), allow(dead_code))]
+pub(crate) fn own_uid() -> u32 {
+    unix::own_uid()
+}
+
 /// True when this process may map writable executable memory.
 pub(crate) fn can_map_executable() -> bool {
     #[cfg(windows)]
@@ -447,5 +486,32 @@ pub(crate) fn can_map_executable() -> bool {
     #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_children_get_only_the_kept_environment() {
+        // cargo runs tests with its own variables set; none may reach a child.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let mut cmd = if cfg!(windows) {
+            let mut c = super::command("cmd.exe");
+            c.args(["/d", "/c", "set"]);
+            c
+        } else {
+            super::command("/usr/bin/env")
+        };
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let name = line.split('=').next().unwrap_or("");
+            assert!(!name.starts_with("CARGO"), "{line}");
+        }
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("PATH=") || l.starts_with("Path=")),
+            "{text}"
+        );
     }
 }
