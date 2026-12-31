@@ -28,6 +28,10 @@
 - Two jobs at once on one original both stay in its manifest: a `Forge`
   reads, merges and writes it under a lock per original. Processes that
   share a store should leave the manifests to one of them.
+- `metadata::strip` keeps the JFIF header without its thumbnail and drops
+  JFXX extensions, which only carry thumbnails.
+- PNG encoding keeps an RGB picture with a colour profile as RGB even when
+  every pixel is grey, so the profile still matches the samples.
 - Service: `handshake_timeout` is one deadline for the whole handshake,
   and a client's `connect_timeout` likewise; each read and write gets only
   the time left. `ServerHandle::stop` returns for a server bound to

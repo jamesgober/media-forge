@@ -147,8 +147,18 @@ fn strip_jpeg(data: &[u8]) -> Result<Vec<u8>> {
         }
         let seg = data.get(i..i + 2 + len).ok_or_else(trunc)?;
         let body = &seg[4..];
+        // The JFIF header is kept without its thumbnail (which may show
+        // the picture before it was cropped); its extension, JFXX, only
+        // carries thumbnails and is dropped.
+        let jfif;
+        let seg = if marker == 0xE0 && body.starts_with(b"JFIF\0") && body.len() > 14 {
+            jfif = [&[0xFF, 0xE0, 0, 16][..], &body[..12], &[0, 0]].concat();
+            &jfif[..]
+        } else {
+            seg
+        };
         let keep = match marker {
-            0xE0 => body.starts_with(b"JFIF\0") || body.starts_with(b"JFXX\0"),
+            0xE0 => body.starts_with(b"JFIF\0"),
             0xE1 => {
                 if let Some(tiff) = body.strip_prefix(&EXIF_ID[..]) {
                     take_orientation(&mut orientation, body, tiff, EXIF_ID.len() + TIFF_LEN);

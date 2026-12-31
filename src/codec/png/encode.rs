@@ -87,7 +87,8 @@ pub fn encode(pixels: &Pixels, options: &EncodeOptions) -> Result<Vec<u8>> {
             let f = f.as_ref();
             if options.reduce && f.as_slice().iter().all(|&v| v >> 8 == v & 0xFF) {
                 let narrow: Vec<u8> = f.as_slice().iter().map(|&v| (v >> 8) as u8).collect();
-                let f8 = Frame::from_vec(f.width(), f.height(), f.layout(), narrow)?;
+                let f8 = Frame::from_vec(f.width(), f.height(), f.layout(), narrow)?
+                    .with_color(f.color().clone());
                 (plan_u8(&f8, true), f.color().clone())
             } else {
                 (plan_u16(f), f.color().clone())
@@ -191,6 +192,9 @@ fn plan_u16(f: &Frame<u16>) -> Plan {
 }
 
 fn plan_u8(f: &Frame<u8>, reduce: bool) -> Plan {
+    // A colour profile describes colour samples: an RGB picture with one
+    // stays RGB, as PNG allows only a grey profile on grey samples.
+    let grey_ok = f.color().icc.is_none();
     let (w, h) = (f.width(), f.height());
     let mut layout = f.layout();
     let mut data: Vec<u8> = f.as_slice().to_vec();
@@ -207,7 +211,7 @@ fn plan_u8(f: &Frame<u8>, reduce: bool) -> Plan {
                 .collect();
             layout = layout.without_alpha();
         }
-        if !layout.is_gray() {
+        if !layout.is_gray() && grey_ok {
             let ch = layout.channels();
             if data.chunks_exact(ch).all(|p| p[0] == p[1] && p[1] == p[2]) {
                 data = data
