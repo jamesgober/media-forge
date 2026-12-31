@@ -208,7 +208,8 @@ fn valid_audio_without_an_exact_duration_is_accepted() {
         ),
         (
             "ogg.ogg",
-            &["-f", "lavfi", "-i", src, "-c:a", "libvorbis"][..],
+            // Opus in Ogg: every ffmpeg the audio jobs run on has libopus.
+            &["-f", "lavfi", "-i", src, "-c:a", "libopus", "-b:a", "96k"][..],
         ),
         ("wav.wav", &["-f", "lavfi", "-i", src][..]),
         ("aiff.aiff", &["-f", "lavfi", "-i", src][..]),
