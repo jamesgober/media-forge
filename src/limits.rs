@@ -36,6 +36,19 @@ pub(crate) fn charge_cpu_ns(ns: u64) {
     CHARGED.with(|c| c.set(c.get().saturating_add(ns)));
 }
 
+/// Charge to the calling thread's work CPU time that other threads already
+/// counted in the job's [`Deadline`] (the helpers that built its
+/// renditions), so the job's total CPU time has it while its budget does
+/// not count it twice.
+#[cfg_attr(not(feature = "hash"), allow(dead_code))]
+pub(crate) fn charge_counted_cpu_ns(ns: u64) {
+    charge_cpu_ns(ns);
+    REPORTED.with(|r| {
+        let (job, last) = r.get();
+        r.set((job, last.saturating_add(ns)));
+    });
+}
+
 /// How many times its CPU-time limit an image job may take in wall time:
 /// the backstop for a job starved of CPU by others.
 pub(crate) const IMAGE_WALL_FACTOR: u64 = 4;
@@ -651,6 +664,32 @@ pub(crate) mod tests {
             (LIMIT..=LIMIT + 4 * (STEP + TICK)).contains(&side_by_side),
             "alone {alone} ms, four threads {side_by_side} ms"
         );
+    }
+
+    /// Helper CPU charged to the job's thread once they are done is in the
+    /// job's total CPU time, and its budget counts it once.
+    #[test]
+    fn test_counted_helper_cpu_is_charged_but_not_counted_twice() {
+        let d = Deadline::after_ms(10_000);
+        let Some(before) = cpu_spent_ns() else {
+            return;
+        };
+        let helper = {
+            let d = d.clone();
+            std::thread::spawn(move || {
+                let from = cpu_spent_ns().unwrap();
+                d.check().unwrap();
+                spin(100);
+                d.settle();
+                cpu_spent_ns().unwrap() - from
+            })
+        };
+        let used = helper.join().unwrap();
+        charge_counted_cpu_ns(used);
+        d.check().unwrap();
+        let spent = d.spent_ms().unwrap();
+        assert!((100..150).contains(&spent), "{spent} ms");
+        assert!(cpu_spent_ns().unwrap() - before >= used);
     }
 
     /// CPU charged from elsewhere (an engine thread, a child) counts.

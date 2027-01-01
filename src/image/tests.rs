@@ -274,13 +274,22 @@ fn test_the_files_are_the_same_whatever_the_number_of_slots() {
     let mut c = Config::default();
     c.set("image.widths", "32, 48, 64, 96").unwrap();
     let original = Original::new(&bytes, &c.limits).unwrap();
+    let cpu = crate::limits::cpu_spent_ns;
+    let from = cpu();
     let alone = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
+    let alone_cpu = from.zip(cpu()).map(|(a, b)| b - a);
     assert_eq!(alone.renditions.len(), 12);
     let biggest = 96 * 72 * side::RENDITION_BYTES_PER_PIXEL;
     for (threads, memory) in [(1, u64::MAX), (8, u64::MAX), (8, 2 * biggest)] {
         let slots = Counted::new(threads, memory);
+        let from = cpu();
         let out = run(&c, &BTreeMap::new(), &original, &Request::default(), &slots).unwrap();
         assert_eq!(out, alone, "{threads} threads, {memory} bytes");
+        // The job's thread reports the helpers' CPU time as its own (the
+        // same work takes about the same CPU time however it is shared).
+        if let (Some(alone_cpu), Some((a, b))) = (alone_cpu, from.zip(cpu())) {
+            assert!(4 * (b - a) >= 3 * alone_cpu, "{} of {alone_cpu}", b - a);
+        }
         let most = *slots.most.lock().unwrap();
         // Helpers ran, never more than allowed, each counting its
         // rendition's memory, and all were given back.

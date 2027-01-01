@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::num::NonZero;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::Scope;
 
@@ -127,6 +128,8 @@ struct Work<'a, S, B> {
     slots: &'a dyn Slots,
     size: S,
     build: B,
+    /// The CPU time the helpers used, in nanoseconds, for the job's total.
+    helpers_cpu: AtomicU64,
 }
 
 /// Build the outputs the plan builds now (and the anchors they start
@@ -208,6 +211,7 @@ where
         slots,
         size,
         build,
+        helpers_cpu: AtomicU64::new(0),
     };
     std::thread::scope(|scope| {
         loop {
@@ -231,6 +235,9 @@ where
             work.one(i);
         }
     });
+    // The helpers counted their CPU in the job's budget as they went; the
+    // job's thread takes it into its total too (the observer reports it).
+    crate::limits::charge_counted_cpu_ns(work.helpers_cpu.into_inner());
     let st = work
         .state
         .into_inner()
@@ -276,9 +283,14 @@ where
                 continue;
             }
             scope.spawn(move || {
+                let from = crate::limits::cpu_spent_ns();
                 self.one(i);
                 drop(slot);
                 self.spread(scope);
+                if let (Some(a), Some(b)) = (from, crate::limits::cpu_spent_ns()) {
+                    self.helpers_cpu
+                        .fetch_add(b.saturating_sub(a), Ordering::Relaxed);
+                }
             });
         }
     }
