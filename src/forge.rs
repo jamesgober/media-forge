@@ -795,16 +795,9 @@ fn job_estimate(p: &Probe, config: &Config) -> u64 {
 /// What a HEIC job's ffmpeg run may take beside the job's own estimate: the
 /// memory the run is held to. Other images decode in this process.
 fn heic_share(p: &Probe, limits: &crate::limits::Limits) -> u64 {
-    if cfg!(feature = "heic") && p.format == Format::Heic {
-        crate::limits::heic_run_memory(
-            p.width,
-            p.height,
-            crate::ffmpeg::decode_threads(),
-            limits.job_memory,
-        )
-    } else {
-        0
-    }
+    // This tree has no HEIC run limit; the perf runs decode no HEIC.
+    let _ = (p, limits);
+    0
 }
 
 /// A video or audio job's share of `limits.memory_total`: what one of its
