@@ -158,13 +158,14 @@ fn rename_way() -> u8 {
     }
 }
 
-/// Open the plain file `path`, never a link or anything else: refused with
-/// `InvalidInput` unless the name is itself a plain file and the file
-/// opened is that same file. For reading, or with `flush` on Windows for
-/// flushing it to disk, which needs write access there: nothing is written
-/// through the handle, and a link at the name is opened as the link, which
-/// is then refused.
-pub(crate) fn open_plain(path: &Path, flush: bool) -> io::Result<std::fs::File> {
+/// Open the plain file `path` that is there, never a link or anything
+/// else: refused with `InvalidInput` unless the name is itself a plain file
+/// and the file opened is that same file. To read, or with `write` also
+/// with write access, which a lock needs on some network file systems and
+/// a flush needs on Windows. Nothing is made, emptied or written: a link at
+/// the name is opened as the link (Windows) or not at all (Unix), and
+/// refused.
+pub(crate) fn open_plain(path: &Path, write: bool) -> io::Result<std::fs::File> {
     let not_plain = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -175,17 +176,17 @@ pub(crate) fn open_plain(path: &Path, flush: bool) -> io::Result<std::fs::File> 
         return Err(not_plain());
     }
     let mut o = std::fs::OpenOptions::new();
-    o.read(true);
+    o.read(true).write(write);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         o.custom_flags(windows::FILE_FLAG_OPEN_REPARSE_POINT);
-        if flush {
-            o.write(true);
-        }
     }
-    #[cfg(not(windows))]
-    let _ = flush;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(O_NOFOLLOW);
+    }
     let f = o.open(path)?;
     if !f.metadata()?.is_file() {
         return Err(not_plain());
@@ -200,6 +201,53 @@ pub(crate) fn open_plain(path: &Path, flush: bool) -> io::Result<std::fs::File> 
     }
     Ok(f)
 }
+
+/// `open` refuses a link at the name instead of following it. Where its
+/// value is not known here it is 0, and a link put at the name after the
+/// look is found by the id check instead.
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64")
+))]
+const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "aarch64", target_arch = "arm")
+))]
+const O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: i32 = 0x100;
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW: i32 = 0;
 
 fn move_no_replace(from: &Path, to: &Path, link: bool) -> io::Result<()> {
     #[cfg(windows)]
@@ -877,8 +925,8 @@ mod tests {
         #[cfg(windows)]
         let made = std::os::windows::fs::symlink_file(&f, d.join("l"));
         if made.is_ok() {
-            for flush in [false, true] {
-                let e = super::open_plain(&d.join("l"), flush).unwrap_err();
+            for write in [false, true] {
+                let e = super::open_plain(&d.join("l"), write).unwrap_err();
                 assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
             }
         } else {
