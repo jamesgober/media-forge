@@ -43,8 +43,9 @@
   (`start=from 1080x810`, or `start=fixed`), and a file built alone
   repeats its anchor's search first, so it is still the same bytes as in a
   run. A search from an anchor's result that stops on a pass in the upper
-  half of the window tries one quality lower, if that was not tried, and
-  keeps it when it still meets the target. On five generated 12 and 24 MP
+  half of the window halves the gap between the highest quality seen to
+  fail and the pass, at most three more encodes, and keeps the lowest
+  quality that still meets the target. On five generated 12 and 24 MP
   pictures, from fine detail to smooth skin and sky, JPEG and WebP at
   every default width took 27% fewer encodes (206 instead of 281), every
   file meeting its target as before, with total size from 5.7% smaller to
