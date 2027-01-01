@@ -3184,7 +3184,10 @@ pub(crate) mod tests {
     /// Keeps `name` in `dir` from being removed until it goes: a handle
     /// without delete sharing on Windows, a folder without the right to
     /// change it elsewhere.
-    struct Held(#[allow(dead_code)] Option<std::fs::File>, PathBuf);
+    struct Held(
+        #[allow(dead_code)] Option<std::fs::File>,
+        #[allow(dead_code)] PathBuf,
+    );
 
     fn hold_file(dir: &Path, name: &str) -> Held {
         #[cfg(windows)]
