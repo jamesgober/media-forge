@@ -76,7 +76,7 @@ trace of it. Never enable it in a build that takes uploads.
 | Control | Linux | Windows | macOS |
 |---|---|---|---|
 | Separate process per isolated decode | yes | yes | yes |
-| Memory limit | `RLIMIT_AS` | job object committed-memory limit | physical footprint watched by the parent (D-049); macOS refuses a useful `RLIMIT_AS` |
+| Memory limit | `RLIMIT_AS` | job object committed-memory limit | physical footprint's high mark watched by the parent (D-049); macOS refuses a useful `RLIMIT_AS` |
 | CPU time | `RLIMIT_CPU` | job object CPU limit | `RLIMIT_CPU` |
 | Wall time | parent stops the worker | parent stops the worker | parent stops the worker |
 | No new processes | seccomp, no new privileges | job object, one process | the system's `pure-computation` sandbox profile |
@@ -105,6 +105,13 @@ such runs carry `oom_score_adj` 1000.
   `fstat` is `newfstatat` on newer systems, so the allowlist keeps it;
   given a path instead of an open file it reports whether the path
   exists and its metadata. It cannot open, read or change the file.
+- **On macOS the memory watch is the only bound.** The system allows no
+  useful memory limit, so a run is stopped at the first reading past its
+  budget (readings are at most 20 ms apart) and can go over by what it
+  allocates before then; the overshoot test prints how much. A peak
+  between readings is not missed, since the reading is the footprint's
+  high mark. A run that goes over and finishes before the next reading
+  is not refused: it has ended and let the memory go.
 - **ffmpeg itself is not sandboxed.** It runs as a separate program under
   the limits above, with only the `file` protocol, but without seccomp,
   a sandbox profile or mitigation policies.
