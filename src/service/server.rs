@@ -649,8 +649,25 @@ const JOB_FOLDER_WAIT: Duration = Duration::from_secs(3);
 /// too, so a later start can tell that its job ended and try again.
 fn remove_job_folder(dir: &Path, until: std::time::Instant) {
     loop {
+        // What cannot be listed or looked at counts as held: the liveness
+        // file stays, so a later start tries again.
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                if std::time::Instant::now() >= until {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
         let mut held = false;
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                held = true;
+                continue;
+            };
             if entry.file_name() == crate::outdir::ALIVE {
                 continue;
             }
@@ -726,6 +743,29 @@ mod job_folder_tests {
     /// What the system will not yet let the server remove keeps the job
     /// folder's liveness file, so a later start can tell that its job
     /// ended; once free, the folder goes.
+    /// A job folder whose entries cannot be listed keeps its liveness
+    /// file: what could not be looked at is not taken as gone.
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    #[test]
+    fn test_a_job_folder_that_cannot_be_listed_keeps_its_liveness_file() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::sys::own_uid() == 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mf-jobunlisted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::outdir::ALIVE), b"").unwrap();
+        std::fs::write(dir.join("input"), b"a customer's upload").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        remove_job_folder(&dir, std::time::Instant::now() + Duration::from_millis(200));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(dir.join(crate::outdir::ALIVE).exists());
+        assert!(dir.join("input").exists());
+        remove_job_folder(&dir, std::time::Instant::now() + Duration::from_millis(200));
+        assert!(!dir.exists());
+    }
+
     #[test]
     fn test_a_job_folder_that_keeps_anything_keeps_its_liveness_file() {
         #[cfg(all(unix, target_pointer_width = "64"))]
