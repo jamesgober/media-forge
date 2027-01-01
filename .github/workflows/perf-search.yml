@@ -76,6 +76,7 @@ jobs:
           done
       - name: Peak memory before and after
         run: |
+          set -o pipefail
           (cd bench-compare && cargo build --release)
           (cd ../base/bench-compare && cargo build --release)
           # The before tree builds one rendition at a time whatever it is
@@ -83,8 +84,9 @@ jobs:
           # most memory side by side, not for time.
           for v in "before 1" "anchored 1" "side-by-side 0" "8-helpers 9"; do
             set -- $v
-            b=bench-compare/target/release/bench-compare
-            [ "$1" = before ] && b=../base/bench-compare/target/release/bench-compare
+            b=bench-compare/target/release/media-forge-bench-compare
+            [ "$1" = before ] && b=../base/bench-compare/target/release/media-forge-bench-compare
+            test -x "$b"
             echo "### peak memory, $1" | tee -a results.md
             BENCH_WORKERS=$2 BENCH_VERBOSE=1 "$b" --memory pics 5 --cap-gb 12 2>&1 | tee -a results.md || echo "(a bound was broken)" | tee -a results.md
           done
