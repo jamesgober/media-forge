@@ -190,7 +190,12 @@ How a rendition is made: the original is decoded once, converted to 16-bit sRGB,
 
 ### Manifest
 
-One record per original, JSON, written by `Manifest::to_json()` and read by `Manifest::from_json()` (strict: unknown versions, unknown fields and malformed values are refused). Hosts that own storage keep it however they like; `LocalStore` keeps one file per original. **(in)**: `manifest::{Manifest, Original, Placeholder, Entry, Built, MANIFEST_VERSION}`, `Entry::planned` for a rendition of a plan.
+One record per original, JSON, written by `Manifest::to_json()` and read by `Manifest::from_json()`. Hosts that own storage keep it however they like; `LocalStore` keeps one file per original. **(in)**: `manifest::{Manifest, Original, Placeholder, Entry, Built, MANIFEST_VERSION}`, `Entry::planned` for a rendition of a plan, `Built::lossless` and `Built::lossy` for a built file.
+
+The format's rules, for any reader:
+
+- `manifest` is the format's version, 2 since the anchored search. A reader refuses a version it does not know, and from version 2 on ignores any field it does not know, wherever it is, so later versions add fields without breaking readers of this one. A malformed value, a duplicate key or a missing required field is still refused. `from_json` also reads version 1, as strictly as before (unknown fields refused), and takes `met` from its score and target.
+- A lossy built file has `score`, `target` and `met` together, and `met` is true exactly when `score >= target`; a lossless one has none of the three. A file whose best quality missed the target is kept with `met: false`, and its score is stored below the target. A misspelt or missing one of the three is refused, not read as a lossless file.
 
 ### Plan **(in)**
 
@@ -198,8 +203,8 @@ One record per original, JSON, written by `Manifest::to_json()` and read by `Man
 
 ```json
 {
-  "manifest": 1,
-  "pipeline": 1,
+  "manifest": 2,
+  "pipeline": 3,
   "original": {
     "key": "9f2c...e1",
     "format": "heic",
@@ -224,7 +229,8 @@ One record per original, JSON, written by `Manifest::to_json()` and read by `Man
       "content": "61a0...",
       "bytes": 148213,
       "score": 86.2,
-      "target": 85.0
+      "target": 85.0,
+      "met": true
     },
     {
       "state": "deferred",

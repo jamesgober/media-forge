@@ -3,8 +3,11 @@
 //! content id. Hosts keep it however they like; `LocalStore` keeps one file
 //! per original.
 //!
-//! Reading is strict: an unknown manifest version, an unknown field or a
-//! malformed value is refused, never guessed at.
+//! Reading refuses an unknown manifest version and a malformed value,
+//! never guessing at either. From version 2 on, a field the reader does not
+//! know is ignored, so a later version can add fields without breaking
+//! readers of this one; version 1 manifests are still read, strictly, as
+//! before.
 
 mod json;
 mod media;
@@ -19,8 +22,9 @@ pub use media::{
     MAX_FILES, MEDIA_MANIFEST_VERSION, MediaFile, MediaManifest, MediaOriginal, MediaRun, Role,
 };
 
-/// Version of the manifest's JSON shape.
-pub const MANIFEST_VERSION: u32 = 1;
+/// Version of the manifest's JSON shape, the one [`Manifest::to_json`]
+/// writes. [`Manifest::from_json`] reads this one and version 1.
+pub const MANIFEST_VERSION: u32 = 2;
 
 /// One original and everything derived from it.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,8 +90,10 @@ pub struct Entry {
     pub built: Option<Built>,
 }
 
-/// What is known about a built file.
+/// What is known about a built file. A lossy file has a score, a target
+/// and whether it met it; a lossless one has none of the three.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Built {
     /// Content id (BLAKE3 of the bytes), 64 lowercase hex characters.
     pub content: String,
@@ -97,6 +103,34 @@ pub struct Built {
     pub score: Option<f32>,
     /// The score asked for; `None` for lossless files.
     pub target: Option<f32>,
+    /// Whether `score` reached `target`; `None` for lossless files. A file
+    /// that missed is kept, and its score is stored below the target.
+    pub met: Option<bool>,
+}
+
+impl Built {
+    /// A lossless file: no score, no target.
+    pub fn lossless(content: String, bytes: u64) -> Self {
+        Self {
+            content,
+            bytes,
+            score: None,
+            target: None,
+            met: None,
+        }
+    }
+
+    /// A lossy file that scored `score` against `target`; it met the target
+    /// when `score >= target`.
+    pub fn lossy(content: String, bytes: u64, score: f32, target: f32) -> Self {
+        Self {
+            content,
+            bytes,
+            score: Some(score),
+            target: Some(target),
+            met: Some(score >= target),
+        }
+    }
 }
 
 impl Entry {
@@ -181,10 +215,17 @@ impl Manifest {
                 if !is_hex64(&b.content) {
                     return bad("manifest: bad content id");
                 }
-                if b.score.is_some_and(|s| !s.is_finite())
-                    || b.target.is_some_and(|s| !s.is_finite())
-                {
-                    return bad("manifest: score is not a finite number");
+                match (b.score, b.target, b.met) {
+                    (None, None, None) => {}
+                    (Some(s), Some(t), Some(met)) => {
+                        if !s.is_finite() || !t.is_finite() {
+                            return bad("manifest: score is not a finite number");
+                        }
+                        if met != (s >= t) {
+                            return bad("manifest: met does not agree with score and target");
+                        }
+                    }
+                    _ => return bad("manifest: score, target and met go together"),
                 }
             }
         }
@@ -254,6 +295,9 @@ impl Manifest {
                 if let Some(t) = b.target {
                     o.push_str(&format!(",\n      \"target\": {t}"));
                 }
+                if let Some(met) = b.met {
+                    o.push_str(&format!(",\n      \"met\": {met}"));
+                }
             }
             o.push_str("\n    }");
         }
@@ -265,19 +309,25 @@ impl Manifest {
         Ok(o)
     }
 
-    /// Read a manifest written by [`Manifest::to_json`]. Refuses unknown
-    /// versions and fields.
+    /// Read a manifest written by [`Manifest::to_json`], of this version or
+    /// version 1. Refuses any other version. Ignores fields it does not
+    /// know from version 2 on, and refuses them in version 1, which gets
+    /// `met` from its score and target.
     pub fn from_json(text: &[u8]) -> Result<Self> {
         let root = obj(json::parse(text)?, "manifest: not an object")?;
         let mut r = Fields::new(root);
-        if r.u64("manifest")? != u64::from(MANIFEST_VERSION) {
-            return Err(Error::corrupt("manifest: unknown manifest version"));
-        }
+        let version = r.u64("manifest")?;
+        let strict = match version {
+            1 => true,
+            2 => false,
+            _ => return Err(Error::corrupt("manifest: unknown manifest version")),
+        };
+        r.strict = strict;
         let pipeline = r.u32("pipeline")?;
-        let mut g = Fields::new(obj(
-            r.take("original")?,
-            "manifest: original is not an object",
-        )?);
+        let mut g = Fields::with(
+            obj(r.take("original")?, "manifest: original is not an object")?,
+            strict,
+        );
         let original = Original {
             key: OriginalKey::parse(&g.string("key")?)
                 .map_err(|_| Error::corrupt("manifest: bad original key"))?,
@@ -293,7 +343,7 @@ impl Manifest {
         let placeholder = match r.opt("placeholder") {
             None => None,
             Some(v) => {
-                let mut p = Fields::new(obj(v, "manifest: placeholder is not an object")?);
+                let mut p = Fields::with(obj(v, "manifest: placeholder is not an object")?, strict);
                 let ph = Placeholder {
                     thumbhash: p.string("thumbhash")?,
                     color: p.string("color")?,
@@ -308,7 +358,7 @@ impl Manifest {
         r.done()?;
         let mut renditions = Vec::with_capacity(items.len());
         for item in items {
-            let mut e = Fields::new(obj(item, "manifest: rendition is not an object")?);
+            let mut e = Fields::with(obj(item, "manifest: rendition is not an object")?, strict);
             let state = e.string("state")?;
             let preset = e.string("preset")?;
             let format = e.format("format")?;
@@ -319,12 +369,24 @@ impl Manifest {
             let path = e.string("path")?;
             let recipe = e.string("recipe")?;
             let built = match state.as_str() {
-                "built" => Some(Built {
-                    content: e.string("content")?,
-                    bytes: e.u64("bytes")?,
-                    score: e.opt_f32("score")?,
-                    target: e.opt_f32("target")?,
-                }),
+                "built" => {
+                    let content = e.string("content")?;
+                    let bytes = e.u64("bytes")?;
+                    let score = e.opt_f32("score")?;
+                    let target = e.opt_f32("target")?;
+                    let met = if version == 1 {
+                        score.zip(target).map(|(s, t)| s >= t)
+                    } else {
+                        e.opt_bool("met")?
+                    };
+                    Some(Built {
+                        content,
+                        bytes,
+                        score,
+                        target,
+                        met,
+                    })
+                }
                 "deferred" => None,
                 _ => return Err(Error::corrupt("manifest: unknown rendition state")),
             };
@@ -358,17 +420,33 @@ fn obj(v: Value, why: &'static str) -> Result<Vec<(String, Value)>> {
     }
 }
 
-/// Takes fields out of an object one by one; `done` refuses leftovers.
-struct Fields(Vec<(String, Value)>);
+/// Takes fields out of an object one by one; `done` refuses leftovers when
+/// `strict`, and ignores them otherwise.
+struct Fields {
+    items: Vec<(String, Value)>,
+    strict: bool,
+}
 
 impl Fields {
-    fn new(m: Vec<(String, Value)>) -> Self {
-        Self(m)
+    fn new(items: Vec<(String, Value)>) -> Self {
+        Self::with(items, true)
+    }
+
+    fn with(items: Vec<(String, Value)>, strict: bool) -> Self {
+        Self { items, strict }
     }
 
     fn opt(&mut self, key: &str) -> Option<Value> {
-        let i = self.0.iter().position(|(k, _)| k == key)?;
-        Some(self.0.swap_remove(i).1)
+        let i = self.items.iter().position(|(k, _)| k == key)?;
+        Some(self.items.swap_remove(i).1)
+    }
+
+    fn opt_bool(&mut self, key: &str) -> Result<Option<bool>> {
+        match self.opt(key) {
+            None => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(b)),
+            Some(_) => Err(Error::corrupt("manifest: expected true or false")),
+        }
     }
 
     fn take(&mut self, key: &str) -> Result<Value> {
@@ -451,7 +529,7 @@ impl Fields {
     }
 
     fn done(self) -> Result<()> {
-        if self.0.is_empty() {
+        if !self.strict || self.items.is_empty() {
             Ok(())
         } else {
             Err(Error::corrupt("manifest: unknown field"))

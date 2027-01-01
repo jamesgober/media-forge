@@ -17,11 +17,11 @@ fn sample() -> Manifest {
     for (i, o) in p.outputs.iter().enumerate() {
         let mut e = Entry::planned(o, &key, &c.image.path_template).unwrap();
         if !o.deferred {
-            e.built = Some(Built {
-                content: ContentId::of(&[i as u8]).to_hex(),
-                bytes: 1000 + i as u64,
-                score: o.target.map(|t| t + 0.7),
-                target: o.target,
+            let content = ContentId::of(&[i as u8]).to_hex();
+            let bytes = 1000 + i as u64;
+            e.built = Some(match o.target {
+                Some(t) => Built::lossy(content, bytes, t + 0.7, t),
+                None => Built::lossless(content, bytes),
             });
         }
         renditions.push(e);
@@ -51,7 +51,8 @@ fn test_round_trip() {
     let m = sample();
     let text = m.to_json().unwrap();
     assert_eq!(Manifest::from_json(text.as_bytes()).unwrap(), m);
-    assert!(text.starts_with("{\n  \"manifest\": 1,\n  \"pipeline\": "));
+    assert!(text.starts_with("{\n  \"manifest\": 2,\n  \"pipeline\": "));
+    assert!(text.contains("\"met\": true"));
     assert!(text.contains("\"state\": \"deferred\""));
     assert!(text.contains("\"state\": \"built\""));
     // Writing is deterministic.
@@ -87,9 +88,14 @@ fn edited(f: impl FnOnce(&mut String)) -> Result<Manifest> {
 }
 
 #[test]
-fn test_strict_reading() {
-    assert!(edited(|t| *t = t.replacen("\"manifest\": 1", "\"manifest\": 2", 1)).is_err());
-    assert!(edited(|t| *t = t.replacen("\"pipeline\"", "\"extra\": 1, \"pipeline\"", 1)).is_err());
+fn test_reading_refuses_what_it_cannot_trust() {
+    for v in ["0", "3", "2.0", "\"2\""] {
+        let to = format!("\"manifest\": {v}");
+        assert!(
+            edited(|t| *t = t.replacen("\"manifest\": 2", &to, 1)).is_err(),
+            "{v}"
+        );
+    }
     assert!(edited(|t| *t = t.replacen("\"state\": \"built\"", "\"state\": \"lost\"", 1)).is_err());
     assert!(
         edited(|t| *t = t.replacen("\"format\": \"heic\"", "\"format\": \"image/heic\"", 1))
@@ -113,6 +119,85 @@ fn test_strict_reading() {
     assert_ne!(other, mine);
 }
 
+/// From version 2 on, a field the reader does not know is ignored wherever
+/// it is, whatever its value, so a later version can add one.
+#[test]
+fn test_unknown_fields_are_ignored_from_version_2() {
+    let m = sample();
+    let extra = "\"later\": {\"a\": [1, null, true, \"x\"]}, ";
+    let places = [
+        "\"pipeline\"",
+        "\"key\"",
+        "\"thumbhash\"",
+        "\"state\": \"built\"",
+        "\"state\": \"deferred\"",
+    ];
+    for at in places {
+        let got = edited(|t| *t = t.replacen(at, &format!("{extra}{at}"), 1));
+        assert_eq!(got.unwrap(), m, "{at}");
+    }
+    // Ignored, not merged: a known field still has to be valid, and a
+    // second copy of one is still refused.
+    assert!(
+        edited(|t| *t = t.replacen("\"pipeline\"", "\"pipeline\": \"x\", \"pipeline\"", 1))
+            .is_err()
+    );
+}
+
+/// A version 1 manifest is read as before: strictly, with `met` taken
+/// from its score and target.
+#[test]
+fn test_version_1_is_read_strictly() {
+    let m = sample();
+    let v1 = m
+        .to_json()
+        .unwrap()
+        .replacen("\"manifest\": 2", "\"manifest\": 1", 1)
+        .replace(",\n      \"met\": true", "");
+    assert!(!v1.contains("\"met\""));
+    assert_eq!(Manifest::from_json(v1.as_bytes()).unwrap(), m);
+    let extra = v1.replacen("\"pipeline\"", "\"extra\": 1, \"pipeline\"", 1);
+    assert!(Manifest::from_json(extra.as_bytes()).is_err());
+    let met = v1.replacen(
+        "\"state\": \"built\"",
+        "\"met\": true, \"state\": \"built\"",
+        1,
+    );
+    assert!(Manifest::from_json(met.as_bytes()).is_err());
+    // A miss in version 1 reads as a miss.
+    let miss = v1.replacen("\"score\": ", "\"score\": -", 1);
+    let back = Manifest::from_json(miss.as_bytes()).unwrap();
+    let b = back
+        .renditions
+        .iter()
+        .find_map(|e| e.built.as_ref())
+        .unwrap();
+    assert_eq!(b.met, Some(false), "{b:?}");
+}
+
+/// A lossy file carries score, target and met together, and met agrees
+/// with the two numbers: a misspelt or dropped field is refused, not read
+/// as a lossless file.
+#[test]
+fn test_quality_fields_go_together() {
+    for (from, to) in [
+        (",\n      \"met\": true", ""),
+        (",\n      \"met\": true", ",\n      \"mte\": true"),
+        (",\n      \"met\": true", ",\n      \"met\": false"),
+        (",\n      \"met\": true", ",\n      \"met\": \"yes\""),
+        ("\"score\": ", "\"scroe\": "),
+        ("\"target\": ", "\"traget\": "),
+    ] {
+        assert!(edited(|t| *t = t.replacen(from, to, 1)).is_err(), "{to}");
+    }
+    let mut m = sample();
+    let e = m.renditions.iter_mut().find(|e| e.built.is_some()).unwrap();
+    e.built = Some(Built::lossy("0".repeat(64), 9, 84.9, 85.0));
+    let text = m.to_json().unwrap();
+    assert!(text.contains("\"met\": false"));
+    assert_eq!(Manifest::from_json(text.as_bytes()).unwrap(), m);
+}
+
 #[test]
 fn test_writing_refuses_bad_values() {
     let mut m = sample();
@@ -120,6 +205,17 @@ fn test_writing_refuses_bad_values() {
         b.score = Some(f32::NAN);
     }
     assert!(m.to_json().is_err());
+    for met in [None, Some(false)] {
+        let mut m = sample();
+        let b = m
+            .renditions
+            .iter_mut()
+            .find_map(|e| e.built.as_mut())
+            .unwrap();
+        assert_eq!(b.met, Some(true));
+        b.met = met;
+        assert!(m.to_json().is_err(), "{met:?}");
+    }
     let mut m = sample();
     m.renditions[0].recipe = "xyz".into();
     assert!(m.to_json().is_err());

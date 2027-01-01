@@ -441,6 +441,7 @@ impl Forge {
                         bytes: r.bytes.len() as u64,
                         score: r.score,
                         target: r.target,
+                        met: r.target.map(|_| r.target_met),
                     });
                 }
                 store.put_manifest(original.key(), m.to_json()?.as_bytes())?;

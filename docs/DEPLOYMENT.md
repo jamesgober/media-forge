@@ -168,7 +168,7 @@ Built with the `service` feature. One `Server` per media node wraps a
   not read traffic recorded before, so still bind to a private address or
   a Unix socket, and rotate the key when anyone who held it leaves. A peer
   without the key gets a public key and nothing else. Both sides must run
-  the same protocol version (2); upgrade them together.
+  the same protocol version (3); upgrade them together.
 - **Security signals.** Register an `Observer` and pass every
   `security` event to the security bridge (`event.to_json()` is one
   line). Alert on `worker.sandbox.violation` at once; score the rest per

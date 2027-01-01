@@ -34,6 +34,15 @@
   as a video decode does. `Forge::submit` counts that memory in
   `limits.memory_total` beside the job's own estimate, so HEIC jobs
   running together stay within the budget.
+- The manifest is version 2. Each lossy built file has `met` beside
+  `score` and `target`: whether it reached the target, as its own field.
+  From version 2 on a reader ignores fields it does not know and refuses
+  only a version it does not know, so later additions do not break it;
+  score, target and met must appear together. `Manifest::from_json` still
+  reads version 1 manifests and takes `met` from their two numbers.
+  `manifest::Built` is `#[non_exhaustive]`; build one with
+  `Built::lossless` or `Built::lossy`. The service protocol is version 3,
+  since it carries the new manifest; upgrade clients and servers together.
 - `PIPELINE_VERSION` is 3, so every derived name changes once. A lossy
   file's quality search starts where the search of the smallest width of
   the same format and target ended (its anchor), instead of at a fixed
