@@ -188,10 +188,11 @@ pub(crate) mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
+    type Hook = Option<Box<dyn FnMut(&Path)>>;
+
     std::thread_local! {
         /// Called with the name just before the rename.
-        pub(crate) static BEFORE_RENAME: RefCell<Option<Box<dyn FnMut(&Path)>>> =
-            const { RefCell::new(None) };
+        pub(crate) static BEFORE_RENAME: RefCell<Hook> = const { RefCell::new(None) };
         /// Writing the hidden file fails as on a full disk.
         pub(crate) static WRITE_FAILS: Cell<bool> = const { Cell::new(false) };
     }
