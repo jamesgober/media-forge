@@ -12,11 +12,15 @@
 ## [Unreleased]
 
 ### Changed
-- A HEIC decode's ffmpeg run is held to the job's memory budget,
-  `limits.job_memory`: watched at that budget and stopped past it with
-  `refused.memory`, with the system limit above it (committed memory on
-  Windows, address space on Linux), and it uses at most 8 decoder
-  threads, as a video decode does.
+- A HEIC decode's ffmpeg run is held to what a picture that size can
+  need (a whole-canvas picture at 16 bits a sample for each decoder thread
+  and two more, and 256 MiB for ffmpeg itself), never more than the job's
+  memory budget, `limits.job_memory`: watched at that and stopped past it
+  with `refused.memory`, with the system limit above it (committed memory
+  on Windows, address space on Linux). It uses at most 8 decoder threads,
+  as a video decode does. `Forge::submit` counts that memory in
+  `limits.memory_total` beside the job's own estimate, so HEIC jobs
+  running together stay within the budget.
 - `estimate_image_memory` takes the probe and counts bit depth and alpha:
   3.75 bytes a channel for 8-bit pictures and 4.5 for deeper ones at full
   size, above the peak measured for every decoder, so a job stays under
@@ -176,8 +180,14 @@
   (image renditions, encoded frames) to disk: a new file in `dir`,
   written whole under a hidden name, synced, and only then given `name`
   with a rename that never replaces. A file, folder or link of that name
-  is left as it is and the call fails as `invalid_argument`; nothing is
-  written through a link. The examples use it.
+  is left as it is and the call fails with the new code `store.exists`
+  (`StoreFailure::Exists`), told apart from a name that is not a plain
+  file name (`invalid_argument`); nothing is written through a link. On
+  Unix a folder that cannot be synced afterwards fails the call. The
+  examples use it.
+- Windows device names `conin$` and `conout$`, `com` and `lpt` with a
+  superscript digit, and device names with spaces before the extension
+  (`nul .jpg`) are refused as file names, in `save` and in output lists.
 - `limits.ffmpeg_memory` (default 6 GiB): the memory one ffmpeg run of a
   video or audio job may use. A run past it is stopped and the job
   refused with `refused.memory`. A running video or audio job holds it,

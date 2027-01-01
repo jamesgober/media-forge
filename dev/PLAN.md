@@ -627,7 +627,7 @@ Decode through ffmpeg in its contained process, streamed as 48 kHz float with th
 | `Timeout` | `limit.time` | job exceeded its wall time | raise the limit or refuse |
 | `Busy` | `busy` | queue full | retry after the hint |
 | `Isolation` | `worker.failed` | worker died or hit a limit | treat as hostile input |
-| `Store` | `store.io`, `store.integrity`, `store.conflict`, `store.bad_key`, `store.not_found` | write failed or bytes do not match their hash | alarm on integrity; never overwrite an original |
+| `Store` | `store.io`, `store.integrity`, `store.conflict`, `store.exists`, `store.bad_key`, `store.not_found` | write failed or bytes do not match their hash | alarm on integrity; never overwrite an original |
 | `Config` | `config.invalid` | config problems, all listed | fix config |
 | `InvalidArgument` | `invalid_argument` | the caller passed a wrong value | fix the calling code |
 
