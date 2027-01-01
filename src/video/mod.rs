@@ -138,6 +138,12 @@ pub struct VideoOutput {
     pub duration_ms: u64,
     /// The output folder every path is in.
     pub dir: PathBuf,
+    /// Old output folders kept in work folders (`.mf-work-*/.old-<name>`)
+    /// instead of being deleted, because they held something that was not
+    /// this library's unchanged output, or could not be put back. Each is
+    /// reported once, by the job that finds it. Move what you want to keep
+    /// and delete the folder.
+    pub kept_old_folders: Vec<PathBuf>,
 }
 
 /// Process a video with the default config: the ladder, written to
@@ -269,7 +275,7 @@ fn run_within(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> Resul
     };
     // Everything is written in a work folder and moved into `out_dir` at
     // the end; no output may replace the input.
-    let work = crate::outdir::WorkDir::new(out_dir, input, config.replace_outputs)?;
+    let work = crate::outdir::WorkDir::new(out_dir, input, crate::outdir::Replace::of(config))?;
     let mut finals: Vec<String> = plan
         .iter()
         .map(|r| format!("{}p.{}.mp4", r.short_edge, r.codec.name()))
@@ -528,8 +534,9 @@ fn run_within(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> Resul
         land(&mut c.hls);
         land(&mut c.dash);
     }
-    work.commit(&made)?;
+    let kept_old_folders = work.commit(&made)?;
     Ok(VideoOutput {
+        kept_old_folders,
         probe,
         renditions,
         poster,

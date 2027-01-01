@@ -90,15 +90,28 @@
   their files in a work folder of their own inside the output folder and
   move them into place when the job is complete; a job that fails leaves
   no finished names. One job at a time writes into a folder: a second
-  gets `busy`. The input is held open while the job runs. A folder of an
-  output's name is replaced only when everything in it was made there by
-  this library (each such folder carries a `.media-forge` list); a file
-  of an output's name is replaced, or the job refused with the new
-  `replace_outputs` setting off (`Client::replace_outputs` likewise). A
-  job holds a lock in its work folder while it lives, and a later job
-  clears only folders whose lock it can take, putting back an old folder
-  a crash left moved aside. The service clears its job folders the same
-  way, not by age.
+  gets `busy`. The input is held open while the job runs, and nothing
+  the library does in the output folder replaces or removes it, whatever
+  it is called or wherever it lies there.
+- The library replaces only what it can show it made. Each folder a job
+  moves into place carries a `.media-forge` list of its files, and the
+  output folder one of its single files, each line with the file's
+  SHA-256, size and path. A file or folder of an output's name that is
+  not on a list, or differs from its line, refuses the job before it
+  starts, naming the file, unless the new `replace_other_files` setting
+  is on (off by default; `Client::replace_other_files` likewise).
+  Outputs the library made and nobody changed are replaced unless the new
+  `replace_outputs` is off. Outputs of earlier versions, whose lists hold
+  no content ids, are refused the same way. A job holds a lock in its
+  work folder while it lives, and a later job clears only folders whose
+  lock it can take, putting back an old folder a crash left moved aside.
+  An old folder replaced by a new one is deleted only when it holds
+  nothing but files matching its list, and one a crash left aside only
+  when the new folder is also whole in its place; any other is kept in
+  its work folder, never removed, and reported once in the new
+  `kept_old_folders` of `VideoOutput` and `AudioOutput`. When a new
+  folder cannot be moved in, the old one is put back at once. The service clears its job
+  folders by lock too, not by age.
 - An image job's time limit counts the CPU time the job uses, on every
   thread and in the isolated decoders and ffmpeg runs it starts, not the
   wall time: a busy machine no longer stops real photos. A job starved of

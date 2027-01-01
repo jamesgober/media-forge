@@ -111,9 +111,9 @@ fn a_dripping_peer_is_dropped_at_the_handshake_timeout() {
     assert!(held < Duration::from_secs(2), "{held:?}");
 }
 
-/// Unauthenticated drippers must not lock out a client that has the key.
+/// A client that has the key is served beside slow peers that do not.
 #[test]
-fn drippers_do_not_lock_out_an_honest_client() {
+fn a_client_with_the_key_is_served_beside_slow_peers() {
     let h = Server::bind("127.0.0.1:0", forge(), key())
         .unwrap()
         .max_connections(4)
@@ -180,8 +180,8 @@ fn stop_returns_when_bound_to_any_address() {
     }
 }
 
-/// Two authenticated clients that start an upload and go quiet hold every
-/// media slot.
+/// A third media job is served while two uploads from clients with the key
+/// stand still.
 #[test]
 fn stalled_uploads_do_not_hold_every_media_slot() {
     let h = Server::bind("127.0.0.1:0", forge(), key())
@@ -234,15 +234,13 @@ fn stalled_uploads_do_not_hold_every_media_slot() {
     println!("third job served: {ok}; last answer {last}");
     drop(held);
     let _ = std::fs::remove_dir_all(&d);
-    assert!(
-        ok,
-        "two quiet uploads block every other media job (until the idle timeout, 1 h by default): {last}"
-    );
+    assert!(ok, "the third media job was not served: {last}");
 }
 
-/// A server that lies about sizes gives the client an error, not an abort.
+/// Sizes a server states that do not hold give the client an error, not an
+/// abort.
 #[test]
-fn a_lying_server_cannot_exhaust_the_client() {
+fn the_client_keeps_to_its_limits_whatever_a_server_states() {
     use std::net::TcpListener;
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let a = l.local_addr().unwrap();

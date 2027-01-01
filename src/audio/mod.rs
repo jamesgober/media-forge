@@ -140,6 +140,11 @@ pub struct AudioOutput {
     pub duration_ms: u64,
     /// The output folder every path is in.
     pub dir: PathBuf,
+    /// Old output folders kept in work folders (`.mf-work-*/.old-<name>`)
+    /// instead of being deleted, because they held something that was not
+    /// this library's unchanged output, or could not be put back. Each is
+    /// reported once, by the job that finds it.
+    pub kept_old_folders: Vec<PathBuf>,
 }
 
 impl AudioOutput {
@@ -248,7 +253,7 @@ fn run_within(config: &Config, input: &Path, out_dir: &Path) -> Result<AudioOutp
     }
     // Everything is written in a work folder and moved into `out_dir` at
     // the end; no output may replace the input.
-    let work = crate::outdir::WorkDir::new(out_dir, input, config.replace_outputs)?;
+    let work = crate::outdir::WorkDir::new(out_dir, input, crate::outdir::Replace::of(config))?;
     let mut finals: Vec<&str> = codecs.iter().map(|c| c.file_name()).collect();
     finals.push("waveform.json");
     work.check(&finals)?;
@@ -366,8 +371,9 @@ fn run_within(config: &Config, input: &Path, out_dir: &Path) -> Result<AudioOutp
         .chain(master.as_mut())
         .for_each(|r| r.path = work.landed(&r.path));
     let waveform = waveform.map(|p| work.landed(&p));
-    work.commit(&made)?;
+    let kept_old_folders = work.commit(&made)?;
     Ok(AudioOutput {
+        kept_old_folders,
         probe,
         loudness: source,
         class,

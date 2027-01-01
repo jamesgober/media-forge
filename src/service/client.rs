@@ -39,6 +39,7 @@ pub struct Client {
     max_idle: usize,
     idle_timeout: Duration,
     replace_outputs: bool,
+    replace_other_files: bool,
     pool: Arc<Pool>,
 }
 
@@ -93,6 +94,7 @@ impl Client {
             max_idle: 8,
             idle_timeout: Duration::from_secs(30),
             replace_outputs: true,
+            replace_other_files: false,
             pool: Arc::default(),
         }
     }
@@ -120,12 +122,21 @@ impl Client {
         self
     }
 
-    /// Whether a video or audio call replaces a file of an output's name
-    /// in its output folder (default) or is refused, as `replace_outputs`
-    /// in the config.
+    /// Whether a video or audio call replaces an output of the same name
+    /// this library made and nobody changed since (default), or is refused,
+    /// as `replace_outputs` in the config.
     #[must_use]
     pub fn replace_outputs(mut self, on: bool) -> Self {
         self.replace_outputs = on;
+        self
+    }
+
+    /// Whether a video or audio call also replaces a file or folder of an
+    /// output's name this library cannot show it made (default off), as
+    /// `replace_other_files` in the config.
+    #[must_use]
+    pub fn replace_other_files(mut self, on: bool) -> Self {
+        self.replace_other_files = on;
         self
     }
 
@@ -459,7 +470,11 @@ fn media(
         .map_err(|e| io("hash input", &e))?;
     // Taken before the upload: the folder is the job's, and its input held,
     // while the server works.
-    let work = crate::outdir::WorkDir::new(out_dir, input, client.replace_outputs)?;
+    let replace = crate::outdir::Replace {
+        ours: client.replace_outputs,
+        others: client.replace_other_files,
+    };
+    let work = crate::outdir::WorkDir::new(out_dir, input, replace)?;
     let mut c = client.start(&header(size), Resend::No)?;
     c.send_data(std::io::BufReader::new(file), size)?;
     let manifest = MediaManifest::from_json(&recv_manifest(&mut c)?)?;
