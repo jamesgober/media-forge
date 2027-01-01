@@ -166,6 +166,60 @@ fn test_a_photo_gets_every_format_at_every_width() {
 }
 
 #[test]
+fn test_widths_start_at_their_anchor_and_build_alike_later() {
+    let bytes = jpeg(&photo(240, 180, 5));
+    let c = Config::default();
+    let original = Original::new(&bytes, &c.limits).unwrap();
+    let request = |widths: Vec<u32>| Request {
+        widths: Some(widths),
+        formats: Some(vec![Format::Jpeg, Format::WebP]),
+        quality: Some(80.0),
+        ..Request::default()
+    };
+    let all = request(vec![64, 96, 128, 160, 200]);
+    let out = run(&c, &BTreeMap::new(), &original, &all).unwrap();
+    assert_eq!(out.renditions.len(), 10);
+    // A file built later on its own, anchor and all, is the same file.
+    for r in &out.renditions {
+        let later = build_recipe(
+            &c,
+            &BTreeMap::new(),
+            &original,
+            std::slice::from_ref(&all),
+            &r.recipe,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(later.bytes, r.bytes, "{} {}", r.format.name(), r.width);
+        assert_eq!(later.probes, r.probes);
+    }
+    // Starting where the smallest width ended takes fewer encodes than
+    // every width searching from the fixed start.
+    let anchored: u32 = out.renditions.iter().map(|r| r.probes).sum();
+    let alone: u32 = out
+        .renditions
+        .iter()
+        .map(|r| {
+            let one = run(&c, &BTreeMap::new(), &original, &request(vec![r.width])).unwrap();
+            let same = one
+                .renditions
+                .iter()
+                .find(|x| x.format == r.format)
+                .unwrap();
+            // A target met alone is met from the anchor too.
+            assert!(
+                r.target_met || !same.target_met,
+                "{} {}",
+                r.format.name(),
+                r.width
+            );
+            same.probes
+        })
+        .sum();
+    assert!(anchored < alone, "anchored {anchored}, alone {alone}");
+}
+
+#[test]
 fn test_runs_are_deterministic() {
     let bytes = jpeg(&photo(100, 80, 2));
     let c = small_config();

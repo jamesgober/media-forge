@@ -247,8 +247,8 @@ fn test_recipe_is_stable_and_complete() {
     assert_eq!(
         o.recipe_text(),
         "kind=image\nsize=768x576\ncrop=0,0,1600x1200\nmaster=4096\nresize=lanczos3-linear\n\
-         quantise=bayer8\nformat=avif\nlossless=0\ntarget=80\nprobes=6\ntolerance=1.5\navif_bit_depth=8\n\
-         color=srgb\nmetadata=copyright:0,artist:0\nwatermark=none\nencoder=ravif 0.13\n"
+         quantise=bayer8\nformat=avif\nlossless=0\ntarget=80\nprobes=6\ntolerance=1.5\nstart=fixed\n\
+         avif_bit_depth=8\ncolor=srgb\nmetadata=copyright:0,artist:0\nwatermark=none\nencoder=ravif 0.13\n"
     );
     let tag = o.recipe(&key()).tag();
     assert_eq!(
@@ -331,4 +331,53 @@ fn test_source_from_frame() {
     d[3] = 10;
     let f = Frame::from_vec(32, 16, Layout::Rgba, d).unwrap();
     assert!(Source::from_frame(&f).alpha);
+}
+
+#[test]
+fn test_each_searched_width_starts_from_the_smallest_of_its_format_and_target() {
+    let c = Config::default();
+    let s = photo(4032, 3024);
+    let p = plan(&c, &s, &Request::default()).unwrap();
+    for (i, o) in p.outputs.iter().enumerate() {
+        let small = o.width <= c.quality.small_max_width;
+        let anchor_width = if small { 320 } else { 1080 };
+        let a = p
+            .outputs
+            .iter()
+            .position(|x| x.format == o.format && x.width == anchor_width)
+            .unwrap();
+        if o.width == anchor_width {
+            assert_eq!(o.anchor(), None, "{}", o.recipe_text());
+            assert!(o.recipe_text().contains("\nstart=fixed\n"));
+        } else {
+            assert_eq!(o.anchor(), Some(a), "output {i}");
+            let (w, h) = (p.outputs[a].width, p.outputs[a].height);
+            assert!(o.recipe_text().contains(&format!("\nstart=from {w}x{h}\n")));
+        }
+    }
+    // The same file with another anchor is another recipe: its bytes
+    // may differ.
+    let with = |widths: Vec<u32>| {
+        let r = Request {
+            widths: Some(widths),
+            formats: Some(vec![Format::Jpeg]),
+            ..Request::default()
+        };
+        let p = plan(&c, &s, &r).unwrap();
+        let o = p.outputs.iter().find(|o| o.width == 1440).unwrap().clone();
+        (o.anchor().map(|a| p.outputs[a].width), o.recipe(&key()))
+    };
+    let (a, one) = with(vec![1080, 1440]);
+    let (b, other) = with(vec![1200, 1440]);
+    let (c_, alone) = with(vec![1440]);
+    assert_eq!((a, b, c_), (Some(1080), Some(1200), None));
+    assert_ne!(one, other);
+    assert_ne!(one, alone);
+    // Lossless outputs have no search and no anchor.
+    let g = Source {
+        graphic: true,
+        ..photo(1600, 1200)
+    };
+    let p = plan(&c, &g, &Request::default()).unwrap();
+    assert!(p.outputs.iter().all(|o| o.lossless && o.anchor().is_none()));
 }

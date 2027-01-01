@@ -100,6 +100,22 @@ pub(crate) struct Built {
     pub target_met: bool,
     pub quality: u8,
     pub probes: u32,
+    /// Where this rendition's searches ended, for the widths that start
+    /// from it.
+    pub next: Start,
+}
+
+/// Where a search starts: what the searches of the plan's anchor for this
+/// format and target found ([`crate::plan::Planned::anchor`]). Empty: the
+/// fixed quality per format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Start {
+    /// The quality the first search chose: the lowest that passed, or the
+    /// best miss.
+    pub quality: Option<u8>,
+    /// JPEG: the quality the search at full colour resolution chose, when
+    /// there was one.
+    pub full: Option<u8>,
 }
 
 /// Starting quality for a format when the job has not chosen one yet.
@@ -111,9 +127,10 @@ fn default_quality(format: Format) -> u8 {
 }
 
 /// A planned rendition is built in two steps. Everything that decides the
-/// bytes comes from the master and the plan entry alone (the search starts
-/// at a fixed quality per format, not at another width's result), so a
-/// deferred file built later is byte for byte what an eager run makes.
+/// bytes comes from the master and the plan alone (a search starts at a
+/// fixed quality per format, or where its anchor's search ended, and the
+/// anchor's search starts at the fixed quality), so a deferred file built
+/// later is byte for byte what an eager run makes.
 ///
 /// This step cuts the master to the plan's crop and resizes it: the part
 /// that depends only on the crop and the size, so outputs that share them
@@ -150,6 +167,7 @@ pub(crate) fn finish(
     config: &Config,
     marks: &BTreeMap<String, Watermark>,
     deadline: &Deadline,
+    start: Start,
 ) -> Result<Built> {
     deadline.check()?;
     let marked;
@@ -183,6 +201,7 @@ pub(crate) fn finish(
             target_met: true,
             quality: 100,
             probes: 1,
+            next: Start::default(),
         });
     }
     let first = default_quality(planned.format);
@@ -196,28 +215,64 @@ pub(crate) fn finish(
             target_met: true,
             quality: first,
             probes: 1,
+            next: Start::default(),
         });
     }
-    let search =
-        Search::new(target, config.quality.tolerance, config.quality.max_probes).starting_at(first);
-    let run = |full_chroma: bool| {
-        quality::search(&search, |q| {
-            deadline.check()?;
-            let bytes = encode(planned.format, false, full_chroma, &px, q, config)?;
-            let back = decode_u8(planned.format, &bytes, config)?;
-            let back = match_layout(back, px.layout())?;
-            let score = quality::ssimulacra2(&px, &back)?;
-            Ok((bytes, score))
-        })
+    let search = Search::new(target, config.quality.tolerance, config.quality.max_probes);
+    // The source's side of the score is the same for every encode.
+    let reference = quality::Reference::new(&px)?;
+    let probe = |full_chroma: bool, q: u8| {
+        deadline.check()?;
+        let bytes = encode(planned.format, false, full_chroma, &px, q, config)?;
+        let back = decode_u8(planned.format, &bytes, config)?;
+        let back = match_layout(back, px.layout())?;
+        let score = reference.score(&back)?;
+        Ok((bytes, score))
     };
-    let mut found = run(false)?;
+    // A search that starts at another width's result and ends on a pass in
+    // the upper half of the window, with the quality one lower never
+    // tried, tries that once: started near the answer, a search can stop
+    // a step higher than one from below would have, and the lower quality
+    // is kept when it still meets the target.
+    let run = |full_chroma: bool, from: Option<u8>, fixed: u8| -> Result<quality::Found> {
+        let s = search.clone().starting_at(from.unwrap_or(fixed));
+        let mut tried = [false; 101];
+        let mut f = quality::search(&s, |q| {
+            tried[usize::from(q.min(100))] = true;
+            probe(full_chroma, q)
+        })?;
+        let middle = f64::from(s.target) + f64::from(s.tolerance) / 2.0;
+        if from.is_some()
+            && f.met
+            && f.score > middle
+            && f.quality > s.min
+            && !tried[usize::from(f.quality - 1)]
+        {
+            let q = f.quality - 1;
+            let (bytes, score) = probe(full_chroma, q)?;
+            f.probes += 1;
+            if score >= f64::from(s.target) {
+                (f.quality, f.score, f.bytes) = (q, score, bytes);
+            }
+        }
+        Ok(f)
+    };
+    let mut found = run(false, start.quality, first)?;
+    let mut next = Start {
+        quality: Some(found.quality),
+        full: None,
+    };
     // JPEG keeps colour at half resolution (4:2:0) by default, and on fine
     // colour detail no quality makes up for it. When the target is missed,
     // search again at full colour resolution (4:4:4) and keep that if it
-    // meets the target or scores higher. Only the pixels decide, so a
-    // deferred build makes the same choice.
+    // meets the target or scores higher. That search starts where the
+    // anchor's ended, or at the fixed quality for the anchor itself (from
+    // the 4:2:0 result it took more encodes on the measured pictures).
+    // Only the pixels and the plan decide, so a deferred build makes the
+    // same choice.
     if planned.format == Format::Jpeg && !found.met {
-        let full = run(true)?;
+        let full = run(true, start.full, first)?;
+        next.full = Some(full.quality);
         let probes = found.probes + full.probes;
         if full.met || full.score > found.score {
             found = full;
@@ -230,6 +285,7 @@ pub(crate) fn finish(
         target_met: found.met,
         quality: found.quality,
         probes: found.probes,
+        next,
     })
 }
 
