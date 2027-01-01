@@ -241,11 +241,58 @@ fn failed_run_leaves_no_finished_names() {
             Ok(_) => println!("{ms}: finished"),
             Err(e) => {
                 println!("{ms}: {} {e}; left {:?}", e.code(), names(&o));
+                for n in names(&o) {
+                    describe_left(&o.join(&n));
+                }
                 seen.extend(names(&o));
             }
         }
     }
     assert!(seen.is_empty(), "left by failed runs: {seen:?}");
+}
+
+/// Print what a failed run left under `p`: every entry with its size, and
+/// for each file whether it can be removed now and a second later, with
+/// the system's error. A file held by a process of ours stays held; one a
+/// scanner or a dying process holds is free soon after.
+fn describe_left(p: &Path) {
+    let mut todo = vec![p.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let path = e.path();
+            let bytes = e.metadata().map_or(0, |m| m.len());
+            let kind = e.file_type().ok();
+            let what = match kind {
+                Some(t) if t.is_dir() => "folder",
+                Some(t) if t.is_file() => "file",
+                _ => "other",
+            };
+            let rel = path.strip_prefix(p).unwrap_or(&path).display().to_string();
+            println!("  {rel} {what} {bytes} bytes");
+            if kind.is_some_and(|t| t.is_dir()) {
+                todo.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    for wait in [0u64, 1_000] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        for f in &files {
+            if f.exists() {
+                let r = std::fs::remove_file(f);
+                println!(
+                    "  after {wait} ms remove {}: {:?}",
+                    f.file_name().unwrap().to_string_lossy(),
+                    r.map_err(|e| (e.raw_os_error(), e.to_string()))
+                );
+            }
+        }
+    }
 }
 
 /// 3 s of a 440 Hz tone, 16 kHz mono; `level` scales it.
