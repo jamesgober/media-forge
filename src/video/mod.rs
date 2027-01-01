@@ -667,7 +667,7 @@ impl Marks<'_> {
         let path = self.dir.join(format!(".mark-{w}x{h}.png"));
         if !self.made.contains(&path) {
             let png = png_bytes(frame)?;
-            std::fs::write(&path, png).map_err(|e| io("write mark", &e))?;
+            crate::outdir::write_new(&path, &png).map_err(|e| io("write mark", &e))?;
             self.made.push(path.clone());
         }
         Ok(Some(encode::Mark { path, x, y }))
@@ -749,7 +749,8 @@ fn poster(
         // later job can clear it by name.
         crate::outdir::note_made(out_dir, &format!("poster/{}", r.file_name()))
             .map_err(|e| io("write work folder record", &e))?;
-        std::fs::write(dir.join(r.file_name()), &r.bytes).map_err(|e| io("write poster", &e))?;
+        crate::outdir::write_new(&dir.join(r.file_name()), &r.bytes)
+            .map_err(|e| io("write poster", &e))?;
     }
     Ok(Some(out))
 }
@@ -786,8 +787,9 @@ fn sprite(
             crate::codec::jpeg::encode(&frame, &crate::codec::jpeg::EncodeOptions::default())?;
         let path = out_dir.join("sprite.jpg");
         let vtt_path = out_dir.join("sprite.vtt");
-        std::fs::write(&path, jpeg).map_err(|e| io("write sprite", &e))?;
-        std::fs::write(&vtt_path, sprite::vtt(&sheet, "sprite.jpg", source_ms))
+        crate::outdir::write_new(&path, &jpeg).map_err(|e| io("write sprite", &e))?;
+        let vtt = sprite::vtt(&sheet, "sprite.jpg", source_ms);
+        crate::outdir::write_new(&vtt_path, vtt.as_bytes())
             .map_err(|e| io("write sprite index", &e))?;
         Ok(Some(Sprite {
             path,

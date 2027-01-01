@@ -1809,17 +1809,108 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// With `MF_TEST_SPAWN` naming a file: start a child that runs 30 s
+    /// holding this process's output, write its pid to the file, then end
+    /// at once, or with `MF_TEST_SPAWN_STAY` after 30 s. A no-op otherwise.
+    #[test]
+    fn test_spawner() {
+        let Some(pid_file) = std::env::var_os("MF_TEST_SPAWN") else {
+            return;
+        };
+        let mut c = if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        let child = c.spawn().unwrap();
+        let pid_file = PathBuf::from(pid_file);
+        let part = pid_file.with_extension("part");
+        std::fs::write(&part, child.id().to_string()).unwrap();
+        std::fs::rename(&part, &pid_file).unwrap();
+        if std::env::var_os("MF_TEST_SPAWN_STAY").is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        // Dropping the handle neither stops nor waits for the child.
+        drop(child);
+    }
+
+    /// Run the spawner above as a contained child with `timeout`; the pid
+    /// of the grandchild it started.
+    fn run_spawner(name: &str, stay: bool, timeout: Duration) -> (Result<Vec<u8>>, u32) {
+        let dir = std::env::temp_dir().join(format!("mf-spawn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "ffmpeg::tests::test_spawner",
+            "--test-threads",
+            "1",
+        ])
+        .env("MF_TEST_SPAWN", &pid_file);
+        if stay {
+            cmd.env("MF_TEST_SPAWN_STAY", "1");
+        }
+        let r = run_process("spawner", cmd, &[], 1 << 20, timeout);
+        let pid = std::fs::read_to_string(&pid_file)
+            .expect("the spawner started its child")
+            .trim()
+            .parse()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        (r, pid)
+    }
+
+    /// Whether process `pid` is alive (a zombie is not).
+    fn alive(pid: u32) -> bool {
+        if cfg!(windows) {
+            let o = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\""))
+        } else {
+            let o = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&o.stdout);
+            let stat = stat.trim();
+            !stat.is_empty() && !stat.starts_with('Z')
+        }
+    }
+
+    /// True once process `pid` is gone; false if it still runs after the
+    /// system had a few seconds to end it.
+    fn ended(pid: u32) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while alive(pid) {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
     #[test]
     fn test_time_limit_holds_when_a_child_keeps_the_pipes() {
         let start = Instant::now();
-        let cmd = shell("ping -n 30 127.0.0.1", "sleep 30; true");
-        let e = run_process("ffmpeg", cmd, &[], 1 << 20, Duration::from_millis(300)).unwrap_err();
+        let (r, grandchild) = run_spawner("limit", true, Duration::from_secs(3));
+        let e = r.unwrap_err();
         assert_eq!(e.code(), "limit.time", "{e}");
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < Duration::from_secs(15),
             "{:?}",
             start.elapsed()
         );
+        // Stopped with the child it was started by.
+        assert!(ended(grandchild), "process {grandchild} still runs");
     }
 
     /// A child's CPU time is charged to the job that started it, not its
@@ -1859,16 +1950,16 @@ mod tests {
     #[test]
     fn test_exit_with_a_child_holding_the_pipes_returns() {
         let start = Instant::now();
-        let cmd = shell("start /b ping -n 30 127.0.0.1", "sleep 30 & exit 0");
-        let r = run_process("ffmpeg", cmd, &[], 1 << 20, Duration::from_secs(20));
+        let (r, grandchild) = run_spawner("exit", false, Duration::from_secs(20));
         // The left-behind child is stopped with its parent, so the pipes
         // close and the run succeeds without waiting for it.
         r.expect("contained run");
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < Duration::from_secs(15),
             "{:?}",
             start.elapsed()
         );
+        assert!(ended(grandchild), "process {grandchild} still runs");
     }
 
     #[test]

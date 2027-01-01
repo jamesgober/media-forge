@@ -123,12 +123,17 @@
   the disk fills until it is removed. A list that names anything but a
   plain relative path inside its folder is not the library's, and of an
   old folder only the files the check found and hashed are deleted.
-  When a job ends, a file in its work folder the system will not yet let
-  it remove is tried again for up to 3 s; a folder still left is named,
-  with the system's error, in the new `work_folders_left` of
-  `JobFinished` and by the new `take_work_folders_left()`, and is cleared
-  by the next job into that folder. A stopped ffmpeg is always waited
-  for, up to 5 s, before its files are cleared.
+  When a job ends, a file or folder in its work folder the system will
+  not yet let it remove is tried again for up to 3 s; a folder still
+  left is named with why (the system's error, or what else stays) in the
+  new `work_folders_left` of `JobFinished` when there is an observer,
+  otherwise by the new `take_work_folders_left()`, and is cleared by the
+  next job into that folder, which waits at most 3 s in all for the
+  folders it clears. A stopped ffmpeg is always waited for, up to 5 s,
+  before its files are cleared. Records and lists are written to a new
+  file and renamed into place, never through a link; the lock and
+  liveness files are only opened to read, or made new, and ffmpeg never
+  writes over a name that exists.
   Where the file system has neither a no-replace rename nor hard links,
   outputs are moved in after a check that the name is free. When a new output cannot be moved in,
   the old one is put back at once. The service clears its job folders by

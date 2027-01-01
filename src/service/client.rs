@@ -513,7 +513,7 @@ fn media(
                 }
                 let part = part_name(&dest);
                 let hash = {
-                    let w = std::fs::File::create(&part).map_err(|e| io("create file", &e))?;
+                    let w = std::fs::File::create_new(&part).map_err(|e| io("create file", &e))?;
                     let mut w = std::io::BufWriter::new(w);
                     let r = c.recv_data(size, &mut w);
                     let r = r.and_then(|h| {
@@ -531,7 +531,7 @@ fn media(
                     let _ = std::fs::remove_file(&part);
                     return Err(Error::corrupt("service: file is not the manifest's"));
                 }
-                std::fs::rename(&part, &dest).map_err(|e| io("rename file", &e))?;
+                crate::sys::rename_no_replace(&part, &dest).map_err(|e| io("rename file", &e))?;
             }
             m => return Err(unexpected(m)),
         }
@@ -553,4 +553,18 @@ fn part_name(dest: &Path) -> PathBuf {
     name.push(dest.file_name().unwrap_or_default());
     name.push(".part");
     dest.with_file_name(name)
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+
+    /// A size a server states sets aside at most the first reserve; past
+    /// the cap it is refused.
+    #[test]
+    fn test_a_stated_size_sets_aside_little_until_sent() {
+        let b = file_buffer(MAX_FILE).unwrap();
+        assert!(b.capacity() <= FIRST_RESERVE as usize, "{}", b.capacity());
+        assert!(file_buffer(MAX_FILE + 1).is_err());
+    }
 }

@@ -110,7 +110,8 @@ pub(crate) fn rendition_args(
 ) -> Vec<OsString> {
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |s: &str| a.push(OsString::from(s));
-    push("-y");
+    // A name that exists is never written over.
+    push("-n");
     push("-protocol_whitelist");
     push("file");
     if let Some((start, _)) = o.window {

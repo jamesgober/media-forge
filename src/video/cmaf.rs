@@ -162,7 +162,8 @@ pub(crate) fn package(
                 return Err(bad("playlist duration"));
             }
             segments += listed.len() - 1;
-            std::fs::write(&p, tidy).map_err(|e| io("write playlist", &e))?;
+            crate::outdir::write_record(&part, &format!("media_{i}.m3u8"), tidy.as_bytes(), false)
+                .map_err(|e| io("write playlist", &e))?;
         }
         let master =
             std::fs::read_to_string(part.join("master.m3u8")).map_err(|e| io("read master", &e))?;

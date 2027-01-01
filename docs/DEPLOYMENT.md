@@ -100,6 +100,14 @@ into the output folder given, in a work folder of the job's own that is
 removed when the job ends. Plan disk space for the renditions twice over
 while a job runs.
 
+Only one job at a time writes into an output folder, by a lock on a file
+there. Keep an output folder on one machine: a network mount that keeps
+locks local to each machine (NFS with `nolock` or `local_lock`), or a
+server that drops a session while a machine sleeps, lets a job on a
+second machine take the folder while the first still works in it. The
+first job then fails; outputs already in place and the inputs are not
+touched.
+
 Each run's decoders make no picture over `limits.video_width` x
 `limits.video_height` pixels, whatever a frame part way through the
 stream says, and use at most 8 threads; x264 uses one thread a core, at

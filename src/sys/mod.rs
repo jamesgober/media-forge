@@ -102,6 +102,105 @@ pub(crate) fn rename_aside(from: &Path, to: &Path) -> io::Result<()> {
     move_no_replace(from, to, false)
 }
 
+/// Which way a no-replace move goes where the system has more than one,
+/// for tests: as the system allows, or as if it had no no-replace rename
+/// (`link`: a hard link, then an unlink), or no hard links either
+/// (`checked`: a rename after checking the name is free). Set for a thread
+/// by [`force_rename`], else by `MEDIA_FORGE_TEST_RENAME` (`link` or
+/// `checked`), so CI runs every way on one system.
+#[cfg(all(not(windows), any(test, feature = "test-hooks")))]
+mod rename_way {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+
+    std::thread_local! {
+        static FORCED: Cell<Option<u8>> = const { Cell::new(None) };
+    }
+
+    /// 0 as the system allows, 1 by link and unlink, 2 by checked rename.
+    pub(super) fn get() -> u8 {
+        static FROM_ENV: OnceLock<u8> = OnceLock::new();
+        FORCED.with(Cell::get).unwrap_or_else(|| {
+            *FROM_ENV.get_or_init(
+                || match std::env::var("MEDIA_FORGE_TEST_RENAME").as_deref() {
+                    Ok("link") => 1,
+                    Ok("checked") => 2,
+                    _ => 0,
+                },
+            )
+        })
+    }
+
+    pub(super) fn set(way: Option<u8>) {
+        FORCED.with(|f| f.set(way));
+    }
+}
+
+/// For tests: make no-replace moves on this thread go one way (see
+/// `rename_way`): `Some(0)` as the system allows, `Some(1)` by hard link
+/// and unlink, `Some(2)` by checked rename, `None` as the environment says.
+#[cfg(all(not(windows), any(test, feature = "test-hooks")))]
+#[allow(dead_code)]
+pub(crate) fn force_rename(way: Option<u8>) {
+    rename_way::set(way);
+}
+
+/// The way a no-replace move goes (0 unless a test chose another).
+#[cfg(not(windows))]
+fn rename_way() -> u8 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        rename_way::get()
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        0
+    }
+}
+
+/// Open the plain file `path`, never a link or anything else: refused with
+/// `InvalidInput` unless the name is itself a plain file and the file
+/// opened is that same file. For reading, or with `flush` on Windows for
+/// flushing it to disk, which needs write access there: nothing is written
+/// through the handle, and a link at the name is opened as the link, which
+/// is then refused.
+pub(crate) fn open_plain(path: &Path, flush: bool) -> io::Result<std::fs::File> {
+    let not_plain = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a plain file", path.display()),
+        )
+    };
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(not_plain());
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.custom_flags(windows::FILE_FLAG_OPEN_REPARSE_POINT);
+        if flush {
+            o.write(true);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = flush;
+    let f = o.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(not_plain());
+    }
+    // A link put at the name between the look and the open: on Unix the
+    // open followed it, so the file opened is not the name's own.
+    if let (Ok(held), Ok(named)) = (handle_id(&f), file_id(path, false))
+        && held.usable()
+        && held != named
+    {
+        return Err(not_plain());
+    }
+    Ok(f)
+}
+
 fn move_no_replace(from: &Path, to: &Path, link: bool) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -110,6 +209,7 @@ fn move_no_replace(from: &Path, to: &Path, link: bool) -> io::Result<()> {
     }
     #[cfg(not(windows))]
     {
+        let way = rename_way();
         #[cfg(all(
             unix,
             target_pointer_width = "64",
@@ -121,7 +221,9 @@ fn move_no_replace(from: &Path, to: &Path, link: bool) -> io::Result<()> {
                 target_os = "macos"
             )
         ))]
-        if let Some(r) = unix::rename_exclusive(from, to) {
+        if way == 0
+            && let Some(r) = unix::rename_exclusive(from, to)
+        {
             return r;
         }
         let checked = || {
@@ -130,7 +232,7 @@ fn move_no_replace(from: &Path, to: &Path, link: bool) -> io::Result<()> {
             }
             std::fs::rename(from, to)
         };
-        if !link || std::fs::symlink_metadata(from)?.is_dir() {
+        if !link || way == 2 || std::fs::symlink_metadata(from)?.is_dir() {
             return checked();
         }
         match std::fs::hard_link(from, to) {
@@ -693,5 +795,115 @@ mod tests {
         super::prepare_child(&mut cmd, &limits);
         let out = cmd.output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1000");
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("mf-sys-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A no-replace move, every way the system may go, never replaces what
+    /// is at the name, and moves to a free name.
+    #[test]
+    fn test_no_replace_moves_never_replace_any_way() {
+        let d = scratch("ways");
+        #[cfg(not(windows))]
+        let ways = [Some(0), Some(1), Some(2)];
+        #[cfg(windows)]
+        let ways = [Some(0u8)];
+        for way in ways {
+            #[cfg(not(windows))]
+            super::force_rename(way);
+            for aside in [false, true] {
+                let (from, to) = (d.join("from"), d.join("to"));
+                std::fs::write(&from, b"new").unwrap();
+                std::fs::write(&to, b"theirs").unwrap();
+                let moved = if aside {
+                    super::rename_aside(&from, &to)
+                } else {
+                    super::rename_no_replace(&from, &to)
+                };
+                let e = moved.unwrap_err();
+                assert_eq!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists,
+                    "{way:?} {aside}"
+                );
+                assert_eq!(std::fs::read(&to).unwrap(), b"theirs", "{way:?} {aside}");
+                assert_eq!(std::fs::read(&from).unwrap(), b"new", "{way:?} {aside}");
+                std::fs::remove_file(&to).unwrap();
+                if aside {
+                    super::rename_aside(&from, &to).unwrap();
+                } else {
+                    super::rename_no_replace(&from, &to).unwrap();
+                }
+                assert!(!from.exists());
+                assert_eq!(std::fs::read(&to).unwrap(), b"new");
+                std::fs::remove_file(&to).unwrap();
+            }
+        }
+        #[cfg(not(windows))]
+        super::force_rename(None);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Linux on x86_64 (CI's file systems): the no-replace rename is the
+    /// system's own, not a fallback.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn test_the_system_rename_without_replace_is_used() {
+        let d = scratch("native");
+        std::fs::write(d.join("a"), b"a").unwrap();
+        let r = super::unix::rename_exclusive(&d.join("a"), &d.join("b"));
+        assert!(matches!(r, Some(Ok(()))), "{r:?}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A plain file opens; a link to one does not, and neither does a
+    /// folder.
+    #[test]
+    fn test_only_a_plain_file_opens_as_plain() {
+        let d = scratch("plain");
+        let f = d.join("f");
+        std::fs::write(&f, b"data").unwrap();
+        assert!(super::open_plain(&f, false).is_ok());
+        assert!(super::open_plain(&f, true).is_ok());
+        let e = super::open_plain(&d, false).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&f, d.join("l"));
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&f, d.join("l"));
+        if made.is_ok() {
+            for flush in [false, true] {
+                let e = super::open_plain(&d.join("l"), flush).unwrap_err();
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+            }
+        } else {
+            // Windows without the right to make links; CI has it.
+            assert!(std::env::var_os("CI").is_none(), "{made:?}");
+        }
+        assert_eq!(std::fs::read(&f).unwrap(), b"data");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A child is waited for until it exits, within the bound.
+    #[test]
+    fn test_reap_waits_for_the_child() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "2", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("1");
+            c
+        };
+        let mut child = cmd.stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(matches!(child.try_wait(), Ok(None)));
+        assert!(super::reap(&mut child));
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
     }
 }
