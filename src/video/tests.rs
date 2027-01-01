@@ -903,3 +903,32 @@ fn test_a_rendition_is_held_to_the_source_length() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The names the CMAF packager is told to make, and its temporary copies;
+/// nothing else.
+#[test]
+fn test_cmaf_made_files() {
+    for ok in [
+        "master.m3u8",
+        "manifest.mpd",
+        "manifest.mpd.tmp",
+        "media_0.m3u8",
+        "media_12.m3u8.tmp",
+        "init-3.m4s",
+        "seg-0-00001.m4s",
+    ] {
+        assert!(super::cmaf_file(ok), "{ok}");
+    }
+    for bad in [
+        "notes.txt",
+        "media_.m3u8",
+        "media_a.m3u8",
+        "init-.m4s",
+        "seg-0.m4s",
+        "seg-0-x.m4s",
+        "master.m3u8.bak",
+        ".media-forge",
+    ] {
+        assert!(!super::cmaf_file(bad), "{bad}");
+    }
+}
