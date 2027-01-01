@@ -62,6 +62,9 @@ jobs:
           cp ../base/target/release/examples/probes probes-before
       - name: Compare
         run: |
+          # The pictures' checksums: runs compare only where they match.
+          echo '### pictures' >> results.md
+          sha256sum pics/*.jpg | tee -a results.md
           # before: one rendition at a time, searches from the fixed start.
           # anchored: the new search, one rendition at a time.
           # side by side: the new search on every core.
