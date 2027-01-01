@@ -1,5 +1,6 @@
-//! Where video and audio jobs write: an output never replaces the input,
-//! a job that fails leaves no finished names, and two jobs into one folder
+//! Where video and audio jobs write: an output never replaces the input
+//! or a file this library cannot show it made, a job that fails leaves no
+//! finished names and loses no old folder, and two jobs into one folder
 //! never report a file that is not the one they made.
 #![cfg(all(feature = "hash", feature = "jpeg", feature = "png"))]
 
@@ -245,4 +246,223 @@ fn failed_run_leaves_no_finished_names() {
         }
     }
     assert!(seen.is_empty(), "left by failed runs: {seen:?}");
+}
+
+/// 3 s of a 440 Hz tone, 16 kHz mono; `level` scales it.
+fn wav(p: &Path, level: f64) {
+    let n = 16_000u32 * 3;
+    let mut b = b"RIFF".to_vec();
+    b.extend((36 + n * 2).to_le_bytes());
+    b.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data");
+    b.extend((n * 2).to_le_bytes());
+    for i in 0..n {
+        let v =
+            (f64::from(i) * 2.0 * std::f64::consts::PI * 440.0 / 16_000.0).sin() * 8_000.0 * level;
+        b.extend((v as i16).to_le_bytes());
+    }
+    std::fs::write(p, b).unwrap();
+}
+
+fn clip(p: &Path, seconds: u32) {
+    ff(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc2=size=320x180:rate=25:duration={seconds}"),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mp4",
+        ],
+        p,
+    );
+}
+
+/// An input named like the lock a job keeps in its output folder.
+#[test]
+fn an_input_named_like_the_lock_is_kept() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let d = scratch("lockname");
+    let i = d.join(".mf-lock");
+    wav(&i, 1.0);
+    let before = key(&i);
+    let r = audio(&Config::default(), &i, &d);
+    println!("job: {:?}", r.map(|_| ()).map_err(|e| e.to_string()));
+    assert_eq!(key(&i), before, "the input is gone or changed");
+}
+
+/// An input inside a work folder a job that ended left behind.
+#[test]
+fn an_input_inside_a_left_work_folder_is_kept() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let d = scratch("leftover");
+    let w = d.join(".mf-work-1-0-abc");
+    std::fs::create_dir(&w).unwrap();
+    std::fs::write(w.join(".mf-alive"), b"").unwrap();
+    let i = w.join("rescued.wav");
+    wav(&i, 1.0);
+    let before = key(&i);
+    let r = audio(&Config::default(), &i, &d);
+    println!("job: {:?}", r.map(|_| ()).map_err(|e| e.to_string()));
+    assert_eq!(key(&i), before, "the input is gone or changed");
+}
+
+/// Every other way to name the input is still the input.
+#[test]
+fn the_input_under_other_names_is_kept() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let d = scratch("names");
+    let out = d.join("Output Folder Long");
+    std::fs::create_dir(&out).unwrap();
+    let i = out.join("audio.aac.m4a");
+    wav(&i, 1.0);
+    let before = std::fs::read(&i).unwrap();
+    let s = i.to_str().unwrap().to_string();
+    let mut ways: Vec<(&str, PathBuf, PathBuf)> = vec![
+        ("same", i.clone(), out.clone()),
+        (
+            "dotdot",
+            out.join("..")
+                .join("Output Folder Long")
+                .join("audio.aac.m4a"),
+            out.clone(),
+        ),
+    ];
+    if cfg!(windows) {
+        ways.push(("upper case", s.to_uppercase().into(), out.clone()));
+        ways.push(("verbatim", format!(r"\\?\{s}").into(), out.clone()));
+        ways.push(("forward slashes", s.replace('\\', "/").into(), out.clone()));
+        let j = d.join("junction");
+        let o = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&j)
+            .arg(&out)
+            .output()
+            .unwrap();
+        if o.status.success() {
+            ways.push(("junction input", j.join("audio.aac.m4a"), out.clone()));
+            ways.push(("junction output", i.clone(), j));
+        }
+    }
+    let mut bad = Vec::new();
+    for (what, input, o) in ways {
+        let r = audio(&Config::default(), &input, &o);
+        println!(
+            "{what}: {:?}",
+            r.as_ref().map(|_| ()).map_err(ToString::to_string)
+        );
+        if std::fs::read(&i).ok().as_ref() != Some(&before) {
+            bad.push(what);
+            std::fs::write(&i, &before).unwrap();
+        }
+    }
+    assert!(bad.is_empty(), "the input was replaced through: {bad:?}");
+}
+
+/// Another file with an output's name, which this library never made.
+#[test]
+fn another_file_with_an_output_name_is_kept() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let d = scratch("other");
+    let (a, b) = (d.join("a.wav"), d.join("audio.aac.m4a"));
+    wav(&a, 1.0);
+    wav(&b, 0.5);
+    let before = key(&b);
+    let e = audio(&Config::default(), &a, &d).unwrap_err();
+    assert!(e.to_string().contains("audio.aac.m4a"), "{e}");
+    assert_eq!(key(&b), before);
+    // Allowed only by its own setting.
+    let mut c = Config::default();
+    c.set("replace_other_files", "true").unwrap();
+    audio(&c, &a, &d).unwrap();
+    assert_ne!(key(&b), before);
+}
+
+/// A poster the user put in place of the one a job made, and a list that
+/// names somebody else's files.
+#[test]
+fn files_this_library_cannot_show_it_made_are_kept() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let d = scratch("listed");
+    let (i, out) = (d.join("in.mp4"), d.join("out"));
+    clip(&i, 2);
+    video(&small(), &i, &out).unwrap();
+    let p = std::fs::read_dir(out.join("poster"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "jpg" || e == "jpeg"))
+        .expect("poster file");
+    std::fs::write(&p, b"the user's own retouched poster").unwrap();
+    let e = video(&small(), &i, &out).unwrap_err();
+    assert!(e.to_string().contains("poster/"), "{e}");
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        b"the user's own retouched poster"
+    );
+    // A list without content ids over a folder of the user's.
+    let other = d.join("other");
+    std::fs::create_dir_all(other.join("poster")).unwrap();
+    std::fs::write(other.join("poster").join("family.jpg"), b"irreplaceable").unwrap();
+    std::fs::write(other.join("poster").join(".media-forge"), b"family.jpg\n").unwrap();
+    assert!(video(&small(), &i, &other).is_err());
+    assert_eq!(
+        std::fs::read(other.join("poster").join("family.jpg")).unwrap(),
+        b"irreplaceable"
+    );
+}
+
+/// An old folder a job that ended left aside, held open so it cannot be
+/// moved back now, is kept.
+#[test]
+fn an_old_folder_that_cannot_go_back_is_kept() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let d = scratch("putback");
+    let i = d.join("in.wav");
+    wav(&i, 1.0);
+    let out = d.join("out");
+    let w = out.join(".mf-work-1-0-abc");
+    std::fs::create_dir_all(w.join(".old-poster")).unwrap();
+    std::fs::write(w.join(".mf-alive"), b"").unwrap();
+    std::fs::write(w.join(".old-poster").join("p.jpg"), b"the only copy").unwrap();
+    let held = std::fs::File::open(w.join(".old-poster").join("p.jpg")).unwrap();
+    audio(&Config::default(), &i, &out).unwrap();
+    drop(held);
+    assert!(
+        out.join("poster").join("p.jpg").exists() || w.join(".old-poster").join("p.jpg").exists(),
+        "the old poster folder is gone"
+    );
+}
+
+/// `%d` and the like in folder and file names reach no ffmpeg pattern.
+#[test]
+fn percent_signs_in_paths_are_plain_names() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let d = scratch("pct");
+    let i = d.join("in%03d %d.mp4");
+    let out = d.join("o %03d $Number$ %Y");
+    clip(&i, 12);
+    let mut c = small();
+    c.set("video.cmaf_over_s", "5").unwrap();
+    c.set("video.sprite_every_s", "2").unwrap();
+    c.set("video.preview_s", "2").unwrap();
+    let r = video(&c, &i, &out).unwrap();
+    assert!(r.renditions.iter().all(|r| r.path.exists()));
+    assert_eq!(names(&d).len(), 2, "{:?}", names(&d));
 }

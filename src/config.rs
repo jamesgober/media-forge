@@ -50,11 +50,18 @@ pub struct Config {
     pub worker_program: Option<PathBuf>,
     /// Worker threads for `Forge::submit`; 0 means one per logical core.
     pub workers: usize,
-    /// Whether a video or audio job replaces a file of an output's name in
-    /// its output folder (default) or is refused. A folder of an output's
-    /// name is replaced only when everything in it was made there by this
-    /// library, either way.
+    /// Whether a video or audio job replaces an output of the same name
+    /// that this library made in its output folder and nobody changed since
+    /// (default), or is refused. Each output folder keeps a `.media-forge`
+    /// list of what the library made there, with each file's size and
+    /// SHA-256.
     pub replace_outputs: bool,
+    /// Whether a video or audio job also replaces a file or folder of an
+    /// output's name that it cannot show it made (not on its list, or
+    /// changed since). Off by default: such a job is refused before it
+    /// starts, and the refusal names the file. The job's input is never
+    /// replaced either way.
+    pub replace_other_files: bool,
     /// Named presets.
     pub presets: BTreeMap<String, Preset>,
 }
@@ -402,6 +409,7 @@ impl Default for Config {
             worker_program: None,
             workers: 0,
             replace_outputs: true,
+            replace_other_files: false,
             presets,
         }
     }
@@ -656,6 +664,7 @@ impl Config {
             }
             "workers" => self.workers = parse_usize(key, v)?,
             "replace_outputs" => self.replace_outputs = parse_bool(key, v)?,
+            "replace_other_files" => self.replace_other_files = parse_bool(key, v)?,
             _ => {
                 if let Some(field) = key.strip_prefix("limits.") {
                     return self.set_limit(key, field, v);
