@@ -54,7 +54,9 @@
   run. A search from an anchor's result that stops on a pass in the upper
   half of the window halves the gap between the highest quality seen to
   fail and the pass, at most three more encodes, and keeps the lowest
-  quality that still meets the target. On five generated 12 and 24 MP
+  quality that still meets the target. One that passes nowhere is
+  searched again from the fixed quality, so a file is never flagged as
+  missing its target where the search without an anchor meets it. On five generated 12 and 24 MP
   pictures, from fine detail to smooth skin and sky, JPEG and WebP at
   every default width took 27% fewer encodes (206 instead of 281), every
   file meeting its target as before, with total size from 5.7% smaller to

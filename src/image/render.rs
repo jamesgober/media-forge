@@ -229,18 +229,8 @@ pub(crate) fn finish(
         let score = reference.score(&back)?;
         Ok::<_, crate::error::Error>((bytes, score))
     };
-    let run = |full_chroma: bool, from: Option<u8>, fixed: u8| -> Result<quality::Found> {
-        let s = search.clone().starting_at(from.unwrap_or(fixed));
-        let mut seen: [Option<f64>; 101] = [None; 101];
-        let mut f = quality::search(&s, |q| {
-            let r = probe(full_chroma, q)?;
-            seen[usize::from(q.min(100))] = Some(r.1);
-            Ok(r)
-        })?;
-        if from.is_some() {
-            narrow(&mut f, &s, &mut seen, |q| probe(full_chroma, q))?;
-        }
-        Ok(f)
+    let run = |full_chroma: bool, from: Option<u8>, fixed: u8| {
+        searched(&search, from, fixed, |q| probe(full_chroma, q))
     };
     let mut found = run(false, start.quality, first)?;
     let mut next = Start {
@@ -288,6 +278,49 @@ fn stored_score(score: f64, target: Option<f32>, met: bool) -> f32 {
 
 /// Encodes `narrow` may add to a search.
 const NARROW: u32 = 3;
+
+/// The search for one rendition: from `from`, another width's result, or
+/// from `fixed` when there is none. A search from another width's result
+/// that passes nowhere is searched again from `fixed`, as if there were no
+/// anchor: started low, where scores rise unevenly with quality, it can
+/// spend its encodes below the passing qualities. The second result is
+/// kept when it meets the target or scores higher, so a rendition is never
+/// flagged as missing where the search from `fixed` meets the target. Then
+/// `narrow` runs. A quality tried twice is encoded once, and `probes`
+/// counts encodes.
+fn searched(
+    s: &quality::Search,
+    from: Option<u8>,
+    fixed: u8,
+    mut probe: impl FnMut(u8) -> Result<(Vec<u8>, f64)>,
+) -> Result<quality::Found> {
+    let mut seen: [Option<f64>; 101] = [None; 101];
+    let mut tried: Vec<(u8, Vec<u8>, f64)> = Vec::new();
+    let mut encodes = 0u32;
+    let mut cached = |q: u8| -> Result<(Vec<u8>, f64)> {
+        if let Some((_, bytes, score)) = tried.iter().find(|t| t.0 == q) {
+            return Ok((bytes.clone(), *score));
+        }
+        let (bytes, score) = probe(q)?;
+        encodes += 1;
+        seen[usize::from(q.min(100))] = Some(score);
+        tried.push((q, bytes.clone(), score));
+        Ok((bytes, score))
+    };
+    let mut f = quality::search(&s.clone().starting_at(from.unwrap_or(fixed)), &mut cached)?;
+    if from.is_some() && !f.met {
+        let again = quality::search(&s.clone().starting_at(fixed), &mut cached)?;
+        if again.met || again.score > f.score {
+            f = again;
+        }
+    }
+    drop(cached);
+    f.probes = encodes;
+    if from.is_some() {
+        narrow(&mut f, s, &mut seen, probe)?;
+    }
+    Ok(f)
+}
 
 /// After a search that started at another width's result: when it ended on
 /// a pass in the upper half of the window, look for a lower quality that
@@ -649,6 +682,68 @@ mod tests {
         })
         .unwrap();
         (f, order)
+    }
+
+    /// A stand-in encoder whose scores rise steeply, then sit just under
+    /// the target, then jump past it (WebP on a smooth gradient).
+    fn stepped(q: u8) -> f64 {
+        match q {
+            ..=50 => 60.0 + f64::from(q) * 0.5,
+            51..=79 => 84.0,
+            _ => 85.5,
+        }
+    }
+
+    /// Started low, the search spends its six encodes below the jump and
+    /// passes nowhere; searched again from the fixed start it meets the
+    /// target, and that result is kept.
+    #[test]
+    fn test_an_anchored_search_that_passes_nowhere_is_searched_again() {
+        let s = quality::Search::new(85.0, 1.5, 6);
+        let alone =
+            quality::search(&s.clone().starting_at(36), |q| Ok((vec![q], stepped(q)))).unwrap();
+        assert!(!alone.met, "{alone:?}");
+        let mut order = Vec::new();
+        let f = searched(&s, Some(36), 80, |q| {
+            order.push(q);
+            Ok((vec![q], stepped(q)))
+        })
+        .unwrap();
+        assert!(f.met && f.quality == 80, "{f:?} {order:?}");
+        // Six from the anchor, then one from the fixed start.
+        assert_eq!(order, [36, 44, 52, 59, 61, 63, 80]);
+        assert_eq!(f.probes, 7);
+        // Without an anchor there is nothing to search again from.
+        let f = searched(&s, None, 36, |q| Ok((vec![q], stepped(q)))).unwrap();
+        assert!(!f.met);
+        // An anchored search that passes keeps its result.
+        let mut n = 0;
+        let f = searched(&s, Some(80), 80, |q| {
+            n += 1;
+            Ok((vec![q], stepped(q)))
+        })
+        .unwrap();
+        assert!(f.met && f.quality == 80 && n == 1 && f.probes == 1);
+    }
+
+    /// When both searches miss, the better-scoring miss is kept, and a
+    /// quality the two share is encoded once.
+    #[test]
+    fn test_a_miss_after_both_searches_keeps_the_best_and_encodes_once() {
+        let s = quality::Search::new(85.0, 1.5, 6);
+        let curve = |q: u8| 70.0 + f64::from(q) * 0.1;
+        let mut order = Vec::new();
+        let f = searched(&s, Some(30), 80, |q| {
+            order.push(q);
+            Ok((vec![q], curve(q)))
+        })
+        .unwrap();
+        assert!(!f.met && f.quality == 100, "{f:?} {order:?}");
+        let mut unique = order.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), order.len(), "{order:?}");
+        assert_eq!(f.probes as usize, order.len());
     }
 
     /// Where scores stay flat and then jump (WebP near its top qualities
