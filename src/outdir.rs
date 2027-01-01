@@ -3308,7 +3308,7 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// A lock file replaced between the look and the open, as when the job
+    /// A lock file replaced just after it was opened, as when the job
     /// before removes it and another makes it again, is looked at again,
     /// not refused.
     #[test]
@@ -3321,7 +3321,7 @@ pub(crate) mod tests {
         std::fs::write(out.join(LOCK), b"").unwrap();
         let lock = out.join(LOCK);
         let mut once = true;
-        crate::sys::BEFORE_OPEN.with(|h| {
+        crate::sys::AFTER_OPEN.with(|h| {
             *h.borrow_mut() = Some(Box::new(move || {
                 if std::mem::take(&mut once) {
                     std::fs::remove_file(&lock).unwrap();
@@ -3330,7 +3330,7 @@ pub(crate) mod tests {
             }));
         });
         let w = WorkDir::new(&out, &input, ANY);
-        crate::sys::BEFORE_OPEN.with(|h| h.borrow_mut().take());
+        crate::sys::AFTER_OPEN.with(|h| h.borrow_mut().take());
         drop(w.unwrap());
         std::fs::remove_dir_all(&d).ok();
     }

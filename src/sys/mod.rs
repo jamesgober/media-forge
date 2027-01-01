@@ -160,9 +160,10 @@ fn rename_way() -> u8 {
 
 #[cfg(test)]
 std::thread_local! {
-    /// Run by [`open_plain`] between its look at the name and the open, for
-    /// tests that change the name in between.
-    pub(crate) static BEFORE_OPEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+    /// Run by [`open_plain`] between the open and its check that the file
+    /// opened is the one the name leads to, for tests that change the name
+    /// in between.
+    pub(crate) static AFTER_OPEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         std::cell::RefCell::new(None);
 }
 
@@ -184,12 +185,6 @@ pub(crate) fn open_plain(path: &Path, write: bool) -> io::Result<std::fs::File> 
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(not_plain());
     }
-    #[cfg(test)]
-    BEFORE_OPEN.with(|h| {
-        if let Some(f) = h.borrow_mut().as_mut() {
-            f();
-        }
-    });
     let mut o = std::fs::OpenOptions::new();
     o.read(true).write(write);
     #[cfg(windows)]
@@ -206,6 +201,12 @@ pub(crate) fn open_plain(path: &Path, write: bool) -> io::Result<std::fs::File> 
     if !f.metadata()?.is_file() {
         return Err(not_plain());
     }
+    #[cfg(test)]
+    AFTER_OPEN.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f();
+        }
+    });
     // The name changed between the look and the open (the file was
     // replaced, or a link put there and followed where the system has no
     // way to refuse it): `Interrupted`, to look again.
