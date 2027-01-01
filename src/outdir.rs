@@ -631,8 +631,9 @@ enum Proof {
     /// A plain file matching its line.
     File,
     /// A folder: the files the check found in it and hashed, each matching
-    /// its folder's list (`/`-separated, the list itself not among them).
-    Folder(Vec<String>),
+    /// its folder's list (the list itself not among them), and the folders
+    /// the check found.
+    Folder(Found),
 }
 
 /// Remove the old output `p` as far as `proof` shows it to be ours: a
@@ -789,32 +790,32 @@ fn clear_folder(p: &Path, top: &str, names: &[String]) -> bool {
 
 /// Remove from the old folder `dir` the files `found`, as the check found
 /// and hashed them there (never what its list names), then its list, then
-/// each folder among them this leaves empty, deepest first, then `dir` if
-/// it is empty. Only through real folders: where a part of the way is now
-/// a link or anything but a folder, or the file is no longer a plain
-/// file, that file stays. Anything that appeared since stays, with the
-/// folders that hold it.
-fn remove_found(dir: &Path, found: &[String]) {
-    let mut folders = Vec::new();
-    for f in found {
-        let parts: Vec<&str> = f.split('/').collect();
+/// each folder the check found there if that leaves it empty, deepest
+/// first, then `dir` if it is empty. Only through real folders: where a
+/// part of the way is now a link or anything but a folder, or a file is no
+/// longer a plain file, it stays. Anything that appeared since stays, with
+/// the folders that hold it.
+fn remove_found(dir: &Path, found: &Found) {
+    // True when every part of `rel` under `dir` is a real folder, and the
+    // last a plain file (`file`) or a real folder.
+    let real = |rel: &str, file: bool| {
+        let parts: Vec<&str> = rel.split('/').collect();
         let mut p = dir.to_path_buf();
-        let mut real = true;
-        for (i, part) in parts.iter().enumerate() {
+        parts.iter().enumerate().all(|(i, part)| {
             p.push(part);
             let last = i + 1 == parts.len();
-            let ok = std::fs::symlink_metadata(&p)
-                .is_ok_and(|m| if last { m.is_file() } else { m.is_dir() });
-            if !ok {
-                real = false;
-                break;
-            }
-            if !last {
-                folders.push(parts[..=i].join("/"));
-            }
-        }
-        if real {
-            let _ = std::fs::remove_file(&p);
+            std::fs::symlink_metadata(&p).is_ok_and(|m| {
+                if last && file {
+                    m.is_file()
+                } else {
+                    m.is_dir()
+                }
+            })
+        })
+    };
+    for f in &found.files {
+        if real(f, true) {
+            let _ = std::fs::remove_file(under(dir, f));
         }
     }
     let list = dir.join(LIST);
@@ -822,15 +823,12 @@ fn remove_found(dir: &Path, found: &[String]) {
         let _ = std::fs::remove_file(&list);
     }
     // The deepest first.
-    folders.sort_by(|a, b| {
-        b.matches('/')
-            .count()
-            .cmp(&a.matches('/').count())
-            .then_with(|| a.cmp(b))
-    });
-    folders.dedup();
+    let mut folders: Vec<&String> = found.folders.iter().collect();
+    folders.sort_by_key(|f| std::cmp::Reverse(f.matches('/').count()));
     for f in folders {
-        let _ = std::fs::remove_dir(under(dir, &f));
+        if real(f, false) {
+            let _ = std::fs::remove_dir(under(dir, f));
+        }
     }
     let _ = std::fs::remove_dir(dir);
 }
@@ -1160,10 +1158,19 @@ fn listed_as(entries: &[Entry], path: &str, p: &Path, bytes: u64) -> std::io::Re
     Ok(actual.bytes == bytes && candidates.iter().any(|e| e.sha256 == actual.sha256))
 }
 
-/// Every file under `dir`, as `/`-separated paths relative to it, and the
-/// first entry that is neither a file nor a folder.
-fn files_under(dir: &Path) -> std::io::Result<(Vec<String>, Option<String>)> {
-    let mut files = Vec::new();
+/// What is under a folder, as `/`-separated paths relative to it.
+#[derive(Debug, Default)]
+struct Found {
+    /// Its files, sorted.
+    files: Vec<String>,
+    /// Its folders, at any depth.
+    folders: Vec<String>,
+}
+
+/// Every file and folder under `dir`, and the first entry that is neither
+/// a file nor a folder (a link among them: never followed).
+fn files_under(dir: &Path) -> std::io::Result<(Found, Option<String>)> {
+    let mut found = Found::default();
     let mut todo = vec![(dir.to_path_buf(), String::new())];
     while let Some((d, rel)) = todo.pop() {
         for entry in std::fs::read_dir(&d)? {
@@ -1176,16 +1183,17 @@ fn files_under(dir: &Path) -> std::io::Result<(Vec<String>, Option<String>)> {
             };
             let kind = entry.file_type()?;
             if kind.is_dir() {
+                found.folders.push(path.clone());
                 todo.push((entry.path(), path));
             } else if kind.is_file() {
-                files.push(path);
+                found.files.push(path);
             } else {
-                return Ok((files, Some(path)));
+                return Ok((found, Some(path)));
             }
         }
     }
-    files.sort();
-    Ok((files, None))
+    found.files.sort();
+    Ok((found, None))
 }
 
 /// The path of `rel` (`/`-separated) under `dir`.
@@ -1195,7 +1203,7 @@ fn under(dir: &Path, rel: &str) -> PathBuf {
 
 /// Write the list of the files in `dir` into it.
 fn write_list(dir: &Path) -> std::io::Result<()> {
-    let (files, other) = files_under(dir)?;
+    let (Found { files, .. }, other) = files_under(dir)?;
     if let Some(o) = other {
         return Err(std::io::Error::other(format!("{o} is not a file")));
     }
@@ -1214,14 +1222,15 @@ fn folder_not_ours(dir: &Path, name: &str) -> std::io::Result<Option<String>> {
 }
 
 /// As `folder_not_ours`, with the files it found and hashed (the list
-/// itself not among them) when the folder is ours; with `complete`, every
+/// itself not among them) and the folders it found when the folder is
+/// ours; with `complete`, every
 /// file its list names must also be there.
 fn folder_check(
     dir: &Path,
     name: &str,
     complete: bool,
-) -> std::io::Result<std::result::Result<Vec<String>, String>> {
-    let (files, other) = files_under(dir)?;
+) -> std::io::Result<std::result::Result<Found, String>> {
+    let (mut found, other) = files_under(dir)?;
     if let Some(o) = other {
         return Ok(Err(format!("{name}/{o} is not a plain file")));
     }
@@ -1238,8 +1247,8 @@ fn folder_check(
         }
         List::Ours(entries) => entries,
     };
-    let found: Vec<String> = files.into_iter().filter(|f| f != LIST).collect();
-    for f in &found {
+    found.files.retain(|f| f != LIST);
+    for f in &found.files {
         let p = under(dir, f);
         let bytes = std::fs::symlink_metadata(&p)?.len();
         if !listed_as(&entries, f, &p, bytes)? {
@@ -1248,16 +1257,16 @@ fn folder_check(
             )));
         }
     }
-    if complete && let Some(e) = entries.iter().find(|e| !found.contains(&e.path)) {
+    if complete && let Some(e) = entries.iter().find(|e| !found.files.contains(&e.path)) {
         return Ok(Err(format!("{name}/{} is missing", e.path)));
     }
     Ok(Ok(found))
 }
 
-/// The files of the old folder `aside`, as found and hashed, when it holds
-/// nothing but files matching its own list (what was checked before it
-/// went aside, unchanged since).
-fn old_folder_files(aside: &Path) -> Option<Vec<String>> {
+/// The files of the old folder `aside`, as found and hashed, and its
+/// folders, when it holds nothing but files matching its own list (what
+/// was checked before it went aside, unchanged since).
+fn old_folder_files(aside: &Path) -> Option<Found> {
     folder_check(aside, "old", false).ok()?.ok()
 }
 
@@ -2286,7 +2295,7 @@ mod tests {
         // Listed, then missing at the check.
         std::fs::remove_file(old.join("z")).unwrap();
         let found = old_folder_files(&old).unwrap();
-        assert_eq!(found, ["a/b/x", "c/y"]);
+        assert_eq!(found.files, ["a/b/x", "c/y"]);
         std::fs::write(old.join("a").join("late.txt"), b"the user's").unwrap();
         std::fs::write(old.join("z"), b"z").unwrap();
         remove_found(&old, &found);
