@@ -34,6 +34,24 @@
   as a video decode does. `Forge::submit` counts that memory in
   `limits.memory_total` beside the job's own estimate, so HEIC jobs
   running together stay within the budget.
+- `PIPELINE_VERSION` is 3, so every derived name changes once. A lossy
+  file's quality search starts where the search of the smallest width of
+  the same format and target ended (its anchor), instead of at a fixed
+  quality; the anchor starts at the fixed quality as before. The quality
+  that meets a target changes little from one width to the next, so most
+  searches take one or two encodes. The recipe names the anchor
+  (`start=from 1080x810`, or `start=fixed`), and a file built alone
+  repeats its anchor's search first, so it is still the same bytes as in a
+  run. A search from an anchor's result that stops on a pass in the upper
+  half of the window tries one quality lower, if that was not tried, and
+  keeps it when it still meets the target. On five generated 12 and 24 MP
+  pictures, from fine detail to smooth skin and sky, JPEG and WebP at
+  every default width took 27% fewer encodes (206 instead of 281), every
+  file meeting its target as before, with total size from 5.7% smaller to
+  0.2% larger.
+- Every encode of a rendition is scored against the source's planes made
+  once (XYB at every scale), instead of converting the source again for
+  each. The scores are the same, bit for bit.
 - `estimate_image_memory` takes the probe and counts bit depth and alpha:
   3.75 bytes a channel for 8-bit pictures and 4.5 for deeper ones at full
   size, above the peak measured for every decoder, so a job stays under

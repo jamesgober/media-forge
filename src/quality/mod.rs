@@ -7,6 +7,8 @@ mod ssimulacra2;
 
 pub use graphic::{GraphicStats, graphic_stats, is_graphic};
 pub use search::{Found, Search, search};
+#[cfg(feature = "hash")]
+pub(crate) use ssimulacra2::Reference;
 pub use ssimulacra2::ssimulacra2;
 
 #[cfg(test)]

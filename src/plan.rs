@@ -129,6 +129,10 @@ pub struct Planned {
     pub watermark: Option<String>,
     /// The engine that writes it.
     pub encoder: &'static str,
+    /// The output whose searched quality starts this one's search (its
+    /// index in the plan), or `None` when the search starts at the fixed
+    /// quality.
+    anchor: Option<usize>,
     recipe_text: String,
 }
 
@@ -137,6 +141,12 @@ impl Planned {
     #[must_use]
     pub fn recipe_text(&self) -> &str {
         &self.recipe_text
+    }
+
+    /// The output in the same plan whose searched quality starts this
+    /// one's search: the smallest width of the same format and target.
+    pub(crate) fn anchor(&self) -> Option<usize> {
+        self.anchor
     }
 
     /// The recipe id for this rendition of `original`.
@@ -323,17 +333,6 @@ pub fn plan(config: &Config, source: &Source, request: &Request) -> Result<Plan>
                 ))
             };
             let deferred = !request.eager && config.image.deferred.contains(&(format, width));
-            let recipe_text = recipe(
-                config,
-                width,
-                height,
-                crop,
-                format,
-                lossless,
-                target,
-                watermark_id,
-                encoder,
-            );
             outputs.push(Planned {
                 preset: name.to_string(),
                 width,
@@ -345,9 +344,43 @@ pub fn plan(config: &Config, source: &Source, request: &Request) -> Result<Plan>
                 deferred,
                 watermark: watermark.clone(),
                 encoder,
-                recipe_text,
+                anchor: None,
+                recipe_text: String::new(),
             });
         }
+    }
+    // Every searched width of a format and target starts where the
+    // smallest of them ended: the quality that meets a target changes
+    // little from one width to the next, so most searches then take one
+    // or two encodes. The smallest is searched from the fixed start, so
+    // each output still depends on the pixels and its plan alone.
+    for i in 0..outputs.len() {
+        let o = &outputs[i];
+        let anchor = o.target.and_then(|t| {
+            let a = (0..outputs.len())
+                .filter(|&j| {
+                    let p = &outputs[j];
+                    p.format == o.format && p.target.is_some_and(|pt| pt.to_bits() == t.to_bits())
+                })
+                .min_by_key(|&j| (outputs[j].width, j))?;
+            (a != i).then_some(a)
+        });
+        let start = anchor.map(|a| (outputs[a].width, outputs[a].height));
+        let o = &outputs[i];
+        let text = recipe(
+            config,
+            o.width,
+            o.height,
+            o.crop,
+            o.format,
+            o.lossless,
+            o.target,
+            watermark_id,
+            o.encoder,
+            start,
+        );
+        outputs[i].anchor = anchor;
+        outputs[i].recipe_text = text;
     }
     Ok(Plan { outputs })
 }
@@ -365,6 +398,7 @@ fn recipe(
     target: Option<f32>,
     watermark_id: Option<&str>,
     encoder: &str,
+    start: Option<(u32, u32)>,
 ) -> String {
     let mut c = Canonical::new();
     c.field("kind", "image")
@@ -382,7 +416,14 @@ fn recipe(
         Some(t) => {
             c.field("target", t)
                 .field("probes", config.quality.max_probes)
-                .field("tolerance", config.quality.tolerance);
+                .field("tolerance", config.quality.tolerance)
+                .field(
+                    "start",
+                    match start {
+                        Some((w, h)) => format!("from {w}x{h}"),
+                        None => "fixed".to_string(),
+                    },
+                );
         }
         None => {
             c.field("target", "none");

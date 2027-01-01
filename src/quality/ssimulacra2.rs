@@ -7,8 +7,9 @@
 //! turn the sums into a score where 100 is identical, 90 is visually
 //! lossless at normal viewing, and below 50 is poor.
 //!
-//! Memory: twelve f32 planes at the full size plus the next scale, about
-//! 50 bytes a pixel (180 MB for 2560 x 1440).
+//! Memory: the reference's XYB planes at every scale (about 16 bytes a
+//! pixel, kept for as long as a search scores against it) and the
+//! distorted image's planes at one scale plus the next (about 15).
 
 use crate::color::transfer;
 use crate::error::{Error, Result};
@@ -36,42 +37,110 @@ const BACKGROUNDS: [f32; 2] = [0.1, 0.9];
 /// # Ok::<(), media_forge::Error>(())
 /// ```
 pub fn ssimulacra2<T: Resizable>(reference: &Frame<T>, distorted: &Frame<T>) -> Result<f64> {
-    let (w, h) = (reference.width(), reference.height());
-    if (w, h) != (distorted.width(), distorted.height()) {
-        return Err(Error::invalid(
-            "ssimulacra2",
-            format!(
-                "sizes differ: {w}x{h} and {}x{}",
-                distorted.width(),
-                distorted.height()
-            ),
-        ));
+    Reference::new(reference)?.score(distorted)
+}
+
+/// The reference's side of the score, made once and scored against any
+/// number of distorted frames of the same size: its XYB planes at every
+/// scale, for each background it is shown on. A quality search scores
+/// many encodes of one frame, and this work is the same for each.
+/// [`ssimulacra2`] goes through it too, so the numbers are the same, bit
+/// for bit.
+///
+/// Memory: about 16 bytes a pixel per background, held until dropped.
+pub(crate) struct Reference<'a, T: Resizable> {
+    frame: &'a Frame<T>,
+    alpha: bool,
+    /// Per background: its value and the XYB planes of every scale.
+    cached: Vec<(f32, Vec<Scale>)>,
+}
+
+/// One scale of an image in positive XYB.
+struct Scale {
+    planes: [Vec<f32>; 3],
+    w: usize,
+    h: usize,
+}
+
+impl<'a, T: Resizable> Reference<'a, T> {
+    /// The reference's planes. It must be sRGB and at least 8 x 8.
+    pub(crate) fn new(frame: &'a Frame<T>) -> Result<Self> {
+        let (w, h) = (frame.width(), frame.height());
+        if w < 8 || h < 8 {
+            return Err(Error::invalid(
+                "ssimulacra2",
+                "images must be at least 8 x 8",
+            ));
+        }
+        if !frame.color().is_srgb() {
+            return Err(Error::unsupported(
+                "ssimulacra2",
+                "frames must be sRGB; convert to the output space first",
+            ));
+        }
+        let alpha = has_alpha(frame);
+        let backgrounds: &[f32] = if alpha {
+            &BACKGROUNDS
+        } else {
+            &BACKGROUNDS[..1]
+        };
+        let cached = backgrounds
+            .iter()
+            .map(|&bg| (bg, scales(linear_planes(frame, bg), w as usize, h as usize)))
+            .collect();
+        Ok(Self {
+            frame,
+            alpha,
+            cached,
+        })
     }
-    if w < 8 || h < 8 {
-        return Err(Error::invalid(
-            "ssimulacra2",
-            "images must be at least 8 x 8",
-        ));
+
+    /// The score of `distorted` against the reference.
+    pub(crate) fn score(&self, distorted: &Frame<T>) -> Result<f64> {
+        let (w, h) = (self.frame.width(), self.frame.height());
+        if (w, h) != (distorted.width(), distorted.height()) {
+            return Err(Error::invalid(
+                "ssimulacra2",
+                format!(
+                    "sizes differ: {w}x{h} and {}x{}",
+                    distorted.width(),
+                    distorted.height()
+                ),
+            ));
+        }
+        if !distorted.color().is_srgb() {
+            return Err(Error::unsupported(
+                "ssimulacra2",
+                "frames must be sRGB; convert to the output space first",
+            ));
+        }
+        let alpha = self.alpha || has_alpha(distorted);
+        let backgrounds: &[f32] = if alpha {
+            &BACKGROUNDS
+        } else {
+            &BACKGROUNDS[..1]
+        };
+        let mut worst = f64::INFINITY;
+        for &bg in backgrounds {
+            let made;
+            let a = match self
+                .cached
+                .iter()
+                .find(|(b, _)| b.to_bits() == bg.to_bits())
+            {
+                Some((_, a)) => a,
+                // Only the distorted frame has alpha: the reference on the
+                // other background, made now.
+                None => {
+                    made = scales(linear_planes(self.frame, bg), w as usize, h as usize);
+                    &made
+                }
+            };
+            let b = linear_planes(distorted, bg);
+            worst = worst.min(score(a, b, w as usize, h as usize));
+        }
+        Ok(worst)
     }
-    if !reference.color().is_srgb() || !distorted.color().is_srgb() {
-        return Err(Error::unsupported(
-            "ssimulacra2",
-            "frames must be sRGB; convert to the output space first",
-        ));
-    }
-    let alpha = has_alpha(reference) || has_alpha(distorted);
-    let backgrounds: &[f32] = if alpha {
-        &BACKGROUNDS
-    } else {
-        &BACKGROUNDS[..1]
-    };
-    let mut worst = f64::INFINITY;
-    for &bg in backgrounds {
-        let a = linear_planes(reference, bg);
-        let b = linear_planes(distorted, bg);
-        worst = worst.min(score(a, b, w as usize, h as usize));
-    }
-    Ok(worst)
 }
 
 /// True when a frame has an alpha channel with any pixel not opaque.
@@ -324,30 +393,44 @@ struct ScaleSums {
     edge: [f64; 12],
 }
 
-fn score(mut a: [Vec<f32>; 3], mut b: [Vec<f32>; 3], mut w: usize, mut h: usize) -> f64 {
-    let gauss = Gaussian::new();
-    let mut sums = Vec::with_capacity(SCALES);
-    // A scale is scored when the one above it was at least 8 x 8 (the
-    // first always is): the reference's stopping rule.
+/// An image's positive XYB planes at every scale that is scored. A scale
+/// is scored when the one above it was at least 8 x 8 (the first always
+/// is): the reference's stopping rule. The next scale is made from linear
+/// light: make it first, then convert this scale in place (a quarter-size
+/// copy instead of two full-size ones; the same values either way).
+fn scales(mut a: [Vec<f32>; 3], mut w: usize, mut h: usize) -> Vec<Scale> {
+    let mut out = Vec::with_capacity(SCALES);
     let (mut above_w, mut above_h) = (w, h);
     for _ in 0..SCALES {
         if above_w < 8 || above_h < 8 {
             break;
         }
-        // The next scale is made from linear light: make it first, then
-        // convert this scale in place (a quarter-size copy instead of two
-        // full-size ones; the same values either way).
         let (na, nw, nh) = downscale(&a, w, h);
-        let (nb, _, _) = downscale(&b, w, h);
-        let (mut xa, mut xb) = (a, b);
-        to_positive_xyb(&mut xa);
+        to_positive_xyb(&mut a);
+        out.push(Scale { planes: a, w, h });
+        (above_w, above_h) = (w, h);
+        (a, w, h) = (na, nw, nh);
+    }
+    out
+}
+
+/// The score of `b` (linear light, `w` x `h`) against the reference's
+/// scales `a`: `b` goes through the same scales, one at a time.
+fn score(a: &[Scale], mut b: [Vec<f32>; 3], mut w: usize, mut h: usize) -> f64 {
+    let gauss = Gaussian::new();
+    let mut sums = Vec::with_capacity(SCALES);
+    for (k, xa) in a.iter().enumerate() {
+        debug_assert_eq!((xa.w, xa.h), (w, h));
+        // The next scale only when another is scored.
+        let next = (k + 1 < a.len()).then(|| downscale(&b, w, h));
+        let mut xb = b;
         to_positive_xyb(&mut xb);
         let mut s = ScaleSums {
             ssim: [0.0; 6],
             edge: [0.0; 12],
         };
         for c in 0..3 {
-            let (ssim, edge) = channel_sums(&gauss, &xa[c], &xb[c], w, h);
+            let (ssim, edge) = channel_sums(&gauss, &xa.planes[c], &xb[c], w, h);
             let per_pixel = 1.0 / (w * h) as f64;
             s.ssim[c * 2] = per_pixel * ssim[0];
             s.ssim[c * 2 + 1] = (per_pixel * ssim[1]).sqrt().sqrt();
@@ -357,9 +440,11 @@ fn score(mut a: [Vec<f32>; 3], mut b: [Vec<f32>; 3], mut w: usize, mut h: usize)
             s.edge[c * 4 + 3] = (per_pixel * edge[3]).sqrt().sqrt();
         }
         sums.push(s);
-        drop((xa, xb));
-        (above_w, above_h) = (w, h);
-        (a, b, w, h) = (na, nb, nw, nh);
+        drop(xb);
+        match next {
+            Some((nb, nw, nh)) => (b, w, h) = (nb, nw, nh),
+            None => break,
+        }
     }
     combine(&sums)
 }
