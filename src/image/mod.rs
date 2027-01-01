@@ -218,7 +218,7 @@ impl ImageOutput {
 /// let bytes = std::fs::read("photo.jpg")?;
 /// let out = media_forge::image::process(&bytes)?;
 /// for r in &out.renditions {
-///     std::fs::write(r.file_name(), &r.bytes)?;
+///     media_forge::save("renditions", r.file_name(), &r.bytes)?;
 /// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -240,7 +240,7 @@ pub fn process(bytes: &[u8]) -> Result<ImageOutput> {
 /// use media_forge::Format;
 /// let bytes = std::fs::read("photo.jpg")?;
 /// let webp = media_forge::image::convert(&bytes, Format::WebP)?;
-/// std::fs::write(webp.file_name(), &webp.bytes)?;
+/// media_forge::save(".", webp.file_name(), &webp.bytes)?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn convert(bytes: &[u8], format: Format) -> Result<Rendition> {

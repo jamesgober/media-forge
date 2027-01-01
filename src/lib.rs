@@ -61,6 +61,7 @@ mod probe;
 pub mod processor;
 pub mod quality;
 pub mod resize;
+mod save;
 #[cfg(feature = "service")]
 pub mod service;
 mod sniff;
@@ -95,6 +96,7 @@ pub use probe::{MediaInfo, Probe, Track, TrackKind, probe, probe_file, probe_wit
 pub use processor::{
     AudioRequest, DerivedFile, ImageRequest, ImageResult, Processor, VideoRequest,
 };
+pub use save::save;
 pub use sniff::{Format, MediaKind, check_declared, sniff};
 #[cfg(feature = "hash")]
 pub use store::{LocalStore, ScrubReport, Store};

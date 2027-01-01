@@ -92,9 +92,10 @@ const REPORTED: &str = ".mf-reported";
 /// that leaves it empty; anything else stays.
 const NAMES: &str = ".mf-names";
 
-/// A record or list being written ([`write_record`]): a new file under a
-/// name that starts with this, renamed over its own name once whole.
-const NEW: &str = ".mf-new-";
+// A record or list being written ([`write_record`]) and a result being
+// saved ([`crate::save`]): a new file under a name that starts with `NEW`,
+// given its own name once whole.
+use crate::save::NEW;
 
 /// Scratch files a video job writes in its work folder: the quality
 /// search's probe and score (`video::search`). Its marks are
@@ -1395,28 +1396,7 @@ fn read_list(p: &Path) -> std::io::Result<List> {
     Ok(List::Ours(entries))
 }
 
-/// True for one part of a path inside an output folder that names the same
-/// file on every system and stays inside the folder: not empty, `.` or
-/// `..`; no `/`, `\`, `:` (a drive or a stream) or control character; not
-/// ending in a dot or a space; not a Windows device name (`con`,
-/// `nul.mp4`, `com1.jpg`).
-pub(crate) fn plain_part(p: &str) -> bool {
-    const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
-    let stem = p.split('.').next().unwrap_or_default();
-    let b = stem.as_bytes();
-    let numbered = b.len() == 4
-        && (b[..3].eq_ignore_ascii_case(b"com") || b[..3].eq_ignore_ascii_case(b"lpt"))
-        && b[3].is_ascii_digit();
-    let device = numbered || DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d));
-    !p.is_empty()
-        && p != "."
-        && p != ".."
-        && !p.ends_with(['.', ' '])
-        && !p
-            .chars()
-            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
-        && !device
-}
+pub(crate) use crate::save::plain_part;
 
 /// True for a path in a list: `/`-separated parts, each [`plain_part`], so
 /// never absolute, a drive, a share or outside the folder.
