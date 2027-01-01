@@ -58,7 +58,12 @@
   lists any more.
 - Every encode of a rendition is scored against the source's planes made
   once (XYB at every scale), instead of converting the source again for
-  each. The scores are the same, bit for bit.
+  each. The scores are the same, bit for bit. Those planes take about 16
+  bytes a pixel of the rendition during its search, so the peak-memory
+  bound is now 72 bytes a pixel of the largest rendition, up from 56
+  (plus 3.5 times the 8-bit decoded input, as before). For planning
+  memory: on five generated 12 and 24 MP pictures the highest peak of a
+  job went from 334 to 376 MiB.
 - `estimate_image_memory` takes the probe and counts bit depth and alpha:
   3.75 bytes a channel for 8-bit pictures and 4.5 for deeper ones at full
   size, above the peak measured for every decoder, so a job stays under

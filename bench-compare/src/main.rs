@@ -2173,7 +2173,7 @@ fn memory(files: &[PathBuf], formats: Option<&str>, baseline: &Baseline) -> bool
         stage_ratios.iter().copied().fold(0.0, f64::max)
     );
     println!(
-        "| share of the bound (3.5x the input plus 56 bytes per pixel of the largest rendition) | {:.0}% | {:.0}% |",
+        "| share of the bound (3.5x the input plus 72 bytes per pixel of the largest rendition) | {:.0}% | {:.0}% |",
         shares.iter().sum::<f64>() / n * 100.0,
         shares.iter().copied().fold(0.0, f64::max) * 100.0
     );
@@ -2278,10 +2278,10 @@ fn untimed() -> Config {
 }
 
 /// The peak-memory bound for one image job (plan section 12.1): 3.5 times
-/// the 8-bit decoded input, plus 56 bytes per pixel of the largest
+/// the 8-bit decoded input, plus 72 bytes per pixel of the largest
 /// rendition, which is encoded and scored while the master is held.
 fn bound(decoded: u64, largest_rendition_pixels: u64) -> u64 {
-    decoded * 7 / 2 + largest_rendition_pixels * 56
+    decoded * 7 / 2 + largest_rendition_pixels * 72
 }
 
 /// The table of renditions below their quality target.
