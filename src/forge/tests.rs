@@ -171,7 +171,7 @@ fn test_a_deferred_build_and_a_job_at_once_both_stay_recorded() {
     let out = forge.image(&o).run().unwrap();
     let d = out.deferred[0].clone();
     let (read_tx, read_rx) = mpsc::channel();
-    let (f2, o2, recipe) = (forge.clone(), o.clone(), d.recipe.clone());
+    let (f2, o2, recipe) = (forge.clone(), o.clone(), d.recipe);
     let builder = std::thread::spawn(move || {
         AFTER_MANIFEST_READ.with(|h| {
             *h.borrow_mut() = Some(Box::new(move || {

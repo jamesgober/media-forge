@@ -1813,6 +1813,7 @@ mod tests {
     /// holding this process's output, write its pid to the file, then end
     /// at once, or with `MF_TEST_SPAWN_STAY` after 30 s. A no-op otherwise.
     #[test]
+    #[allow(clippy::zombie_processes)]
     fn test_spawner() {
         let Some(pid_file) = std::env::var_os("MF_TEST_SPAWN") else {
             return;

@@ -1040,7 +1040,7 @@ pub(crate) fn keep_left(
         l.extend(since);
         l.extend(mine);
         let over = l.len().saturating_sub(64);
-        l.drain(..over);
+        *l = l.split_off(over);
     });
 }
 
@@ -2835,7 +2835,7 @@ pub(crate) mod tests {
                 continue;
             }
             job(&out, &input, b"made", "p.jpg").unwrap();
-            let kept = if target == &photo {
+            let kept = if *target == photo {
                 &b"\xff\xd8 the user's photo"[..]
             } else {
                 &b"original"[..]
@@ -2846,7 +2846,7 @@ pub(crate) mod tests {
                 "{how} {}",
                 target.display()
             );
-            if target == &photo {
+            if *target == photo {
                 // The note was made, as a plain file of its own.
                 let m = std::fs::symlink_metadata(left.join(REPORTED)).unwrap();
                 assert!(m.is_file(), "{how}");
