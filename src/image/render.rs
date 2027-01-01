@@ -226,11 +226,23 @@ pub(crate) fn finish(
     }
     Ok(Built {
         bytes: found.bytes,
-        score: Some(found.score as f32),
+        score: Some(stored_score(found.score, planned.target, found.met)),
         target_met: found.met,
         quality: found.quality,
         probes: found.probes,
     })
+}
+
+/// A score as a rendition and its manifest keep it (`f32`). A score just
+/// under its target can round up to the target itself; a miss is kept just
+/// under it instead, so `score < target` in a manifest means a miss, as
+/// `target_met` says in the rendition.
+fn stored_score(score: f64, target: Option<f32>, met: bool) -> f32 {
+    let stored = score as f32;
+    match target {
+        Some(t) if !met && stored >= t => t.next_down(),
+        _ => stored,
+    }
 }
 
 /// The plan's crop (upright original coordinates) in master coordinates.
@@ -516,6 +528,19 @@ pub(crate) fn stages(original: &Original, config: &Config) -> Result<super::Stag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A miss stays a miss once stored, however close it came; a pass is
+    /// stored as scored.
+    #[test]
+    fn test_a_stored_miss_never_reads_as_met() {
+        let close = 85.0 - 1e-9;
+        assert_eq!(close as f32, 85.0, "the case this guards");
+        let kept = stored_score(close, Some(85.0), false);
+        assert!(kept < 85.0 && 85.0 - kept < 1e-5, "{kept}");
+        assert_eq!(stored_score(79.31, Some(80.0), false), 79.31);
+        assert_eq!(stored_score(85.0, Some(85.0), true), 85.0);
+        assert_eq!(stored_score(86.4, None, true), 86.4);
+    }
 
     #[test]
     fn test_quantise_keeps_exact_values_and_dithers_between() {

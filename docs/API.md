@@ -175,7 +175,7 @@ With a store, a run puts the original, every built file not already stored, and 
 | `content` | `ContentId` | BLAKE3 of `bytes`, for ETags and verification |
 | `score` | `Option<f32>` | SSIMULACRA2 against the resized source; `None` for lossless files and files under 8 x 8 |
 | `target` | `Option<f32>` | the score asked for; `None` for lossless files |
-| `target_met` | `bool` | false when the best quality still missed the target; the file is kept and flagged |
+| `target_met` | `bool` | false when the best quality still missed the target; the file is kept and flagged. In a manifest (stored, or from the service) such a file has `built.score` below `built.target` |
 | `encoder_quality` | `u32` | the encoder setting chosen (100 for lossless) |
 | `probes` | `u32` | encodes tried |
 | `encoder` | `&'static str` | engine name and version |

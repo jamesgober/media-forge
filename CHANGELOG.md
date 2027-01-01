@@ -204,6 +204,9 @@
   non-exhaustive.
 
 ### Fixed
+- A rendition that missed its quality target by less than the score's
+  stored precision could be stored with a score equal to the target, so
+  its manifest read as met. A miss is now stored just under the target.
 - ffmpeg and ffprobe runs no longer fail when the machine stalls just as
   the program exits. Its output was given 2 s to arrive after the exit; it
   now gets up to the run's own time limit. What the program left running
