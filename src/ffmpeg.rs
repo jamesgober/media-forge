@@ -1899,6 +1899,12 @@ mod tests {
         true
     }
 
+    /// A run past its time limit is stopped with every process it started,
+    /// and the pipes a grandchild keeps open do not hold the run. The group
+    /// is stopped twice over: by the stop itself, and again when the run
+    /// lets go of its containment. This test holds while either one is
+    /// there, so each is a second safety for the other; it fails only when
+    /// both are gone.
     #[test]
     fn test_time_limit_holds_when_a_child_keeps_the_pipes() {
         let start = Instant::now();
@@ -1948,6 +1954,10 @@ mod tests {
         );
     }
 
+    /// A run whose process exits while a grandchild still holds its pipes
+    /// returns, and the grandchild is stopped with it. As above, stopping
+    /// the group and letting go of the containment each stop it, so the
+    /// test fails only when both are gone.
     #[test]
     fn test_exit_with_a_child_holding_the_pipes_returns() {
         let start = Instant::now();
