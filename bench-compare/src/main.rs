@@ -277,6 +277,20 @@ mod cap {
     }
 }
 
+/// The folder of photos a mode measures, from the command line. There is
+/// no default: nothing is read that was not named.
+fn folder(args: &[String], i: usize) -> PathBuf {
+    match args.get(i) {
+        Some(d) if !d.starts_with("--") => PathBuf::from(d),
+        _ => {
+            eprintln!(
+                "give the folder of JPEG photos to measure: bench-compare [mode] <folder> [count]"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
 /// The spike's ladder (section 2 of its results).
 const WIDTHS: [u32; 7] = [320, 480, 768, 1080, 1440, 1920, 2560];
 const RUNS: usize = 3;
@@ -328,19 +342,19 @@ fn main() {
         return;
     }
     if args.get(1).is_some_and(|a| a == "--cascade") {
-        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let dir = folder(&args, 2);
         cascade(&corpus(&dir, 12));
         return;
     }
     if args.get(1).is_some_and(|a| a == "--throughput") {
-        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let dir = folder(&args, 2);
         let threads = args.get(3).and_then(|t| t.parse().ok());
         let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(12);
         throughput(&corpus(&dir, n), threads);
         return;
     }
     if args.get(1).is_some_and(|a| a == "--soak") {
-        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let dir = folder(&args, 2);
         let hours: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(24.0);
         let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(51);
         let only = args.get(5).map_or("all", String::as_str);
@@ -363,7 +377,7 @@ fn main() {
         std::process::exit(if clean { 0 } else { 1 });
     }
     if args.get(1).is_some_and(|a| a == "--soak-replay") {
-        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let dir = folder(&args, 2);
         let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(51);
         let picked: Vec<usize> = args
             .get(4)
@@ -374,14 +388,14 @@ fn main() {
         return;
     }
     if args.get(1).is_some_and(|a| a == "--job-times") {
-        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let dir = folder(&args, 2);
         let threads = args.get(3).and_then(|t| t.parse().ok());
         let n: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(51);
         job_times(&corpus(&dir, n), threads);
         return;
     }
     if args.get(1).is_some_and(|a| a == "--service") {
-        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let dir = folder(&args, 2);
         let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3);
         let runs: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(200);
         service(&corpus(&dir, n), runs.max(5));
@@ -402,7 +416,7 @@ fn main() {
             check: flag("--baseline"),
             record: flag("--record-baseline"),
         };
-        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let dir = folder(&args, 2);
         let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(51);
         if !memory(&corpus(&dir, n), args.get(4).map(String::as_str), &baseline) {
             std::process::exit(1);
@@ -410,11 +424,11 @@ fn main() {
         return;
     }
     if args.get(1).is_some_and(|a| a == "--metric") {
-        let dir = PathBuf::from(args.get(2).map_or("D:/Archive", String::as_str));
+        let dir = folder(&args, 2);
         metric_by_size(&corpus(&dir, 6));
         return;
     }
-    let dir = PathBuf::from(args.get(1).map_or("D:/Archive", String::as_str));
+    let dir = folder(&args, 1);
     let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(12);
     let files = corpus(&dir, n);
     if files.is_empty() {
