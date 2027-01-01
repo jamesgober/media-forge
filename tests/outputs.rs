@@ -237,7 +237,18 @@ fn failed_run_leaves_no_finished_names() {
         c.set("video.av1_rungs", "0").unwrap();
         c.limits.video_time_ms = ms;
         let o = d.join(format!("o{ms}"));
-        match video(&c, &i, &o) {
+        let r = video(&c, &i, &o);
+        // What the library says about clearing its work folder: each
+        // refused or skipped attempt (with test-hooks), and any folder left
+        // with why.
+        #[cfg(feature = "test-hooks")]
+        for t in media_forge::take_clear_trace() {
+            println!("{ms}: clearing: {t}");
+        }
+        for l in media_forge::take_work_folders_left() {
+            println!("{ms}: left {}: {}", l.path.display(), l.why);
+        }
+        match r {
             Ok(_) => println!("{ms}: finished"),
             Err(e) => {
                 println!("{ms}: {} {e}; left {:?}", e.code(), names(&o));

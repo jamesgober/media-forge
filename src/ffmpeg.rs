@@ -857,7 +857,7 @@ fn spawn_contained(
         Ok(c) => Ok((child, c)),
         Err(e) => {
             let _ = child.kill();
-            let _ = child.wait();
+            sys::reap(&mut child);
             Err(Error::engine(engine, format!("could not contain: {e}")))
         }
     }
@@ -921,9 +921,7 @@ pub(crate) fn run_streaming(
             }
         });
     if let Err(e) = lines.and(errs) {
-        contained.kill();
-        let _ = child.kill();
-        let _ = child.wait();
+        contained.stop(&mut child);
         return Err(Error::engine(engine, format!("pipe thread: {e}")));
     }
     let deadline = Instant::now() + timeout;
@@ -940,21 +938,16 @@ pub(crate) fn run_streaming(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
-                contained.kill();
-                let _ = child.kill();
+                contained.stop(&mut child);
                 return Err(Error::engine(engine, format!("wait: {e}")));
             }
         }
         if contained.over_memory() {
-            contained.kill();
-            let _ = child.kill();
-            let _ = child.wait();
+            contained.stop(&mut child);
             return Err(memory_refused(&contained));
         }
         if Instant::now() >= deadline {
-            contained.kill();
-            let _ = child.kill();
-            let _ = child.wait();
+            contained.stop(&mut child);
             return Err(timed_out(timeout));
         }
     };
@@ -1056,9 +1049,7 @@ pub(crate) fn run_reading(
             }
         });
     let stop = |child: &mut std::process::Child, contained: &Contained| {
-        contained.kill();
-        let _ = child.kill();
-        let _ = child.wait();
+        contained.stop(child);
     };
     if let Err(e) = reader.and(errs) {
         stop(&mut child, &contained);
@@ -1189,9 +1180,7 @@ pub(crate) fn run_limited(
             }
         });
     if let Err(e) = fed.and(read).and(errs) {
-        contained.kill();
-        let _ = child.kill();
-        let _ = child.wait();
+        contained.stop(&mut child);
         return Err(thread_err(e));
     }
 
@@ -1205,9 +1194,7 @@ pub(crate) fn run_limited(
             output = Some(r);
             if over {
                 // More output than the caller allows: stop it now.
-                contained.kill();
-                let _ = child.kill();
-                let _ = child.wait();
+                contained.stop(&mut child);
                 return Err(Error::engine(engine, "produced more output than expected"));
             }
         }
@@ -1215,21 +1202,16 @@ pub(crate) fn run_limited(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
-                contained.kill();
-                let _ = child.kill();
+                contained.stop(&mut child);
                 return Err(Error::engine(engine, format!("wait: {e}")));
             }
         }
         if contained.over_memory() {
-            contained.kill();
-            let _ = child.kill();
-            let _ = child.wait();
+            contained.stop(&mut child);
             return Err(memory_refused(&contained));
         }
         if Instant::now() >= deadline {
-            contained.kill();
-            let _ = child.kill();
-            let _ = child.wait();
+            contained.stop(&mut child);
             return Err(timed_out(timeout));
         }
         std::thread::sleep(Duration::from_millis(2));

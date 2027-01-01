@@ -300,6 +300,25 @@ pub(crate) fn prepare_child(cmd: &mut std::process::Command, limits: &ChildLimit
     }
 }
 
+/// How long a stopped child is waited for before the caller goes on.
+const REAP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait for the stopped `child` to exit, at most [`REAP_WAIT`]. True when it
+/// did; a process the system has not ended by then is left to it, and files
+/// it still holds stay for a later job to clear.
+pub(crate) fn reap(child: &mut std::process::Child) -> bool {
+    let until = Instant::now() + REAP_WAIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(None) | Err(_) => return false,
+        }
+    }
+}
+
 /// A started child and everything it starts, stopped together. When it is
 /// dropped, the CPU time the child used is charged to the calling thread's
 /// job (`crate::limits::charge_cpu_ns`).
@@ -408,6 +427,14 @@ impl Contained {
         )))]
         let now: Option<u64> = None;
         self.peak.set(self.peak.get().max(now.unwrap_or(0)));
+    }
+
+    /// Stop the child and every process it started, and wait for the child
+    /// to exit ([`reap`], bounded).
+    pub(crate) fn stop(&self, child: &mut std::process::Child) {
+        self.kill();
+        let _ = child.kill();
+        let _ = reap(child);
     }
 
     /// Stop the child and every process it started.

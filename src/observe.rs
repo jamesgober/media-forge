@@ -45,6 +45,25 @@ pub struct JobFinished {
     /// `None` on success, else the error's `code()` (`refused.*` for a
     /// hostile or broken input).
     pub error: Option<&'static str>,
+    /// The work folders (`.mf-work-*` in the output folder) a video or
+    /// audio job could not clear when it ended, whether it failed or not;
+    /// empty for most jobs. Something in it was still held after a short
+    /// wait (a virus scanner reading a file just written, say), or is not
+    /// the job's. The next job into that output folder clears what is the
+    /// library's once no live process owns the folder, and reports the
+    /// rest in `kept_in_work_folders`.
+    pub work_folders_left: Vec<WorkFolderLeft>,
+}
+
+/// A work folder a video or audio job could not clear when it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WorkFolderLeft {
+    /// The folder, `.mf-work-*` in the output folder.
+    pub path: std::path::PathBuf,
+    /// Why: the system's error for each file it would not let the job
+    /// remove (`<name>: <error>`), or what else kept it.
+    pub why: String,
 }
 
 /// A security signal: something refused, forged or broken that a
