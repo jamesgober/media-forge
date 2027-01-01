@@ -135,8 +135,9 @@
   folders it clears. A stopped ffmpeg is always waited for, up to 5 s,
   before its files are cleared. Records and lists are written to a new
   file and renamed into place, never through a link; the lock and
-  liveness files are only opened to read, or made new, and ffmpeg never
-  writes over a name that exists.
+  liveness files are made new, or opened as they are, never through a
+  link, with nothing written to them, and ffmpeg never writes over a
+  name that exists.
   Where the file system has neither a no-replace rename nor hard links,
   outputs are moved in after a check that the name is free. When a new output cannot be moved in,
   the old one is put back at once. The service clears its job folders by

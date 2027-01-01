@@ -1203,10 +1203,11 @@ pub(crate) enum Left {
 }
 
 /// Whether the job of the folder `dir` has ended: its liveness file, a
-/// plain file opened to read (never through a link), can be locked. An
+/// plain file opened as it is (never through a link, nothing written), can
+/// be locked. An
 /// empty folder (a job that ended as it began) has ended too.
 pub(crate) fn left(dir: &Path) -> Left {
-    match sys::open_plain(&dir.join(ALIVE), false) {
+    match sys::open_plain(&dir.join(ALIVE), true) {
         Ok(f) => match f.try_lock() {
             Ok(()) => Left::Dead(Some(f)),
             Err(_) => Left::Keep,
@@ -1251,11 +1252,12 @@ impl Drop for Lock {
 fn lock(out: &Path, input: &Input) -> Result<Lock> {
     let path = out.join(LOCK);
     for _ in 0..64 {
-        // A new file, or the one there opened to read, never through a
-        // link: the lock needs no more, and nothing is written to it.
+        // A new file, or the one there opened as it is, never through a
+        // link. Write access only because a lock on some network file
+        // systems needs it; nothing is written to the file.
         let opened = match std::fs::File::create_new(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                match sys::open_plain(&path, false) {
+                match sys::open_plain(&path, true) {
                     Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                         return Err(refused(format!(
                             "{LOCK} there is not a plain file, so it is not this library's lock file; move it out of the way"
@@ -2857,7 +2859,7 @@ pub(crate) mod tests {
     }
 
     /// The liveness file of a folder a job finds and the output folder's
-    /// lock file are opened only to read, never through a link: a link
+    /// lock file are never written and never opened through a link: a link
     /// there leaves what it leads to as it was, and a lock file that is a
     /// link refuses the job.
     #[test]
