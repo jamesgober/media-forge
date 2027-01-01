@@ -129,7 +129,10 @@ impl Server {
     }
 
     /// Where video and audio jobs keep their input and output while they
-    /// run; each job has its own folder, removed when it ends.
+    /// run; each job has its own folder, removed as a whole when it ends,
+    /// its liveness file last. What the system will not yet let it remove
+    /// is tried again for up to 3 s; a folder that keeps anything keeps
+    /// its liveness file, and a later start removes it.
     #[must_use]
     pub fn work_dir(mut self, dir: impl AsRef<Path>) -> Self {
         self.ctx.work_dir = dir.as_ref().to_path_buf();
@@ -617,6 +620,7 @@ fn prepare_work_dir(ctx: &Ctx) -> Result<()> {
     #[cfg(not(all(unix, target_pointer_width = "64")))]
     std::fs::create_dir_all(dir).map_err(|e| io("create work folder", &e))?;
     let entries = std::fs::read_dir(dir).map_err(|e| io("read work folder", &e))?;
+    let until = std::time::Instant::now() + JOB_FOLDER_WAIT;
     for e in entries.flatten() {
         if !e.file_name().to_string_lossy().starts_with("job-")
             || !e.file_type().is_ok_and(|t| t.is_dir())
@@ -627,10 +631,47 @@ fn prepare_work_dir(ctx: &Ctx) -> Result<()> {
         // this server or another sharing the folder.
         if let crate::outdir::Left::Dead(held) = crate::outdir::left(&e.path()) {
             drop(held);
-            let _ = std::fs::remove_dir_all(e.path());
+            remove_job_folder(&e.path(), until);
         }
     }
     Ok(())
+}
+
+/// How long removing job folders waits for what the system will not yet
+/// let it remove (a virus scanner reading an upload just written, say):
+/// for one ended job, or for all the folders cleared at start.
+const JOB_FOLDER_WAIT: Duration = Duration::from_secs(3);
+
+/// Remove the job folder `dir`, which this server made for one job alone,
+/// as a whole: everything in it but its liveness file, tried again until
+/// `until` while the system will not yet let it, then the liveness file
+/// and the folder. A folder that keeps anything keeps its liveness file
+/// too, so a later start can tell that its job ended and try again.
+fn remove_job_folder(dir: &Path, until: std::time::Instant) {
+    loop {
+        let mut held = false;
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_name() == crate::outdir::ALIVE {
+                continue;
+            }
+            let p = entry.path();
+            let gone = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            held |= gone.is_err() && std::fs::symlink_metadata(&p).is_ok();
+        }
+        if !held {
+            break;
+        }
+        if std::time::Instant::now() >= until {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(dir.join(crate::outdir::ALIVE));
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// A connection's place in `connections`, given back on drop.
@@ -674,6 +715,59 @@ struct Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         drop(self.alive.take());
-        let _ = std::fs::remove_dir_all(&self.dir);
+        remove_job_folder(&self.dir, std::time::Instant::now() + JOB_FOLDER_WAIT);
+    }
+}
+
+#[cfg(test)]
+mod job_folder_tests {
+    use super::*;
+
+    /// What the system will not yet let the server remove keeps the job
+    /// folder's liveness file, so a later start can tell that its job
+    /// ended; once free, the folder goes.
+    #[test]
+    fn test_a_job_folder_that_keeps_anything_keeps_its_liveness_file() {
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        if crate::sys::own_uid() == 0 {
+            // Folder rights do not hold back root.
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mf-jobfolder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        std::fs::write(dir.join(crate::outdir::ALIVE), b"").unwrap();
+        std::fs::write(dir.join("input"), b"a customer's upload").unwrap();
+        std::fs::write(dir.join("out").join("a.mp4"), b"made").unwrap();
+        // Held: an open file without delete sharing on Windows, a folder
+        // its files cannot be removed from elsewhere.
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(dir.join("input"))
+                .unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = std::fs::Permissions::from_mode(0o500);
+            std::fs::set_permissions(dir.join("out"), locked).unwrap();
+        }
+        let wait = Duration::from_millis(300);
+        remove_job_folder(&dir, std::time::Instant::now() + wait);
+        assert!(dir.join(crate::outdir::ALIVE).exists());
+        #[cfg(windows)]
+        drop(held);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let open = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(dir.join("out"), open).unwrap();
+        }
+        remove_job_folder(&dir, std::time::Instant::now() + wait);
+        assert!(!dir.exists());
     }
 }

@@ -65,7 +65,10 @@
   then it is dropped; a video or audio job takes its slot once its upload
   is in; failed accepts back off up to 1 s; the work folder is created
   for this user alone (mode 0700 on Unix) and job folders whose jobs
-  ended without cleaning up are removed at start. The client refuses an image file the server states as over
+  ended without cleaning up are removed at start. A job folder goes with
+  its liveness file last, and what the system will not yet let the
+  server remove is tried again for up to 3 s, so a job folder that stays
+  is removed at a later start. The client refuses an image file the server states as over
   1 GiB, and reserves memory for a file as its bytes arrive.
 - Service: `handshake_timeout` is one deadline for the whole handshake,
   and a client's `connect_timeout` likewise; each read and write gets only
