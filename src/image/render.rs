@@ -746,6 +746,197 @@ mod tests {
         assert_eq!(f.probes as usize, order.len());
     }
 
+    /// Made-up score curves over the encoder's 0 to 100, of the kinds real
+    /// encoders show: smooth, stepped, flat then a jump, noisy, not
+    /// monotone, a small range, never or always reaching the target.
+    fn curve(rng: &mut u64) -> (&'static str, [f64; 101]) {
+        let mut next = || {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            (*rng >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let lo = 40.0 + next() * 45.0;
+        let hi = lo + 0.5 + next() * 55.0;
+        let mid = next() * 100.0;
+        let width = 2.0 + next() * 30.0;
+        let smooth = |q: f64| lo + (hi - lo) / (1.0 + (-(q - mid) / width).exp());
+        let kind = (next() * 7.0) as u32;
+        let mut c = [0.0; 101];
+        let steps = 2.0 + (next() * 12.0).floor();
+        let jump = next() * 100.0;
+        let noise = next() * 2.0;
+        let dips = next() * 3.0;
+        let period = 3.0 + next() * 20.0;
+        for (q, v) in c.iter_mut().enumerate() {
+            let x = q as f64;
+            *v = match kind {
+                0 => smooth(x),
+                1 => smooth(((x * steps / 100.0).floor() * 100.0 / steps).min(100.0)),
+                2 => {
+                    if x < jump {
+                        lo + (hi - lo) * 0.3 * x / 100.0
+                    } else {
+                        hi
+                    }
+                }
+                3 => smooth(x) + (next() - 0.5) * noise,
+                4 => smooth(x) - dips * (x / period).sin().abs(),
+                5 => 84.0 + next() * 1.0 + smooth(x) * 0.02,
+                _ => lo + (hi - lo) * x / 100.0,
+            };
+        }
+        let name = [
+            "smooth", "stepped", "jump", "noisy", "dips", "narrow", "line",
+        ][kind as usize];
+        (name, c)
+    }
+
+    /// One kind of curve's figures in the test below.
+    #[derive(Clone)]
+    struct Tally {
+        searches: u32,
+        /// Searches where both the fixed and the anchored search met the
+        /// target, and of those, where the anchored result is larger.
+        both_met: u32,
+        larger: u32,
+        /// The sum of anchored size over fixed size where both met.
+        ratios: f64,
+        worst: f64,
+        worst_case: String,
+        encodes_fixed: u64,
+        encodes_anchored: u64,
+    }
+
+    impl Default for Tally {
+        fn default() -> Self {
+            Self {
+                searches: 0,
+                both_met: 0,
+                larger: 0,
+                ratios: 0.0,
+                worst: 1.0,
+                worst_case: String::new(),
+                encodes_fixed: 0,
+                encodes_anchored: 0,
+            }
+        }
+    }
+
+    /// The search from a neighbour's result against the search from the
+    /// fixed start, on 100,000 made-up curves in each of two modes: the
+    /// neighbour's result anywhere in 20 to 100, and the fixed search's
+    /// result on a neighbouring curve (scores up to 1.5 apart, qualities up
+    /// to 8 apart), as an anchor at another width gives. Must hold: where
+    /// the fixed search meets the target the anchored one does; a result
+    /// under the target is kept only when no quality tried scored higher; at
+    /// most `2 * max_probes + NARROW` encodes. File size is taken to double
+    /// every 12 quality points; per kind of curve the test prints how often
+    /// the anchored result is larger, by how much on average, and the worst
+    /// case.
+    #[test]
+    #[allow(clippy::print_stdout)] // The figures are the output.
+    fn test_anchored_search_against_the_fixed_search_on_made_up_curves() {
+        let s = quality::Search::new(85.0, 1.5, 6);
+        let limit = 2 * s.max_probes + NARROW;
+        let size = |q: u8| 2f64.powf(f64::from(q) / 12.0);
+        let kinds = [
+            "smooth", "stepped", "jump", "noisy", "dips", "narrow", "line",
+        ];
+        for realistic in [false, true] {
+            let mut rng = 0x2545_f491_4f6c_dd1d_u64 ^ u64::from(realistic);
+            let mut stats = vec![Tally::default(); kinds.len()];
+            let mut most = 0;
+            let n = 100_000;
+            for i in 0..n {
+                let (kind, c) = curve(&mut rng);
+                let k = kinds.iter().position(|x| *x == kind).unwrap();
+                let fixed = if i % 3 == 0 { 65 } else { 80 };
+                let probe_of = |c: [f64; 101]| move |q: u8| Ok((vec![q], c[usize::from(q)]));
+                let from = if realistic {
+                    let shift = (rng % 17) as i32 - 8;
+                    let lift = ((rng >> 8) % 301) as f64 / 100.0 - 1.5;
+                    let mut near = [0.0; 101];
+                    for (q, v) in near.iter_mut().enumerate() {
+                        *v = c[(q as i32 + shift).clamp(0, 100) as usize] + lift;
+                    }
+                    quality::search(&s.clone().starting_at(fixed), probe_of(near))
+                        .unwrap()
+                        .quality
+                } else {
+                    20 + (rng % 81) as u8
+                };
+                let old = quality::search(&s.clone().starting_at(fixed), probe_of(c)).unwrap();
+                let mut tried = Vec::new();
+                let new = searched(&s, Some(from), fixed, |q| {
+                    tried.push(q);
+                    Ok((vec![q], c[usize::from(q)]))
+                })
+                .unwrap();
+                let case = || {
+                    format!(
+                        "{kind} from {from} fixed {fixed}: fixed q{} {:.2}, anchored q{} {:.2}, tried {tried:?}",
+                        old.quality, old.score, new.quality, new.score
+                    )
+                };
+                if old.met {
+                    assert!(new.met, "{}", case());
+                }
+                if !new.met {
+                    let best = tried
+                        .iter()
+                        .map(|&q| c[usize::from(q)])
+                        .fold(f64::MIN, f64::max);
+                    assert!(new.score >= best && new.score < 85.0, "{}", case());
+                }
+                assert_eq!(new.met, new.score >= 85.0, "{}", case());
+                assert_eq!(new.probes as usize, tried.len());
+                assert!(new.probes <= limit, "{}", case());
+                most = most.max(new.probes);
+                let st = &mut stats[k];
+                st.searches += 1;
+                st.encodes_fixed += u64::from(old.probes);
+                st.encodes_anchored += u64::from(new.probes);
+                if old.met && new.met {
+                    let r = size(new.quality) / size(old.quality);
+                    st.both_met += 1;
+                    st.ratios += r;
+                    if r > 1.0 {
+                        st.larger += 1;
+                    }
+                    if r > st.worst {
+                        st.worst = r;
+                        st.worst_case = case();
+                    }
+                }
+            }
+            println!(
+                "anchor {}; most encodes {most} (limit {limit})",
+                if realistic {
+                    "from a neighbouring curve"
+                } else {
+                    "anywhere in 20 to 100"
+                }
+            );
+            println!(
+                "| curve | searches | encodes fixed | encodes anchored | anchored larger | mean size | worst |"
+            );
+            for (k, st) in stats.iter().enumerate() {
+                println!(
+                    "| {} | {} | {:.2} | {:.2} | {:.1}% | {:.3}x | {:.2}x: {} |",
+                    kinds[k],
+                    st.searches,
+                    st.encodes_fixed as f64 / f64::from(st.searches),
+                    st.encodes_anchored as f64 / f64::from(st.searches),
+                    100.0 * f64::from(st.larger) / f64::from(st.both_met.max(1)),
+                    st.ratios / f64::from(st.both_met.max(1)),
+                    st.worst,
+                    st.worst_case
+                );
+            }
+        }
+    }
+
     /// Where scores stay flat and then jump (WebP near its top qualities
     /// on fine detail), a search from a neighbour's result can leap past
     /// the lowest pass; narrowing finds it between the last fail and the
