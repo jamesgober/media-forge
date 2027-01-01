@@ -158,9 +158,18 @@ fn rename_way() -> u8 {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Run by [`open_plain`] between its look at the name and the open, for
+    /// tests that change the name in between.
+    pub(crate) static BEFORE_OPEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
 /// Open the plain file `path` that is there, never a link or anything
-/// else: refused with `InvalidInput` unless the name is itself a plain file
-/// and the file opened is that same file. To read, or with `write` also
+/// else: refused with `InvalidInput` unless the name is itself a plain
+/// file, and `Interrupted` when the file opened is not the one the name
+/// leads to now (it changed in between: look again). To read, or with `write` also
 /// with write access, which a lock needs on some network file systems and
 /// a flush needs on Windows. Nothing is made, emptied or written: a link at
 /// the name is opened as the link (Windows) or not at all (Unix), and
@@ -175,6 +184,12 @@ pub(crate) fn open_plain(path: &Path, write: bool) -> io::Result<std::fs::File> 
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(not_plain());
     }
+    #[cfg(test)]
+    BEFORE_OPEN.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f();
+        }
+    });
     let mut o = std::fs::OpenOptions::new();
     o.read(true).write(write);
     #[cfg(windows)]
@@ -191,13 +206,17 @@ pub(crate) fn open_plain(path: &Path, write: bool) -> io::Result<std::fs::File> 
     if !f.metadata()?.is_file() {
         return Err(not_plain());
     }
-    // A link put at the name between the look and the open: on Unix the
-    // open followed it, so the file opened is not the name's own.
+    // The name changed between the look and the open (the file was
+    // replaced, or a link put there and followed where the system has no
+    // way to refuse it): `Interrupted`, to look again.
     if let (Ok(held), Ok(named)) = (handle_id(&f), file_id(path, false))
         && held.usable()
         && held != named
     {
-        return Err(not_plain());
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("{} changed while it was opened", path.display()),
+        ));
     }
     Ok(f)
 }

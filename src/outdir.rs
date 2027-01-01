@@ -814,6 +814,17 @@ pub(crate) fn write_record(
         };
         let written = std::io::Write::write_all(&mut f, bytes)
             .and_then(|()| if sync { f.sync_all() } else { Ok(()) });
+        #[cfg(test)]
+        let written = written.and_then(|()| {
+            if tests::RECORD_WRITE_FAILS.get() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "no space left on the device",
+                ))
+            } else {
+                Ok(())
+            }
+        });
         drop(f);
         let r = written.and_then(|()| std::fs::rename(&new, dir.join(name)));
         if r.is_err() {
@@ -1155,7 +1166,15 @@ fn clear_once(dir: &Path) -> (Vec<String>, Vec<String>) {
             stays.push(entry.file_name().to_string_lossy().into_owned());
             continue;
         };
-        if name == ALIVE || name == REPORTED || name == NAMES || name.starts_with(NEW) {
+        if name == ALIVE || name == REPORTED || name == NAMES {
+            continue;
+        }
+        // A record being written is a file; a folder of such a name is not
+        // the library's, and stays.
+        if name.starts_with(NEW) {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stays.push(name);
+            }
             continue;
         }
         if name.starts_with(ASIDE) || !put_there(&name, &names) {
@@ -1267,6 +1286,8 @@ fn lock(out: &Path, input: &Input) -> Result<Lock> {
                     Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                         return Err(not_plain());
                     }
+                    // Replaced since it was looked at: again.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     r => r,
                 }
             }
@@ -1693,6 +1714,9 @@ pub(crate) mod tests {
         /// told, as when the system will not yet open a file in it.
         pub(crate) static IN_FOLDER_FAILS_UNTIL: std::cell::Cell<Option<std::time::Instant>> =
             const { std::cell::Cell::new(None) };
+        /// Whether writing a record fails after its bytes, as on a full
+        /// disk.
+        pub(super) static RECORD_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Called with a stage and each output's name: `check` just before
         /// it is checked and moved, `aside` just before the old folder of
         /// its name is moved aside.
@@ -3154,6 +3178,175 @@ pub(crate) mod tests {
         drop(held);
         job(&d, &input, b"made", "p.jpg").unwrap();
         assert!(!work.exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Keeps `name` in `dir` from being removed until it goes: a handle
+    /// without delete sharing on Windows, a folder without the right to
+    /// change it elsewhere.
+    struct Held(#[allow(dead_code)] Option<std::fs::File>, PathBuf);
+
+    fn hold_file(dir: &Path, name: &str) -> Held {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(dir.join(name))
+                .unwrap();
+            Held(Some(f), dir.to_path_buf())
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = name;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            Held(None, dir.to_path_buf())
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.1, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    /// True where folder rights hold back this process (not root).
+    fn rights_hold() -> bool {
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        {
+            crate::sys::own_uid() != 0
+        }
+        #[cfg(not(all(unix, target_pointer_width = "64")))]
+        {
+            true
+        }
+    }
+
+    /// An ended work folder that recorded `a.mp4`, as a later job finds
+    /// it.
+    fn left_recorded(out: &Path, n: u32) -> PathBuf {
+        let left = out.join(format!("{PREFIX}1-{n}-abc"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join(ALIVE), b"").unwrap();
+        std::fs::write(left.join(NAMES), b"a.mp4\n").unwrap();
+        std::fs::write(left.join("a.mp4"), b"half").unwrap();
+        left
+    }
+
+    /// However many left work folders hold something that cannot be
+    /// removed yet, a job waits for them once in all, not once each.
+    #[test]
+    fn test_the_sweep_waits_once_for_all_folders() {
+        if !rights_hold() {
+            return;
+        }
+        let d = scratch("onewait");
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let out = d.join("out");
+        let lefts: Vec<PathBuf> = (0..4).map(|n| left_recorded(&out, n)).collect();
+        let holds: Vec<Held> = lefts.iter().map(|l| hold_file(l, "a.mp4")).collect();
+        let t = std::time::Instant::now();
+        job(&out, &input, b"made", "p.jpg").unwrap();
+        let took = t.elapsed();
+        // One at a time, four folders would take four waits.
+        assert!(took < CLEAR_WAIT * 3, "{took:?}");
+        for l in &lefts {
+            assert!(l.join("a.mp4").exists() && l.join(ALIVE).exists());
+        }
+        drop(holds);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A left work folder whose entries cannot be listed keeps its records:
+    /// what could not be looked at is not taken as gone.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_folder_that_cannot_be_listed_keeps_its_records() {
+        use std::os::unix::fs::PermissionsExt;
+        if !rights_hold() {
+            return;
+        }
+        let d = scratch("unlisted");
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let out = d.join("out");
+        let left = left_recorded(&out, 0);
+        std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o300)).unwrap();
+        job(&out, &input, b"made", "p.jpg").unwrap();
+        std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for f in [ALIVE, NAMES, "a.mp4"] {
+            assert!(left.join(f).exists(), "{f}");
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A folder named like a record being written is not the library's:
+    /// it stays, and so does the work folder it is in.
+    #[test]
+    fn test_a_folder_named_like_a_new_record_stays() {
+        let d = scratch("newfolder");
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let out = d.join("out");
+        let left = left_recorded(&out, 0);
+        let odd = left.join(format!("{NEW}1-0"));
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("notes.txt"), b"the user's").unwrap();
+        job(&out, &input, b"made", "p.jpg").unwrap();
+        assert_eq!(std::fs::read(odd.join("notes.txt")).unwrap(), b"the user's");
+        assert!(!left.join("a.mp4").exists(), "what was recorded goes");
+        // The records stay with it, so the folder is reported and cleared
+        // later, not left unnamed.
+        assert!(left.join(ALIVE).exists() && left.join(NAMES).exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A lock file replaced between the look and the open, as when the job
+    /// before removes it and another makes it again, is looked at again,
+    /// not refused.
+    #[test]
+    fn test_a_lock_file_replaced_in_between_is_looked_at_again() {
+        let d = scratch("relock");
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let out = d.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join(LOCK), b"").unwrap();
+        let lock = out.join(LOCK);
+        let mut once = true;
+        crate::sys::BEFORE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                if std::mem::take(&mut once) {
+                    std::fs::remove_file(&lock).unwrap();
+                    std::fs::write(&lock, b"").unwrap();
+                }
+            }));
+        });
+        let w = WorkDir::new(&out, &input, ANY);
+        crate::sys::BEFORE_OPEN.with(|h| h.borrow_mut().take());
+        drop(w.unwrap());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A record whose write fails part way (a full disk) leaves the record
+    /// that was there as it was, and no new file behind.
+    #[test]
+    fn test_a_record_that_cannot_be_written_leaves_the_old_one() {
+        let d = scratch("fulldisk");
+        std::fs::write(d.join(NAMES), b"a.mp4\n").unwrap();
+        RECORD_WRITE_FAILS.set(true);
+        let r = write_record(&d, NAMES, b"a.mp4\nb.mp4\n", true);
+        RECORD_WRITE_FAILS.set(false);
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(d.join(NAMES)).unwrap(), b"a.mp4\n");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         std::fs::remove_dir_all(&d).ok();
     }
 }
