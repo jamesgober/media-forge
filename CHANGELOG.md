@@ -34,6 +34,12 @@
   every default width took 27% fewer encodes (206 instead of 281), every
   file meeting its target as before, with total size from 5.7% smaller to
   0.2% larger.
+  With files stored by an earlier version: the files already built keep
+  their names and stay valid, but a deferred file a stored manifest lists
+  is refused under its old name ("no plan for this original makes that
+  recipe"). Run `reprocess` (or the job again) for each original to write
+  the new names and manifest, then delete the derived files no manifest
+  lists any more.
 - Every encode of a rendition is scored against the source's planes made
   once (XYB at every scale), instead of converting the source again for
   each. The scores are the same, bit for bit.
