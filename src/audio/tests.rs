@@ -419,6 +419,7 @@ fn test_process_gain_mode() {
     assert_eq!(
         names(&out_dir),
         [
+            ".media-forge",
             "audio.aac.m4a",
             "audio.opus.webm",
             "master.flac",

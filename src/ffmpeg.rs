@@ -1766,8 +1766,12 @@ mod tests {
                 v[i] = 1;
             }
             held.push(v);
+            // Written aside and renamed over the log: stopped at any
+            // moment, the log holds a whole line.
             let line = format!("{} {}", step * 16, start.elapsed().as_micros());
-            std::fs::write(&log, line).unwrap();
+            let part = std::path::PathBuf::from(&log).with_extension("part");
+            std::fs::write(&part, line).unwrap();
+            std::fs::rename(&part, &log).unwrap();
         }
         std::thread::sleep(Duration::from_secs(30));
         drop(held);

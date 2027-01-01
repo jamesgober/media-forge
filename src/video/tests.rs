@@ -493,10 +493,12 @@ fn test_process_rotated_hdr_clip() {
     let count = |role| m.files.iter().filter(|f| f.role == role).count();
     assert_eq!(count(Role::Rendition), 3);
     assert_eq!(count(Role::Preview), 1);
+    // Every file of the folder but its list of what this library made.
     assert_eq!(
         count(Role::Stream),
-        std::fs::read_dir(&cmaf.dir).unwrap().count()
+        std::fs::read_dir(&cmaf.dir).unwrap().count() - 1
     );
+    assert!(m.files.iter().all(|f| !f.path.ends_with(".media-forge")));
     for f in &m.files {
         let bytes = std::fs::read(out_dir.join(&f.path)).unwrap();
         assert_eq!(
