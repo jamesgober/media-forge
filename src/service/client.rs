@@ -529,7 +529,9 @@ fn media(
     match c.recv()? {
         Message::Done => {
             client.give_back(c);
-            work.commit(&tops)?;
+            // Nothing here can pass on what is kept in work folders: a
+            // later local job reports it.
+            work.commit(&tops, false)?;
             Ok(manifest)
         }
         m => Err(unexpected(m)),

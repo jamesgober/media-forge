@@ -130,6 +130,78 @@ fn first_to_end_when_out_of_memory() {
     }
 }
 
+/// Rename `from` to `to` only if nothing is at `to`: `renameat2` with
+/// `RENAME_NOREPLACE` on Linux, `renamex_np` with `RENAME_EXCL` on macOS.
+/// `None` where the kernel or the file system does not offer it.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos"
+))]
+pub(super) fn rename_exclusive(
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> Option<io::Result<()>> {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(a), Ok(b)) = (
+        std::ffi::CString::new(from.as_os_str().as_bytes()),
+        std::ffi::CString::new(to.as_os_str().as_bytes()),
+    ) else {
+        return Some(Err(io::Error::from(io::ErrorKind::InvalidInput)));
+    };
+    #[cfg(target_os = "linux")]
+    let r = {
+        unsafe extern "C" {
+            fn syscall(n: i64, ...) -> i64;
+        }
+        #[cfg(target_arch = "x86_64")]
+        const RENAMEAT2: i64 = 316;
+        #[cfg(target_arch = "aarch64")]
+        const RENAMEAT2: i64 = 276;
+        const AT_FDCWD: i64 = -100;
+        const RENAME_NOREPLACE: i64 = 1;
+        // SAFETY: `a` and `b` are NUL-terminated strings that live until
+        // the call returns; renameat2 only reads them.
+        unsafe {
+            syscall(
+                RENAMEAT2,
+                AT_FDCWD,
+                a.as_ptr(),
+                AT_FDCWD,
+                b.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let r = {
+        unsafe extern "C" {
+            fn renamex_np(
+                from: *const std::ffi::c_char,
+                to: *const std::ffi::c_char,
+                flags: u32,
+            ) -> i32;
+        }
+        const RENAME_EXCL: u32 = 0x4;
+        // SAFETY: `a` and `b` are NUL-terminated strings that live until
+        // the call returns; renamex_np only reads them.
+        i64::from(unsafe { renamex_np(a.as_ptr(), b.as_ptr(), RENAME_EXCL) })
+    };
+    if r == 0 {
+        return Some(Ok(()));
+    }
+    let e = io::Error::last_os_error();
+    // ENOSYS and EINVAL on Linux (no such call, or a file system without
+    // the flag); ENOTSUP on macOS.
+    #[cfg(target_os = "linux")]
+    let missing = matches!(e.raw_os_error(), Some(38 | 22 | 95));
+    #[cfg(target_os = "macos")]
+    let missing = matches!(e.raw_os_error(), Some(45 | 22));
+    if missing { None } else { Some(Err(e)) }
+}
+
 /// The effective user id of this process.
 #[cfg_attr(not(feature = "service"), allow(dead_code))]
 pub(super) fn own_uid() -> u32 {

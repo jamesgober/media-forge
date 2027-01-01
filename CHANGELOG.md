@@ -102,16 +102,21 @@
   is on (off by default; `Client::replace_other_files` likewise).
   Outputs the library made and nobody changed are replaced unless the new
   `replace_outputs` is off. Outputs of earlier versions, whose lists hold
-  no content ids, are refused the same way. A job holds a lock in its
-  work folder while it lives, and a later job clears only folders whose
-  lock it can take, putting back an old folder a crash left moved aside.
-  An old folder replaced by a new one is deleted only when it holds
-  nothing but files matching its list, and one a crash left aside only
-  when the new folder is also whole in its place; any other is kept in
-  its work folder, never removed, and reported once in the new
-  `kept_old_folders` of `VideoOutput` and `AudioOutput`. When a new
-  folder cannot be moved in, the old one is put back at once. The service clears its job
-  folders by lock too, not by age.
+  no content ids, are refused the same way. The output folder's lock
+  file is always empty; a file of that name with data in it refuses the
+  job. A job holds a lock in its work folder while it lives and records
+  there the names of the outputs it makes before it writes any; a later
+  job clears only folders whose lock it can take, and of those only the
+  recorded names, their part files and the job's scratch files, putting
+  back an old output a crash left moved aside. Anything else stays.
+  Outputs, single files included, are moved in without replacing
+  anything: an old output goes aside into the work folder first and is
+  deleted only when it matches its list there (after a crash, only when
+  the new output is also whole in its place). Anything kept in a work
+  folder is reported once in the new `kept_in_work_folders` of
+  `VideoOutput` and `AudioOutput`. When a new output cannot be moved in,
+  the old one is put back at once. The service clears its job folders by
+  lock too, not by age.
 - An image job's time limit counts the CPU time the job uses, on every
   thread and in the isolated decoders and ffmpeg runs it starts, not the
   wall time: a busy machine no longer stops real photos. A job starved of

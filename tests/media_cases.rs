@@ -441,16 +441,17 @@ fn a_video_job_killed_part_way_leaves_nothing_finished() {
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    // Killed once ffmpeg has written something in the work folder.
+    // Killed once ffmpeg has written something in the work folder (beyond
+    // the library's record of the names it makes there).
     let t = std::time::Instant::now();
     loop {
         assert!(
             child.try_wait().unwrap().is_none(),
             "the job ended before it could be killed"
         );
-        let writing = sizes(&out)
-            .iter()
-            .any(|(p, n)| *n > 0 && p.to_string_lossy().contains(".mf-work-"));
+        let writing = sizes(&out).iter().any(|(p, n)| {
+            *n > 0 && p.to_string_lossy().contains(".mf-work-") && !p.ends_with(".mf-names")
+        });
         if writing {
             break;
         }

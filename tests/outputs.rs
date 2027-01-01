@@ -314,6 +314,57 @@ fn an_input_inside_a_left_work_folder_is_kept() {
     assert_eq!(key(&i), before, "the input is gone or changed");
 }
 
+/// Another file named like the lock, with data in it, survives every
+/// job: the job is refused.
+#[test]
+fn another_file_named_like_the_lock_is_kept() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let d = scratch("lockother");
+    let i = d.join("in.wav");
+    wav(&i, 1.0);
+    let other = d.join(".mf-lock");
+    wav(&other, 0.5);
+    let before = key(&other);
+    for _ in 0..2 {
+        let e = audio(&Config::default(), &i, &d).unwrap_err();
+        assert_eq!(e.code(), "invalid_argument", "{e}");
+        assert_eq!(key(&other), before, "the file is gone or changed");
+    }
+}
+
+/// What a left work folder holds that its job did not put there survives
+/// every later job, beside an old folder too, and is reported once.
+#[test]
+fn files_in_a_left_work_folder_are_kept() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let d = scratch("leftfiles");
+    let i = d.join("in.wav");
+    wav(&i, 1.0);
+    let w = d.join(".mf-work-1-0-abc");
+    std::fs::create_dir_all(w.join(".old-poster")).unwrap();
+    std::fs::write(w.join(".mf-alive"), b"").unwrap();
+    std::fs::write(w.join(".old-poster").join("p.jpg"), b"only copy").unwrap();
+    let kept = w.join("rescued.wav");
+    wav(&kept, 0.5);
+    let before = key(&kept);
+    std::fs::create_dir(d.join("poster")).unwrap();
+    let first = audio(&Config::default(), &i, &d).unwrap();
+    let mut said = first.kept_in_work_folders.clone();
+    said.sort();
+    assert_eq!(said, [w.join(".old-poster"), kept.clone()]);
+    let second = audio(&Config::default(), &i, &d).unwrap();
+    assert!(second.kept_in_work_folders.is_empty());
+    assert_eq!(key(&kept), before, "the file is gone or changed");
+    assert_eq!(
+        std::fs::read(w.join(".old-poster").join("p.jpg")).unwrap(),
+        b"only copy"
+    );
+}
+
 /// Every other way to name the input is still the input.
 #[test]
 fn the_input_under_other_names_is_kept() {
@@ -382,11 +433,14 @@ fn another_file_with_an_output_name_is_kept() {
     let e = audio(&Config::default(), &a, &d).unwrap_err();
     assert!(e.to_string().contains("audio.aac.m4a"), "{e}");
     assert_eq!(key(&b), before);
-    // Allowed only by its own setting.
+    // Allowed only by its own setting; the file it replaced is kept in
+    // the job's work folder and reported.
     let mut c = Config::default();
     c.set("replace_other_files", "true").unwrap();
-    audio(&c, &a, &d).unwrap();
+    let done = audio(&c, &a, &d).unwrap();
     assert_ne!(key(&b), before);
+    assert_eq!(done.kept_in_work_folders.len(), 1, "{done:?}");
+    assert_eq!(key(&done.kept_in_work_folders[0]), before);
 }
 
 /// A poster the user put in place of the one a job made, and a list that

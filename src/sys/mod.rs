@@ -74,6 +74,48 @@ pub(crate) fn rename_no_replace_durable(from: &Path, to: &Path) -> io::Result<()
     }
 }
 
+/// Rename `from` to `to`, a file or a folder, failing with `AlreadyExists`
+/// when anything is at `to` already: nothing there is ever replaced.
+///
+/// Windows: `MoveFileExW` with write-through and no replace. Linux:
+/// `renameat2` with `RENAME_NOREPLACE`; macOS: `renamex_np` with
+/// `RENAME_EXCL`. Where those are missing (an older kernel, a file system
+/// without them, another Unix) a file is hard-linked to `to` and then
+/// unlinked, which fails the same way; a folder is renamed after checking
+/// that `to` is free, where a folder made in between at `to` is replaced
+/// only if it is empty. On Unix the caller syncs the directory afterwards.
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::move_file(from, to, false)
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(all(
+            unix,
+            target_pointer_width = "64",
+            any(
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ),
+                target_os = "macos"
+            )
+        ))]
+        if let Some(r) = unix::rename_exclusive(from, to) {
+            return r;
+        }
+        if std::fs::symlink_metadata(from)?.is_dir() {
+            if std::fs::symlink_metadata(to).is_ok() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            return std::fs::rename(from, to);
+        }
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)
+    }
+}
+
 /// Which file a path names, independent of the name: the device and inode
 /// on Unix, the volume and file id on Windows. Two paths with equal ids
 /// are the same file (hard links included).
