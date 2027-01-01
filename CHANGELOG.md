@@ -12,6 +12,11 @@
 ## [Unreleased]
 
 ### Changed
+- A HEIC decode's ffmpeg run is held to the job's memory budget,
+  `limits.job_memory`: watched at that budget and stopped past it with
+  `refused.memory`, with the system limit above it (committed memory on
+  Windows, address space on Linux), and it uses at most 8 decoder
+  threads, as a video decode does.
 - `estimate_image_memory` takes the probe and counts bit depth and alpha:
   3.75 bytes a channel for 8-bit pictures and 4.5 for deeper ones at full
   size, above the peak measured for every decoder, so a job stays under
