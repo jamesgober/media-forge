@@ -740,6 +740,10 @@ fn poster(
     let dir = out_dir.join("poster");
     std::fs::create_dir_all(&dir).map_err(|e| io("create poster folder", &e))?;
     for r in &out.renditions {
+        // Named in the work folder's record before it is written, so a
+        // later job can clear it by name.
+        crate::outdir::note_made(out_dir, &format!("poster/{}", r.file_name()))
+            .map_err(|e| io("write work folder record", &e))?;
         std::fs::write(dir.join(r.file_name()), &r.bytes).map_err(|e| io("write poster", &e))?;
     }
     Ok(Some(out))

@@ -107,10 +107,13 @@
   job. A job holds a lock in its work folder while it lives and records
   there the names of the outputs it makes before it writes any; a later
   job clears only folders whose lock it can take, and of those only the
-  recorded names, their part files and the job's scratch files, putting
-  back an old output a crash left moved aside. Anything else stays.
-  Outputs, single files included, are moved in without replacing
-  anything: an old output goes aside into the work folder first and is
+  recorded files, their part files and the job's scratch files, and a
+  folder only once that leaves it empty, putting back an old output a
+  crash left moved aside. Anything else stays. Nothing is deleted as a
+  whole tree.
+  Outputs, single files and the output folder's list included, are moved
+  in without replacing anything: an old output goes aside into the work
+  folder first and is
   deleted only when it matches its list there (after a crash, only when
   the new output is also whole in its place). Anything kept in a work
   folder is reported once in the new `kept_in_work_folders` of

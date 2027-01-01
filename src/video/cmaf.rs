@@ -124,8 +124,7 @@ pub(crate) fn package(
     timeout: Duration,
 ) -> Result<Cmaf> {
     let part = out_dir.join(".cmaf.part");
-    let _ = std::fs::remove_dir_all(&part);
-    std::fs::create_dir_all(&part).map_err(|e| io("create cmaf folder", &e))?;
+    std::fs::create_dir(&part).map_err(|e| io("create cmaf folder", &e))?;
     let result = (|| {
         // The muxer writes segments and playlists into its working
         // directory (on Windows it does not take the manifest's folder), so
@@ -180,15 +179,12 @@ pub(crate) fn package(
     let segments = match result {
         Ok(n) => n,
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&part);
+            remove_made(&part);
             return Err(e);
         }
     };
     let dir = out_dir.join("cmaf");
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| io("replace cmaf folder", &e))?;
-    }
-    std::fs::rename(&part, &dir).map_err(|e| io("rename cmaf folder", &e))?;
+    crate::sys::rename_no_replace(&part, &dir).map_err(|e| io("rename cmaf folder", &e))?;
     Ok(Cmaf {
         hls: dir.join("master.m3u8"),
         dash: dir.join("manifest.mpd"),
@@ -237,6 +233,41 @@ pub(crate) fn tidy_playlist(text: &str) -> Result<(String, Vec<String>, u64)> {
 }
 
 /// A segment name as the muxer writes it: no folders, no URLs.
+/// True for a name the packager is told to give a file, or its own
+/// temporary copy of one (`<name>.tmp`): the playlists and manifest, and
+/// the init and media segments of `package_args`.
+pub(crate) fn made_file(name: &str) -> bool {
+    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    name == "master.m3u8"
+        || name == "manifest.mpd"
+        || name
+            .strip_prefix("media_")
+            .and_then(|r| r.strip_suffix(".m3u8"))
+            .is_some_and(digits)
+        || name
+            .strip_prefix("init-")
+            .and_then(|r| r.strip_suffix(".m4s"))
+            .is_some_and(digits)
+        || name
+            .strip_prefix("seg-")
+            .and_then(|r| r.strip_suffix(".m4s"))
+            .and_then(|r| r.split_once('-'))
+            .is_some_and(|(a, b)| digits(a) && digits(b))
+}
+
+/// Remove from the folder `dir` the files the packager made there (see
+/// [`made_file`]), then the folder if that leaves it empty.
+fn remove_made(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let named = entry.file_name().to_str().is_some_and(made_file);
+        if named && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
 fn file_name(s: &str) -> Result<String> {
     let ok = !s.is_empty()
         && s.len() <= 64

@@ -76,13 +76,20 @@ const ASIDE: &str = ".old-";
 /// The output folder's list while it is written, in the work folder.
 const LIST_PART: &str = ".list.part";
 
+/// In a work folder: a list of the output folder's that was not this
+/// library's, kept when a job replaced it (with `replace_other_files`).
+const KEPT_LIST: &str = ".media-forge.kept";
+
 /// In a work folder: what in it a job has already reported.
 const REPORTED: &str = ".mf-reported";
 
 /// In a work folder: the names of the outputs its job makes there, written
-/// before the job writes anything. What is cleared from a work folder is
-/// only these, their part files (`.<name>.part`), the scratch files below
-/// and the library's records; anything else stays.
+/// before the job writes anything, and of the files it writes inside its
+/// output folders (`poster/<file>`), each before it is written. What is
+/// cleared from a work folder is only these, their part files
+/// (`.<name>.part`), the files the CMAF packager is told to make, the
+/// scratch files below and the library's records, and a folder only once
+/// that leaves it empty; anything else stays.
 const NAMES: &str = ".mf-names";
 
 /// Scratch files a video job writes in its work folder: the quality
@@ -267,7 +274,9 @@ impl WorkDir {
             match std::fs::create_dir(&path) {
                 Ok(()) => {
                     let alive = hold_alive(&path).map_err(|e| {
-                        let _ = std::fs::remove_dir_all(&path);
+                        // Made a moment ago: at most its liveness file.
+                        let _ = std::fs::remove_file(path.join(ALIVE));
+                        let _ = std::fs::remove_dir(&path);
                         io("create work folder lock", &e)
                     })?;
                     return Ok(Self {
@@ -315,17 +324,13 @@ impl WorkDir {
     /// Add `names` to the work folder's record of what its job makes
     /// there, before the job writes any of them.
     fn note_names<S: AsRef<str>>(&self, names: &[S]) -> Result<()> {
-        let mut all = recorded(&self.path);
         for n in names {
             let n = n.as_ref();
             if n.is_empty() || n.contains(['/', '\\', '\n', '\r']) || n.starts_with('.') {
                 return Err(refused(format!("{n:?} is not a name for an output")));
             }
-            if !all.iter().any(|a| a == n) {
-                all.push(n.to_owned());
-            }
         }
-        std::fs::write(self.path.join(NAMES), all.join("\n") + "\n")
+        note(&self.path, names.iter().map(AsRef::as_ref))
             .map_err(|e| io("write work folder record", &e))
     }
 
@@ -409,16 +414,44 @@ impl WorkDir {
         }
     }
 
-    /// Write the output folder's list: into the work folder, then moved
-    /// over the old one.
+    /// Write the output folder's list: into the work folder, then moved in
+    /// as any output is, without replacing anything. The list there goes
+    /// aside first and is deleted when it is one this library wrote; any
+    /// other is kept in the work folder (as `.media-forge.kept`, never put
+    /// back) and reported.
     fn write_top(&self, entries: &[Entry]) -> Result<()> {
         let dest = self.out.join(LIST);
         if self.input.maybe_in(&dest) {
             return Err(refused(format!("{LIST} there is the job's input")));
         }
+        let failed = |e: &std::io::Error| io("write output folder list", e);
         let part = self.path.join(LIST_PART);
-        write_entries(&part, entries).map_err(|e| io("write output folder list", &e))?;
-        sys::rename_replace_durable(&part, &dest).map_err(|e| io("write output folder list", &e))
+        write_entries(&part, entries).map_err(|e| failed(&e))?;
+        #[cfg(test)]
+        tests::on_move("list", LIST);
+        let aside = self.path.join(format!("{ASIDE}{LIST}"));
+        let moved = match std::fs::symlink_metadata(&dest) {
+            Ok(_) => {
+                sys::rename_no_replace(&dest, &aside).map_err(|e| failed(&e))?;
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(failed(&e)),
+        };
+        if let Err(e) = sys::rename_no_replace(&part, &dest) {
+            if moved {
+                let _ = put_back(&aside, &dest);
+            }
+            return Err(failed(&e));
+        }
+        if moved {
+            if matches!(read_list(&aside), Ok(List::Ours(_))) {
+                let _ = std::fs::remove_file(&aside);
+            } else {
+                let _ = sys::rename_no_replace(&aside, &self.path.join(KEPT_LIST));
+            }
+        }
+        Ok(())
     }
 
     /// Move `names`, entries of the work folder, into the output folder:
@@ -445,6 +478,12 @@ impl WorkDir {
                 path: aside.to_path_buf(),
             });
         });
+        if self.path.join(KEPT_LIST).exists() {
+            kept.push(Kept {
+                work: self.path.clone(),
+                path: self.path.join(KEPT_LIST),
+            });
+        }
         if !report {
             return Ok(Vec::new());
         }
@@ -550,7 +589,7 @@ impl WorkDir {
         // matches its list where it lies.
         for_asides(&self.path, |aside| {
             if old_output_is_ours(aside, &both) {
-                let _ = remove_entry(aside);
+                remove_proven(aside);
             }
         });
         if !singles.is_empty() {
@@ -585,13 +624,15 @@ fn put_back(aside: &Path, to: &Path) -> std::io::Result<()> {
     sys::rename_no_replace(aside, to)
 }
 
-/// Remove `p`, a folder with everything in it or a file (a link itself,
-/// never what it leads to).
-fn remove_entry(p: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(p)?.is_dir() {
-        std::fs::remove_dir_all(p)
-    } else {
-        std::fs::remove_file(p)
+/// Remove the old output `p`, shown to match its list: a file, or a
+/// folder by [`remove_listed`].
+fn remove_proven(p: &Path) {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => remove_listed(p),
+        Ok(_) => {
+            let _ = std::fs::remove_file(p);
+        }
+        Err(_) => {}
     }
 }
 
@@ -606,6 +647,9 @@ fn old_output_is_ours(aside: &Path, top: &[Entry]) -> bool {
     else {
         return false;
     };
+    if name == LIST {
+        return matches!(read_list(aside), Ok(List::Ours(_)));
+    }
     match std::fs::symlink_metadata(aside) {
         Ok(m) if m.is_dir() => old_is_ours(aside),
         Ok(m) if m.is_file() => listed_as(top, name, aside, m.len()).unwrap_or(false),
@@ -617,11 +661,41 @@ fn old_output_is_ours(aside: &Path, top: &[Entry]) -> bool {
 /// whole and matches its list: a folder every file its list names and
 /// nothing else, a file a line for it in `top`.
 fn new_output_is_whole(dest: &Path, name: &str, top: &[Entry]) -> bool {
+    if name == LIST {
+        return matches!(read_list(dest), Ok(List::Ours(_)));
+    }
     match std::fs::symlink_metadata(dest) {
         Ok(m) if m.is_dir() => new_is_whole(dest),
         Ok(m) if m.is_file() => listed_as(top, name, dest, m.len()).unwrap_or(false),
         _ => false,
     }
+}
+
+/// Add `rel`, a file a job is about to write inside one of its output
+/// folders (`poster/<file>`, `/`-separated), to the record of the work
+/// folder `work`, so a later job can clear it by name.
+pub(crate) fn note_made(work: &Path, rel: &str) -> std::io::Result<()> {
+    let ok = rel.split('/').count() == 2
+        && rel
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains(['\\', '\n', '\r']));
+    if !ok {
+        return Err(std::io::Error::other(format!(
+            "{rel:?} is not a name for an output file"
+        )));
+    }
+    note(work, std::iter::once(rel))
+}
+
+/// Add `names` to the record of the work folder `work`.
+fn note<'a>(work: &Path, names: impl Iterator<Item = &'a str>) -> std::io::Result<()> {
+    let mut all = recorded(work);
+    for n in names {
+        if !all.iter().any(|a| a == n) {
+            all.push(n.to_owned());
+        }
+    }
+    std::fs::write(work.join(NAMES), all.join("\n") + "\n")
 }
 
 /// The names of the outputs the job of the work folder `dir` recorded.
@@ -661,6 +735,65 @@ fn put_there(name: &str, names: &[String]) -> bool {
             .any(|n| n == name || part_of == Some(n.as_str()))
 }
 
+/// Remove from the folder `p`, the work folder's entry `top`, the plain
+/// files its job named there (recorded as `<top>/<file>`, their part
+/// files, the files the CMAF packager is told to make in `cmaf`, and the
+/// folder's list), then the folder if that leaves it empty. Never goes
+/// into a folder inside it. True when the folder is gone.
+fn clear_folder(p: &Path, top: &str, names: &[String]) -> bool {
+    let base = top
+        .strip_prefix('.')
+        .and_then(|r| r.strip_suffix(".part"))
+        .unwrap_or(top);
+    for entry in std::fs::read_dir(p).into_iter().flatten().flatten() {
+        let Ok(f) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let part_of = f.strip_prefix('.').and_then(|r| r.strip_suffix(".part"));
+        let named = f == LIST
+            || (base == "cmaf" && crate::video::cmaf_file(&f))
+            || names.iter().any(|n| {
+                n.strip_prefix(base)
+                    .and_then(|r| r.strip_prefix('/'))
+                    .is_some_and(|r| r == f || part_of == Some(r))
+            });
+        if named {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    std::fs::remove_dir(p).is_ok()
+}
+
+/// Remove the old folder `dir`, shown to hold nothing but files matching
+/// its list: those files and the list, then every folder in it that this
+/// leaves empty, then `dir` itself if it is empty. Anything that appeared
+/// since stays, with the folders that hold it.
+fn remove_listed(dir: &Path) {
+    let Ok(List::Ours(entries)) = read_list(&dir.join(LIST)) else {
+        return;
+    };
+    let mut folders = Vec::new();
+    for e in &entries {
+        let _ = std::fs::remove_file(under(dir, &e.path));
+        let mut parts: Vec<&str> = e.path.split('/').collect();
+        while parts.len() > 1 {
+            parts.pop();
+            folders.push(parts.join("/"));
+        }
+    }
+    let _ = std::fs::remove_file(dir.join(LIST));
+    // The deepest first.
+    folders.sort_by_key(|f| std::cmp::Reverse(f.matches('/').count()));
+    folders.dedup();
+    for f in folders {
+        let _ = std::fs::remove_dir(under(dir, &f));
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
 /// Call `f` with every old output moved aside in the work folder `dir`.
 fn for_asides(dir: &Path, mut f: impl FnMut(&Path)) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -689,7 +822,14 @@ fn clear(dir: &Path) -> Vec<String> {
             stays.push(name);
             continue;
         }
-        let _ = remove_entry(&entry.path());
+        let p = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if !clear_folder(&p, &name, &names) {
+                stays.push(name);
+            }
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
     }
     if stays.is_empty() {
         for record in [REPORTED, NAMES, ALIVE] {
@@ -1126,7 +1266,7 @@ fn sweep(out: &Path, input: &Input) -> Vec<Kept> {
                     let _ = put_back(aside, &dest);
                 }
                 Ok(_) if new_output_is_whole(&dest, n, &top) && old_output_is_ours(aside, &top) => {
-                    let _ = remove_entry(aside);
+                    remove_proven(aside);
                 }
                 _ => {}
             }
@@ -1252,6 +1392,7 @@ mod tests {
         let work = w.path().to_path_buf();
         std::fs::write(work.join("a.mp4"), tag).unwrap();
         std::fs::create_dir(work.join("poster")).unwrap();
+        note_made(&work, &format!("poster/{file}")).unwrap();
         std::fs::write(work.join("poster").join(file), tag).unwrap();
         assert_eq!(w.landed(&work.join("a.mp4")), out.join("a.mp4"));
         w.commit(&["a.mp4", "poster"], true).map(|_| ())
@@ -1267,6 +1408,7 @@ mod tests {
         let w = WorkDir::new(out, input, OURS).unwrap();
         std::fs::create_dir(w.path().join("poster")).unwrap();
         for f in ["p.jpg", "q.jpg"] {
+            note_made(w.path(), &format!("poster/{f}")).unwrap();
             std::fs::write(w.path().join("poster").join(f), b"new").unwrap();
         }
         // Aside and in; ended before the old one is dealt with.
@@ -1333,6 +1475,7 @@ mod tests {
         job(&out, &input, b"old", "p.jpg").unwrap();
         let w = WorkDir::new(&out, &input, OURS).unwrap();
         std::fs::create_dir(w.path().join("poster")).unwrap();
+        note_made(w.path(), "poster/p.jpg").unwrap();
         std::fs::write(w.path().join("poster").join("p.jpg"), b"new").unwrap();
         let late = out.join("poster").join("late.txt");
         ON_MOVE.with(|f| {
@@ -1575,6 +1718,7 @@ mod tests {
         job(&out, &input, b"old", "old.jpg").unwrap();
         let w = WorkDir::new(&out, &input, OURS).unwrap();
         std::fs::create_dir(w.path().join("poster")).unwrap();
+        note_made(w.path(), "poster/new.jpg").unwrap();
         std::fs::write(w.path().join("poster").join("new.jpg"), b"new").unwrap();
         FAIL_MOVE_IN.with(|f| f.set(true));
         let e = w.commit(&["poster"], true).unwrap_err();
@@ -1587,6 +1731,7 @@ mod tests {
         // A file of the new folder held open by another handle.
         let w = WorkDir::new(&out, &input, OURS).unwrap();
         std::fs::create_dir(w.path().join("poster")).unwrap();
+        note_made(w.path(), "poster/new.jpg").unwrap();
         std::fs::write(w.path().join("poster").join("new.jpg"), b"new").unwrap();
         let held = std::fs::File::open(w.path().join("poster").join("new.jpg")).unwrap();
         let r = w.commit(&["poster"], true);
@@ -1722,6 +1867,7 @@ mod tests {
                 std::fs::write(work.join("a.mp4"), tag).unwrap();
                 for f in ["poster", "cmaf"] {
                     std::fs::create_dir(work.join(f)).unwrap();
+                    note_made(&work, &format!("{f}/x")).unwrap();
                     std::fs::write(work.join(f).join("x"), tag).unwrap();
                 }
                 w
@@ -1852,7 +1998,7 @@ mod tests {
         let left = d.join(format!("{PREFIX}1-0-abc"));
         std::fs::create_dir(&left).unwrap();
         std::fs::write(left.join(ALIVE), b"").unwrap();
-        std::fs::write(left.join(NAMES), b"a.mp4\nposter\n").unwrap();
+        std::fs::write(left.join(NAMES), b"a.mp4\nposter\nposter/p.jpg\n").unwrap();
         std::fs::write(left.join("a.mp4"), b"made").unwrap();
         std::fs::write(left.join(".a.mp4.part"), b"half").unwrap();
         std::fs::write(left.join(".mark-64x32.png"), b"mark").unwrap();
@@ -2001,6 +2147,97 @@ mod tests {
         assert!(!aside.exists());
         assert_eq!(std::fs::read(out.join("a.mp4")).unwrap(), b"new");
         drop(std::mem::ManuallyDrop::into_inner(w));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A file a user put inside a folder a left job recorded stays, and so
+    /// does the folder; only the files the job named go.
+    #[test]
+    fn test_a_file_in_a_recorded_folder_stays() {
+        let d = scratch("inrecorded");
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let left = d.join(format!("{PREFIX}1-0-abc"));
+        for f in ["poster", ".cmaf.part"] {
+            std::fs::create_dir_all(left.join(f)).unwrap();
+        }
+        std::fs::write(left.join(ALIVE), b"").unwrap();
+        std::fs::write(left.join(NAMES), b"poster\ncmaf\nposter/p.jpg\n").unwrap();
+        std::fs::write(left.join("poster").join("p.jpg"), b"made").unwrap();
+        std::fs::write(left.join("poster").join(".p.jpg.part"), b"half").unwrap();
+        std::fs::write(left.join("poster").join("mine.txt"), b"the user's").unwrap();
+        std::fs::write(left.join(".cmaf.part").join("seg-0-00001.m4s"), b"made").unwrap();
+        std::fs::write(left.join(".cmaf.part").join("manifest.mpd.tmp"), b"made").unwrap();
+        let none: [&str; 0] = [];
+        let said = WorkDir::new(&d, &input, OURS)
+            .unwrap()
+            .commit(&none, true)
+            .unwrap();
+        assert_eq!(said, [left.join("poster")]);
+        assert_eq!(
+            std::fs::read(left.join("poster").join("mine.txt")).unwrap(),
+            b"the user's"
+        );
+        assert!(!left.join("poster").join("p.jpg").exists());
+        assert!(!left.join("poster").join(".p.jpg.part").exists());
+        assert!(!left.join(".cmaf.part").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A proven old folder loses its listed files and the folders they
+    /// leave empty; a file that appeared since stays, with its folders.
+    #[test]
+    fn test_a_proven_folder_loses_only_its_listed_files() {
+        let d = scratch("listed");
+        let old = d.join("old");
+        std::fs::create_dir_all(old.join("a").join("b")).unwrap();
+        std::fs::create_dir_all(old.join("c")).unwrap();
+        std::fs::write(old.join("a").join("b").join("x"), b"x").unwrap();
+        std::fs::write(old.join("c").join("y"), b"y").unwrap();
+        std::fs::write(old.join("z"), b"z").unwrap();
+        write_list(&old).unwrap();
+        assert!(old_is_ours(&old));
+        std::fs::write(old.join("a").join("late.txt"), b"the user's").unwrap();
+        remove_listed(&old);
+        assert_eq!(
+            std::fs::read(old.join("a").join("late.txt")).unwrap(),
+            b"the user's"
+        );
+        for gone in ["a/b", "c", "z", LIST] {
+            assert!(!under(&old, gone).exists(), "{gone}");
+        }
+        std::fs::remove_file(old.join("a").join("late.txt")).unwrap();
+        write_list(&old).unwrap();
+        remove_listed(&old);
+        assert!(!old.exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The output folder's list, changed between the check and its
+    /// replacement, goes aside and is kept and reported, not written over.
+    #[test]
+    fn test_a_list_changed_before_it_is_replaced_is_kept() {
+        let d = scratch("listlate");
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        job(&d, &input, b"old", "p.jpg").unwrap();
+        let w = WorkDir::new(&d, &input, OURS).unwrap();
+        std::fs::write(w.path().join("b.mp4"), b"new").unwrap();
+        let list = d.join(LIST);
+        let mut once = true;
+        ON_MOVE.with(|f| {
+            *f.borrow_mut() = Some(Box::new(move |stage: &str, _: &str| {
+                if stage == "list" && std::mem::take(&mut once) {
+                    std::fs::write(&list, b"notes of the user's").unwrap();
+                }
+            }));
+        });
+        let said = w.commit(&["b.mp4"], true);
+        ON_MOVE.with(|f| *f.borrow_mut() = None);
+        let said = said.unwrap();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(std::fs::read(&said[0]).unwrap(), b"notes of the user's");
+        assert!(matches!(read_list(&d.join(LIST)), Ok(List::Ours(_))));
         std::fs::remove_dir_all(&d).ok();
     }
 }
