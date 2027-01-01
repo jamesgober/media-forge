@@ -161,19 +161,21 @@ impl Input {
     /// file id where both have a usable one, else by resolved path. An
     /// error when neither tells.
     fn is(&self, p: &Path) -> std::io::Result<bool> {
-        if let Some(id) = self.id
-            && let Ok(other) = sys::file_id(p, false)
-            && other.usable()
-        {
-            return Ok(other == id);
+        let mut why = None;
+        if let Some(id) = self.id {
+            match sys::file_id(p, false) {
+                Ok(other) if other.usable() => return Ok(other == id),
+                Ok(_) => {}
+                Err(e) => why = Some(e),
+            }
         }
         match (&self.path, std::fs::canonicalize(p)) {
             (Some(a), Ok(b)) => Ok(*a == b),
             (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
-            _ => Err(std::io::Error::other(format!(
-                "cannot tell whether {} is the input",
-                p.display()
-            ))),
+            (_, r) => Err(std::io::Error::other(match why.or_else(|| r.err()) {
+                Some(e) => format!("cannot tell whether {} is the input: {e}", p.display()),
+                None => format!("cannot tell whether {} is the input", p.display()),
+            })),
         }
     }
 
@@ -605,9 +607,50 @@ impl Drop for WorkDir {
     fn drop(&mut self) {
         // Unlocked first: some file systems cannot remove an open file.
         drop(self.alive.take());
+        let started = std::time::Instant::now();
+        let until = started + CLEAR_WAIT;
         // A folder that somehow came to hold the input is left as it is.
-        if matches!(self.input.in_folder(&self.path), Ok(false)) {
-            clear(&self.path);
+        // Whether it does is asked again while the system cannot say (a
+        // file in it still held), within the same wait as the clearing.
+        let mut why = None;
+        let holds = loop {
+            match self.input.in_folder(&self.path) {
+                Ok(h) => break Some(h),
+                // Gone already: nothing to clear.
+                Err(_) if std::fs::symlink_metadata(&self.path).is_err() => break Some(false),
+                Err(e) => {
+                    trace(started, &format!("not cleared yet: {e}"));
+                    if std::time::Instant::now() >= until {
+                        why = Some(format!("not cleared: {e}"));
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
+        match holds {
+            Some(false) => {
+                let (_, refused) = clear_until(&self.path, started, until);
+                if !refused.is_empty() {
+                    why = Some(refused.join("; "));
+                }
+            }
+            Some(true) => why = Some("it holds the job's input".into()),
+            None => {}
+        }
+        if std::fs::symlink_metadata(&self.path).is_ok() {
+            let why = why.unwrap_or_else(|| "it holds files that are not the job's".into());
+            LEFT.with(|l| {
+                let mut l = l.borrow_mut();
+                // Bounded for a caller that never asks.
+                if l.len() >= 64 {
+                    l.remove(0);
+                }
+                l.push(crate::observe::WorkFolderLeft {
+                    path: self.path.clone(),
+                    why,
+                });
+            });
         }
         // The output folder is free once the work folder is gone.
         drop(self.lock.take());
@@ -760,8 +803,10 @@ fn put_there(name: &str, names: &[String]) -> bool {
 /// files its job named there (recorded as `<top>/<file>`, their part
 /// files, the files the CMAF packager is told to make in `cmaf`, and the
 /// folder's list), then the folder if that leaves it empty. Never goes
-/// into a folder inside it. True when the folder is gone.
-fn clear_folder(p: &Path, top: &str, names: &[String]) -> bool {
+/// into a folder inside it. Whether the folder is gone, and the system's
+/// refusals to remove files it named (`<top>/<file>: <error>`).
+fn clear_folder(p: &Path, top: &str, names: &[String]) -> (bool, Vec<String>) {
+    let mut refused = Vec::new();
     let base = top
         .strip_prefix('.')
         .and_then(|r| r.strip_suffix(".part"))
@@ -781,11 +826,14 @@ fn clear_folder(p: &Path, top: &str, names: &[String]) -> bool {
                     .and_then(|r| r.strip_prefix('/'))
                     .is_some_and(|r| r == f || part_of == Some(r))
             });
-        if named {
-            let _ = std::fs::remove_file(entry.path());
+        if named
+            && let Err(e) = std::fs::remove_file(entry.path())
+            && entry.path().exists()
+        {
+            refused.push(format!("{top}/{f}: {e}"));
         }
     }
-    std::fs::remove_dir(p).is_ok()
+    (std::fs::remove_dir(p).is_ok(), refused)
 }
 
 /// Remove from the old folder `dir` the files `found`, as the check found
@@ -842,13 +890,126 @@ fn for_asides(dir: &Path, mut f: impl FnMut(&Path)) {
     }
 }
 
+/// How long clearing a work folder waits for what the system will not yet
+/// let it remove (a file a virus scanner is reading just after it was
+/// written, a process still going away) before it leaves the folder to a
+/// later job.
+#[cfg(not(test))]
+const CLEAR_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(test)]
+const CLEAR_WAIT: std::time::Duration = std::time::Duration::from_millis(600);
+
+thread_local! {
+    /// Work folders that jobs on this thread could not clear when they
+    /// ended ([`take_work_folders_left`]).
+    static LEFT: std::cell::RefCell<Vec<crate::observe::WorkFolderLeft>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Every refused or skipped attempt to clear a work folder on this
+    /// thread, for tests ([`take_clear_trace`]).
+    #[cfg(feature = "test-hooks")]
+    static TRACE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The work folders (`.mf-work-*` in an output folder) that video and
+/// audio jobs run on this thread could not clear when they ended, since the
+/// last call, each with why: the system's error for a file it would not
+/// let the job remove within a short wait (a virus scanner reading a file
+/// just written, say), or what else kept it. The next job into that output
+/// folder clears what is the library's once no live process owns the
+/// folder, and reports the rest in `kept_in_work_folders`. A job run
+/// through a `Forge` reports the same in `JobFinished::work_folders_left`.
+#[must_use]
+pub fn take_work_folders_left() -> Vec<crate::observe::WorkFolderLeft> {
+    LEFT.with(|l| std::mem::take(&mut *l.borrow_mut()))
+}
+
+/// Every refused or skipped attempt to clear a work folder on this thread
+/// since the last call, with the milliseconds since the clearing began.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[must_use]
+pub fn take_clear_trace() -> Vec<String> {
+    TRACE.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
+/// Note a refused or skipped attempt to clear a work folder (with
+/// `test-hooks`; nothing otherwise).
+fn trace(started: std::time::Instant, what: &str) {
+    #[cfg(feature = "test-hooks")]
+    TRACE.with(|t| {
+        t.borrow_mut().push(format!(
+            "after {} ms: {what}",
+            started.elapsed().as_millis()
+        ));
+    });
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = (started, what);
+}
+
 /// Clear the work folder `dir` of what its job put there (see
 /// [`put_there`]). An old output moved aside stays, and so does anything
 /// else; the folder and the library's records in it go only when nothing
-/// stays. Returns the names of what stays.
+/// stays. What the system will not yet let it remove is tried again, for
+/// at most [`CLEAR_WAIT`], then stays. Returns the names of what stays.
 fn clear(dir: &Path) -> Vec<String> {
+    let started = std::time::Instant::now();
+    clear_until(dir, started, started + CLEAR_WAIT).0
+}
+
+/// As [`clear`], trying again until `until`; also returns the system's
+/// refusals of the last try (`<name>: <error>`), empty when none.
+fn clear_until(
+    dir: &Path,
+    started: std::time::Instant,
+    until: std::time::Instant,
+) -> (Vec<String>, Vec<String>) {
+    let mut pause = std::time::Duration::from_millis(10);
+    let mut wait = || {
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(std::time::Duration::from_millis(250));
+        true
+    };
+    let (stays, mut refused) = loop {
+        let (stays, refused) = clear_once(dir);
+        for r in &refused {
+            trace(started, r);
+        }
+        if refused.is_empty() || !wait() {
+            break (stays, refused);
+        }
+    };
+    if stays.is_empty() {
+        loop {
+            for record in [REPORTED, NAMES, ALIVE] {
+                let _ = std::fs::remove_file(dir.join(record));
+            }
+            match std::fs::remove_dir(dir) {
+                Ok(()) => break,
+                Err(_) if std::fs::symlink_metadata(dir).is_err() => break,
+                Err(e) => {
+                    let r = format!("the folder itself: {e}");
+                    trace(started, &r);
+                    if !wait() {
+                        refused.push(r);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (stays, refused)
+}
+
+/// One pass of [`clear`] over the entries of `dir`: what stays, and the
+/// system's refusals to remove what is the job's (`<name>: <error>`), for
+/// which trying again may help.
+fn clear_once(dir: &Path) -> (Vec<String>, Vec<String>) {
     let names = recorded(dir);
     let mut stays = Vec::new();
+    let mut refused = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(name) = entry.file_name().into_string() else {
             stays.push(entry.file_name().to_string_lossy().into_owned());
@@ -863,22 +1024,22 @@ fn clear(dir: &Path) -> Vec<String> {
         }
         let p = entry.path();
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            if !clear_folder(&p, &name, &names) {
+            let (gone, folder_refused) = clear_folder(&p, &name, &names);
+            refused.extend(folder_refused);
+            if !gone {
                 stays.push(name);
             }
-        } else if std::fs::remove_file(&p).is_err() && std::fs::symlink_metadata(&p).is_ok() {
-            // Held open, say by a scanner: it stays, and so do the records,
-            // so a later job clears it or reports it.
+        } else if let Err(e) = std::fs::remove_file(&p)
+            && std::fs::symlink_metadata(&p).is_ok()
+        {
+            // Held open, say by a scanner: tried again, else it stays,
+            // and so do the records, so a later job clears it or reports
+            // it.
+            refused.push(format!("{name}: {e}"));
             stays.push(name);
         }
     }
-    if stays.is_empty() {
-        for record in [REPORTED, NAMES, ALIVE] {
-            let _ = std::fs::remove_file(dir.join(record));
-        }
-        let _ = std::fs::remove_dir(dir);
-    }
-    stays
+    (stays, refused)
 }
 
 /// Create the liveness file in `dir` and lock it. `None` where the system
@@ -2455,6 +2616,61 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(std::fs::read(&said[0]).unwrap(), b"notes of the user's");
         assert!(matches!(read_list(&d.join(LIST)), Ok(List::Ours(_))));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A file still held when its job ends (a scanner reading it, say) is
+    /// waited for a short time; held longer, the folder stays with its
+    /// records, is named as left, and the next job clears it once the file
+    /// is free.
+    #[cfg(windows)]
+    #[test]
+    fn test_a_held_file_is_waited_for_then_left() {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Shared for reading only: it cannot be removed while open.
+        let hold = |p: &Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(p)
+                .unwrap()
+        };
+        let d = scratch("held");
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let _ = take_work_folders_left();
+        // Free within the wait: the folder goes.
+        let w = WorkDir::new(&d, &input, OURS).unwrap();
+        let work = w.path().to_path_buf();
+        w.check(&["a.mp4"]).unwrap();
+        std::fs::write(work.join(".a.mp4.part"), b"half").unwrap();
+        let held = hold(&work.join(".a.mp4.part"));
+        let freer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(held);
+        });
+        drop(w);
+        freer.join().unwrap();
+        assert!(!work.exists());
+        assert!(take_work_folders_left().is_empty());
+        // Held past the wait: it stays, with its records, and is named.
+        let w = WorkDir::new(&d, &input, OURS).unwrap();
+        let work = w.path().to_path_buf();
+        w.check(&["a.mp4"]).unwrap();
+        std::fs::write(work.join(".a.mp4.part"), b"half").unwrap();
+        let held = hold(&work.join(".a.mp4.part"));
+        drop(w);
+        assert!(work.join(".a.mp4.part").exists() && work.join(NAMES).exists());
+        let left = take_work_folders_left();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].path, work);
+        // The system's refusal, with its code.
+        assert!(left[0].why.contains(".a.mp4.part: "), "{}", left[0].why);
+        assert!(left[0].why.contains("os error "), "{}", left[0].why);
+        // Once free, the next job clears it.
+        drop(held);
+        job(&d, &input, b"made", "p.jpg").unwrap();
+        assert!(!work.exists());
         std::fs::remove_dir_all(&d).ok();
     }
 }

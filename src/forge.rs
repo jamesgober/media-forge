@@ -319,6 +319,7 @@ impl Forge {
         kind: JobKind,
         started: (std::time::Instant, Option<u64>),
         r: std::result::Result<(), &Error>,
+        work_folders_left: Vec<crate::observe::WorkFolderLeft>,
     ) {
         let cpu = started
             .1
@@ -330,6 +331,7 @@ impl Forge {
                 elapsed: started.0.elapsed(),
                 cpu,
                 error: r.err().map(Error::code),
+                work_folders_left: work_folders_left.clone(),
             });
         });
         if let Err(e) = r {
@@ -626,6 +628,8 @@ impl VideoJob {
         };
         let _share = MediaShare::take(&f.inner)?;
         f.observe(|o| o.job_started(JobKind::Video));
+        // What an earlier call on this thread left is not this job's.
+        let _ = crate::outdir::take_work_folders_left();
         let started = (std::time::Instant::now(), crate::limits::cpu_spent_ns());
         let out = crate::video::run(
             &config,
@@ -636,7 +640,12 @@ impl VideoJob {
                 poster_at: r.poster_at,
             },
         );
-        f.finished(JobKind::Video, started, out.as_ref().map(|_| ()));
+        f.finished(
+            JobKind::Video,
+            started,
+            out.as_ref().map(|_| ()),
+            crate::outdir::take_work_folders_left(),
+        );
         out
     }
 }
@@ -703,9 +712,16 @@ impl AudioJob {
         config.validate()?;
         let _share = MediaShare::take(&f.inner)?;
         f.observe(|o| o.job_started(JobKind::Audio));
+        // What an earlier call on this thread left is not this job's.
+        let _ = crate::outdir::take_work_folders_left();
         let started = (std::time::Instant::now(), crate::limits::cpu_spent_ns());
         let out = crate::audio::process_with(&config, &self.input, out_dir.as_ref());
-        f.finished(JobKind::Audio, started, out.as_ref().map(|_| ()));
+        f.finished(
+            JobKind::Audio,
+            started,
+            out.as_ref().map(|_| ()),
+            crate::outdir::take_work_folders_left(),
+        );
         out
     }
 }
@@ -936,7 +952,12 @@ impl ImageJob {
         f.observe(|o| o.job_started(JobKind::Image));
         let started = (std::time::Instant::now(), crate::limits::cpu_spent_ns());
         let out = f.run(&self.original, &self.request);
-        f.finished(JobKind::Image, started, out.as_ref().map(|_| ()));
+        f.finished(
+            JobKind::Image,
+            started,
+            out.as_ref().map(|_| ()),
+            Vec::new(),
+        );
         out
     }
 

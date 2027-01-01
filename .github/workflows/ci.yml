@@ -64,6 +64,17 @@ jobs:
         run: cargo test --lib -- ffmpeg::tests::test_memory_watch_overshoot --nocapture
       - name: Test (all features)
         run: cargo test --all-features
+      # A video job stopped by its time limit clears its work folder on
+      # every ending; on Windows this is run 20 times in a row, printing
+      # each refused or skipped attempt to clear it.
+      - name: Stopped jobs leave nothing, 20 runs (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          for i in $(seq 1 20); do
+            echo "run $i"
+            cargo test --all-features --test outputs failed_run_leaves_no_finished_names -- --nocapture || exit 1
+          done
       - name: Test (no default features)
         run: cargo test --no-default-features
       # A video job whose output folder fills up: a 1 MiB file system.

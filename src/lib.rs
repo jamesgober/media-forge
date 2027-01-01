@@ -85,6 +85,11 @@ pub use frame::{Color, Frame, Layout};
 pub use ids::{Canonical, ContentId, DerivedName, OriginalKey, PIPELINE_VERSION, RecipeId};
 pub use limits::{Limits, estimate_image_memory};
 pub use metadata::Orientation;
+#[cfg(all(feature = "hash", feature = "test-hooks"))]
+#[doc(hidden)]
+pub use outdir::take_clear_trace;
+#[cfg(feature = "hash")]
+pub use outdir::take_work_folders_left;
 pub use probe::{MediaInfo, Probe, Track, TrackKind, probe, probe_file, probe_with};
 #[cfg(feature = "hash")]
 pub use processor::{
