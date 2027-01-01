@@ -163,7 +163,7 @@ pub(crate) fn finish(
         }
         None => sized,
     };
-    let mut px = quantise(frame, !planned.lossless)?;
+    let mut px = super::steps::time("quantise", 0, || quantise(frame, !planned.lossless))?;
     px = match (planned.format, px.layout()) {
         (Format::Jpeg, Layout::GrayAlpha | Layout::Rgba) => {
             return Err(Error::invalid(
@@ -176,7 +176,12 @@ pub(crate) fn finish(
     };
 
     if planned.lossless {
-        let bytes = encode(planned.format, true, false, &px, 100, config)?;
+        let bytes = super::steps::timed(
+            "encode",
+            100,
+            || encode(planned.format, true, false, &px, 100, config),
+            |r| r.as_ref().map_or(0, Vec::len),
+        )?;
         return Ok(Built {
             bytes,
             score: None,
@@ -203,10 +208,16 @@ pub(crate) fn finish(
     let run = |full_chroma: bool| {
         quality::search(&search, |q| {
             deadline.check()?;
-            let bytes = encode(planned.format, false, full_chroma, &px, q, config)?;
-            let back = decode_u8(planned.format, &bytes, config)?;
-            let back = match_layout(back, px.layout())?;
-            let score = quality::ssimulacra2(&px, &back)?;
+            let bytes = super::steps::timed(
+                if full_chroma { "encode 444" } else { "encode" },
+                q,
+                || encode(planned.format, false, full_chroma, &px, q, config),
+                |r| r.as_ref().map_or(0, Vec::len),
+            )?;
+            let back = super::steps::time("decode back", q, || {
+                decode_u8(planned.format, &bytes, config).and_then(|b| match_layout(b, px.layout()))
+            })?;
+            let score = super::steps::time("score", q, || quality::ssimulacra2(&px, &back))?;
             Ok((bytes, score))
         })
     };

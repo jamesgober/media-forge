@@ -21,6 +21,8 @@ use crate::sniff::{Format, MediaKind};
 use crate::watermark::Watermark;
 
 mod render;
+#[doc(hidden)]
+pub mod steps;
 
 pub(crate) use render::{Master, master};
 
@@ -292,7 +294,7 @@ pub(crate) fn run(
     request: &Request,
 ) -> Result<ImageOutput> {
     let deadline = Deadline::after_ms(time_ms(&config.limits, original));
-    let m = master(original, config)?;
+    let m = steps::time("master", 0, || master(original, config))?;
     let plan = plan::plan(config, &m.source, &with_marks(request, marks))?;
     let key = &original.key;
     let template = &config.image.path_template;
@@ -321,7 +323,12 @@ pub(crate) fn run(
                 // one is held at a time.
                 drop(last.take());
                 deadline.check()?;
-                last = Some((p.crop, p.width, p.height, render::sized(&m, p)?));
+                last = Some((
+                    p.crop,
+                    p.width,
+                    p.height,
+                    steps::time("resize", 0, || render::sized(&m, p))?,
+                ));
             }
             let sized = last
                 .as_ref()
@@ -376,7 +383,7 @@ pub(crate) fn build_recipe(
     recipe: &RecipeId,
 ) -> Result<Option<Rendition>> {
     let deadline = Deadline::after_ms(time_ms(&config.limits, original));
-    let m = master(original, config)?;
+    let m = steps::time("master", 0, || master(original, config))?;
     let key = &original.key;
     for request in requests {
         let mut request = with_marks(request, marks);
@@ -401,7 +408,14 @@ fn build(
     deadline: &Deadline,
 ) -> Result<Rendition> {
     deadline.check()?;
-    finish_build(&render::sized(m, p)?, p, key, config, marks, deadline)
+    finish_build(
+        &steps::time("resize", 0, || render::sized(m, p))?,
+        p,
+        key,
+        config,
+        marks,
+        deadline,
+    )
 }
 
 /// A rendition from its resized frame (see [`render::sized`]).

@@ -1,0 +1,67 @@
+name: Perf steps
+
+# Step timings of image renditions on a clean runner, with and without the
+# AV1 encoder's assembly. Runs on pushes to perf-* branches only.
+on:
+  push:
+    branches: ["perf-*"]
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  steps:
+    name: Steps (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - uses: ilammy/setup-nasm@v1
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Machine
+        run: |
+          nproc; lscpu | grep -E "Model name|^CPU\(s\)|Thread"; free -g
+          ffmpeg -hide_banner -version | head -n 1; nasm -v
+      - name: Pictures
+        run: |
+          mkdir pics
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "mandelbrot=s=4032x3024:maxiter=2000,noise=alls=4:allf=t" -frames:v 1 -q:v 3 -y pics/m12.jpg
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "gradients=s=6000x4000:c0=0x6080a0:c1=0xd0a070:c2=0x305020:n=5:seed=1,noise=alls=6:allf=t,gblur=sigma=0.8" -frames:v 1 -q:v 3 -y pics/p24.jpg
+          ls -l pics; sha256sum pics/*
+      - name: Build without the assembly
+        run: |
+          cargo build --release --examples --features images
+          cp target/release/examples/steps steps-plain
+          cp target/release/examples/avif_speed avif-plain
+      - name: Build with the assembly
+        run: |
+          cargo build --release --examples --features images,avif-asm
+          cp target/release/examples/steps steps-asm
+          cp target/release/examples/avif_speed avif-asm
+      - name: Steps, detailed 12 MP, without the assembly
+        run: ./steps-plain pics/m12.jpg jpeg:2560 webp:2560 jpeg:1080 webp:1080 avif:1080 avif:1440 avif:2560 all | tee -a results.md
+      - name: Steps, detailed 12 MP, with the assembly
+        run: ./steps-asm pics/m12.jpg avif:1080 avif:1440 avif:2560 all | tee -a results.md
+      - name: Steps, 24 MP, both
+        run: |
+          ./steps-plain pics/p24.jpg jpeg:2560 webp:2560 avif:2560 | tee -a results.md
+          ./steps-asm pics/p24.jpg avif:2560 | tee -a results.md
+      - name: AVIF speeds
+        run: |
+          ./avif-plain pics/m12.jpg 2560 4,6,8,10 | tee -a results.md
+          ./avif-asm pics/m12.jpg 2560 3,4,5,6,7,8,9,10 | tee -a results.md
+          ./avif-asm pics/m12.jpg 1440 4,6,8,10 | tee -a results.md
+          ./avif-asm pics/p24.jpg 2560 4,6,8,10 | tee -a results.md
+      - name: Summary
+        if: always()
+        run: cat results.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-steps
+          path: results.md
