@@ -227,33 +227,18 @@ pub(crate) fn finish(
         let back = decode_u8(planned.format, &bytes, config)?;
         let back = match_layout(back, px.layout())?;
         let score = reference.score(&back)?;
-        Ok((bytes, score))
+        Ok::<_, crate::error::Error>((bytes, score))
     };
-    // A search that starts at another width's result and ends on a pass in
-    // the upper half of the window, with the quality one lower never
-    // tried, tries that once: started near the answer, a search can stop
-    // a step higher than one from below would have, and the lower quality
-    // is kept when it still meets the target.
     let run = |full_chroma: bool, from: Option<u8>, fixed: u8| -> Result<quality::Found> {
         let s = search.clone().starting_at(from.unwrap_or(fixed));
-        let mut tried = [false; 101];
+        let mut seen: [Option<f64>; 101] = [None; 101];
         let mut f = quality::search(&s, |q| {
-            tried[usize::from(q.min(100))] = true;
-            probe(full_chroma, q)
+            let r = probe(full_chroma, q)?;
+            seen[usize::from(q.min(100))] = Some(r.1);
+            Ok(r)
         })?;
-        let middle = f64::from(s.target) + f64::from(s.tolerance) / 2.0;
-        if from.is_some()
-            && f.met
-            && f.score > middle
-            && f.quality > s.min
-            && !tried[usize::from(f.quality - 1)]
-        {
-            let q = f.quality - 1;
-            let (bytes, score) = probe(full_chroma, q)?;
-            f.probes += 1;
-            if score >= f64::from(s.target) {
-                (f.quality, f.score, f.bytes) = (q, score, bytes);
-            }
+        if from.is_some() {
+            narrow(&mut f, &s, &mut seen, |q| probe(full_chroma, q))?;
         }
         Ok(f)
     };
@@ -287,6 +272,50 @@ pub(crate) fn finish(
         probes: found.probes,
         next,
     })
+}
+
+/// Encodes `narrow` may add to a search.
+const NARROW: u32 = 3;
+
+/// After a search that started at another width's result: when it ended on
+/// a pass in the upper half of the window, look for a lower quality that
+/// still meets the target. Started near the answer, a search can overshoot
+/// where scores barely move with quality and stop higher than one from
+/// below would have. This halves the gap between the highest quality seen
+/// to fail (or one below the pass, when none was) and the pass, at most
+/// `NARROW` more encodes, and keeps the lowest pass. `seen` holds the score
+/// of every quality tried.
+fn narrow(
+    f: &mut quality::Found,
+    s: &quality::Search,
+    seen: &mut [Option<f64>; 101],
+    mut probe: impl FnMut(u8) -> Result<(Vec<u8>, f64)>,
+) -> Result<()> {
+    let target = f64::from(s.target);
+    let middle = target + f64::from(s.tolerance) / 2.0;
+    if !f.met || f.score <= middle || f.quality <= s.min {
+        return Ok(());
+    }
+    let failed = (s.min..f.quality)
+        .rev()
+        .find(|&q| seen[usize::from(q)].is_some_and(|score| score < target));
+    let mut low = failed
+        .unwrap_or(f.quality.saturating_sub(2))
+        .max(s.min.saturating_sub(1));
+    let mut extra = 0;
+    while f.quality - low > 1 && extra < NARROW {
+        let q = low + (f.quality - low) / 2;
+        let (bytes, score) = probe(q)?;
+        seen[usize::from(q)] = Some(score);
+        extra += 1;
+        if score >= target {
+            (f.quality, f.score, f.bytes) = (q, score, bytes);
+        } else {
+            low = q;
+        }
+    }
+    f.probes += extra;
+    Ok(())
 }
 
 /// The plan's crop (upright original coordinates) in master coordinates.
@@ -572,6 +601,72 @@ pub(crate) fn stages(original: &Original, config: &Config) -> Result<super::Stag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `narrow` on a score curve: what it ends on, and the qualities it
+    /// tried, in order.
+    fn narrowed(curve: impl Fn(u8) -> f64, tried: &[u8], passed: u8) -> (quality::Found, Vec<u8>) {
+        let s = quality::Search::new(85.0, 1.5, 6);
+        let mut seen = [None; 101];
+        for &q in tried {
+            seen[usize::from(q)] = Some(curve(q));
+        }
+        let mut f = quality::Found {
+            quality: passed,
+            score: curve(passed),
+            bytes: vec![passed],
+            probes: tried.len() as u32,
+            met: curve(passed) >= 85.0,
+        };
+        let mut order = Vec::new();
+        narrow(&mut f, &s, &mut seen, |q| {
+            order.push(q);
+            Ok((vec![q], curve(q)))
+        })
+        .unwrap();
+        (f, order)
+    }
+
+    /// Where scores stay flat and then jump (WebP near its top qualities
+    /// on fine detail), a search from a neighbour's result can leap past
+    /// the lowest pass; narrowing finds it between the last fail and the
+    /// pass.
+    #[test]
+    fn test_narrowing_finds_the_lowest_pass_past_a_flat_stretch() {
+        let curve = |q: u8| match q {
+            ..=96 => 84.5 + f64::from(q) * 0.002,
+            97 => 85.5,
+            98 => 85.9,
+            99 => 86.38,
+            _ => 86.4,
+        };
+        let (f, order) = narrowed(curve, &[94, 96, 100], 100);
+        assert_eq!((f.quality, f.bytes.as_slice()), (97, &[97][..]));
+        assert_eq!(order, [98, 97]);
+        assert_eq!(f.probes, 5);
+        assert!(f.met && f.score >= 85.0);
+    }
+
+    /// With no failure seen below the pass it tries one quality lower, as
+    /// a step from below would have; a pass in the lower half of the
+    /// window, or a miss, is kept as it is; and it stops after `NARROW`.
+    #[test]
+    fn test_narrowing_is_bounded() {
+        let linear = |q: u8| 60.0 + f64::from(q) * 0.27;
+        // 99 scores 86.73: above the middle, so one lower is tried.
+        let (f, order) = narrowed(|q| linear(q) - 0.5, &[99], 99);
+        assert_eq!(order, [98]);
+        assert_eq!(f.quality, 98);
+        // 93 scores 85.11: in the lower half, nothing more.
+        let (f, order) = narrowed(linear, &[93], 93);
+        assert!(order.is_empty() && f.quality == 93);
+        // A miss stays a miss.
+        let (f, order) = narrowed(|_| 80.0, &[60, 100], 100);
+        assert!(order.is_empty() && !f.met);
+        // A wide gap: three encodes at most.
+        let (f, order) = narrowed(|q| if q >= 40 { 86.4 } else { 70.0 }, &[20, 100], 100);
+        assert_eq!(order.len() as u32, NARROW);
+        assert!(f.quality < 100 && f.score >= 85.0);
+    }
 
     #[test]
     fn test_quantise_keeps_exact_values_and_dithers_between() {
