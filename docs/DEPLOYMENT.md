@@ -131,7 +131,11 @@ ladder needs about 9 GiB. A running video or audio job holds
 image jobs share; one that does not fit beside the jobs running is
 `busy` (a job alone always starts). With the defaults (4 GiB total, 6 GiB
 a run) one media job runs at a time: raise `limits.memory_total` to the
-memory the jobs may have together before raising `max_media_jobs`. On
+memory the jobs may have together before raising `max_media_jobs`. A
+HEIC image job also counts the memory its ffmpeg run is held to: a
+whole-canvas picture at 16 bits a sample for each decoder thread and two
+more, and 256 MiB, at most `limits.job_memory` (about 1 GB for a 12 MP
+photo on 8 threads, the full 2 GiB for 48 MP). On
 Linux a run is also marked first to be ended if the system runs out of
 memory (`oom_score_adj` 1000), ahead of the host, should the watch be
 late. The watch reads memory every few milliseconds: a test child that
