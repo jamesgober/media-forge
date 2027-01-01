@@ -417,8 +417,8 @@ pub(crate) struct ChildLimits {
     pub(crate) file_bytes: Option<u64>,
     /// Memory above which the parent stops the child, checked while it
     /// waits: committed memory on Windows, the peak resident set on Linux,
-    /// the footprint on macOS (where no address-space limit can be set,
-    /// D-049). Set below `memory`, it turns a run that grows too large
+    /// the highest footprint on macOS (where no address-space limit can be
+    /// set, D-049). Set below `memory`, it turns a run that grows too large
     /// into a clear refusal before the operating-system limit makes an
     /// allocation fail.
     pub(crate) watch_memory: Option<u64>,
@@ -508,14 +508,23 @@ pub(crate) struct Contained {
 }
 
 impl Contained {
-    /// `child.try_wait()`, reading the child's CPU time first: on Unix the
-    /// reading is only possible before the child is reaped.
+    /// `child.try_wait()`, reading the child's CPU time and memory first:
+    /// on Unix they can only be read before the child is reaped. On macOS,
+    /// where the memory watch is the only bound, a child is reaped only
+    /// after a reading taken once it had exited, so a peak in its last
+    /// moments is seen too.
     pub(crate) fn try_wait(
         &self,
         child: &mut std::process::Child,
     ) -> io::Result<Option<std::process::ExitStatus>> {
+        #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+        let exited = unix::child_exited(self.group);
         self.note_cpu();
         self.note_memory();
+        #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+        if exited == Some(false) {
+            return Ok(None);
+        }
         child.try_wait()
     }
 
@@ -588,7 +597,7 @@ impl Contained {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let now = unix::peak_resident(self.group);
         #[cfg(target_os = "macos")]
-        let now = unix::footprint(self.group);
+        let now = unix::footprint_peak(self.group);
         #[cfg(not(any(
             windows,
             target_os = "linux",
@@ -955,6 +964,72 @@ mod tests {
         }
         assert_eq!(std::fs::read(&f).unwrap(), b"data");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// With `MF_TEST_SPIKE` set: touch 192 MiB, free it, wait a moment and
+    /// end; with `MF_TEST_SPIKE_EXIT`, end at once after freeing. A no-op
+    /// otherwise.
+    #[test]
+    fn test_memory_spiker() {
+        if std::env::var_os("MF_TEST_SPIKE").is_none() {
+            return;
+        }
+        let mut v = vec![0u8; 192 << 20];
+        for i in (0..v.len()).step_by(4096) {
+            v[i] = 1;
+        }
+        drop(std::hint::black_box(v));
+        if std::env::var_os("MF_TEST_SPIKE_EXIT").is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+    }
+
+    /// A child that holds far more than its watch for a moment and lets it
+    /// go is seen to have gone over, whether the moment falls between two
+    /// readings or in the child's last instant before it exits. Windows
+    /// keeps the peak in the job object; macOS reads the footprint's high
+    /// mark, and reads it once more before the child is reaped. Linux is
+    /// left out: its system limit bounds the child whatever the watch sees.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn test_a_short_spike_is_seen() {
+        for at_exit in [false, true] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "sys::tests::test_memory_spiker",
+                "--test-threads",
+                "1",
+            ])
+            .env("MF_TEST_SPIKE", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+            if at_exit {
+                cmd.env("MF_TEST_SPIKE_EXIT", "1");
+            }
+            let limits = super::ChildLimits {
+                watch_memory: Some(96 << 20),
+                ..super::ChildLimits::default()
+            };
+            super::prepare_child(&mut cmd, &limits);
+            let mut child = cmd.spawn().unwrap();
+            let contained = super::contain_child(&child, &limits).unwrap();
+            // Not looked at until the spike is over (or the child has
+            // ended): only a high mark can show it.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while contained.try_wait(&mut child).unwrap().is_none() {
+                assert!(std::time::Instant::now() < until, "the child never ended");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let (peak, limit) = contained
+                .memory_overrun()
+                .unwrap_or_else(|| panic!("at exit {at_exit}: peak {:?}", contained.peak_memory()));
+            assert!(
+                peak >= 160 << 20 && limit == 96 << 20,
+                "at exit {at_exit}: {peak}"
+            );
+        }
     }
 
     /// A child is waited for until it exits, within the bound.
