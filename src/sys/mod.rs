@@ -75,18 +75,37 @@ pub(crate) fn rename_no_replace_durable(from: &Path, to: &Path) -> io::Result<()
 }
 
 /// Rename `from` to `to`, a file or a folder, failing with `AlreadyExists`
-/// when anything is at `to` already: nothing there is ever replaced.
+/// when anything is at `to` already: nothing there is ever replaced. For
+/// moving a file the caller made, in a folder only it writes in, to its
+/// place.
 ///
 /// Windows: `MoveFileExW` with write-through and no replace. Linux:
 /// `renameat2` with `RENAME_NOREPLACE`; macOS: `renamex_np` with
 /// `RENAME_EXCL`. Where those are missing (an older kernel, a file system
 /// without them, another Unix) a file is hard-linked to `to` and then
-/// unlinked, which fails the same way; a folder is renamed after checking
-/// that `to` is free, where a folder made in between at `to` is replaced
-/// only if it is empty. On Unix the caller syncs the directory afterwards.
+/// unlinked, which fails the same way. Where hard links are missing too
+/// (exFAT through FUSE, some network shares), and for a folder, it is
+/// renamed after checking that `to` is free: the weaker promise, as a file
+/// made at `to` in between is replaced (a folder only if it is empty). On
+/// Unix the caller syncs the directory afterwards.
 pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    move_no_replace(from, to, true)
+}
+
+/// As [`rename_no_replace`], for moving a file out of a folder others write
+/// in, to a free name in a folder only the caller writes in. Never by link
+/// and unlink: between the two a program could save a new file at `from`,
+/// and the unlink would remove it. Where no no-replace rename exists, a
+/// rename after checking that `to` is free, which is safe here since
+/// nobody else makes names there.
+pub(crate) fn rename_aside(from: &Path, to: &Path) -> io::Result<()> {
+    move_no_replace(from, to, false)
+}
+
+fn move_no_replace(from: &Path, to: &Path, link: bool) -> io::Result<()> {
     #[cfg(windows)]
     {
+        let _ = link;
         windows::move_file(from, to, false)
     }
     #[cfg(not(windows))]
@@ -105,14 +124,29 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
         if let Some(r) = unix::rename_exclusive(from, to) {
             return r;
         }
-        if std::fs::symlink_metadata(from)?.is_dir() {
+        let checked = || {
             if std::fs::symlink_metadata(to).is_ok() {
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists));
             }
-            return std::fs::rename(from, to);
+            std::fs::rename(from, to)
+        };
+        if !link || std::fs::symlink_metadata(from)?.is_dir() {
+            return checked();
         }
-        std::fs::hard_link(from, to)?;
-        std::fs::remove_file(from)
+        match std::fs::hard_link(from, to) {
+            Ok(()) => std::fs::remove_file(from),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                ) =>
+            {
+                Err(e)
+            }
+            // No hard links on this file system: the rename tells any
+            // other failure the same way.
+            Err(_) => checked(),
+        }
     }
 }
 

@@ -60,7 +60,10 @@ pub struct Config {
     /// output's name that it cannot show it made (not on its list, or
     /// changed since). Off by default: such a job is refused before it
     /// starts, and the refusal names the file. The job's input is never
-    /// replaced either way.
+    /// replaced either way. What such a job replaces is not deleted: it is
+    /// kept in the job's hidden work folder (`.mf-work-*` in the output
+    /// folder) and reported once in `kept_in_work_folders`, so the disk
+    /// fills until whoever runs the jobs looks at it and removes it.
     pub replace_other_files: bool,
     /// Named presets.
     pub presets: BTreeMap<String, Preset>,

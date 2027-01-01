@@ -117,7 +117,14 @@
   deleted only when it matches its list there (after a crash, only when
   the new output is also whole in its place). Anything kept in a work
   folder is reported once in the new `kept_in_work_folders` of
-  `VideoOutput` and `AudioOutput`. When a new output cannot be moved in,
+  `VideoOutput` and `AudioOutput`; so are work folders left by earlier
+  versions, which hold no record of names and so are kept whole. What
+  `replace_other_files` replaces is kept the same way, never deleted, so
+  the disk fills until it is removed. A list that names anything but a
+  plain relative path inside its folder is not the library's, and of an
+  old folder only the files the check found and hashed are deleted.
+  Where the file system has neither a no-replace rename nor hard links,
+  outputs are moved in after a check that the name is free. When a new output cannot be moved in,
   the old one is put back at once. The service clears its job folders by
   lock too, not by age.
 - An image job's time limit counts the CPU time the job uses, on every
