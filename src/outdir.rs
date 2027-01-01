@@ -432,7 +432,7 @@ impl WorkDir {
         let aside = self.path.join(format!("{ASIDE}{LIST}"));
         let moved = match std::fs::symlink_metadata(&dest) {
             Ok(_) => {
-                sys::rename_no_replace(&dest, &aside).map_err(|e| failed(&e))?;
+                sys::rename_aside(&dest, &aside).map_err(|e| failed(&e))?;
                 true
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -448,7 +448,7 @@ impl WorkDir {
             if matches!(read_list(&aside), Ok(List::Ours(_))) {
                 let _ = std::fs::remove_file(&aside);
             } else {
-                let _ = sys::rename_no_replace(&aside, &self.path.join(KEPT_LIST));
+                let _ = sys::rename_aside(&aside, &self.path.join(KEPT_LIST));
             }
         }
         Ok(())
@@ -544,7 +544,7 @@ impl WorkDir {
                     let a = self.path.join(format!("{ASIDE}{n}"));
                     #[cfg(test)]
                     tests::on_move("aside", n);
-                    sys::rename_no_replace(&to, &a).map_err(|e| failed(&e, ""))?;
+                    sys::rename_aside(&to, &a).map_err(|e| failed(&e, ""))?;
                     aside = Some(a);
                     step += 1;
                 }
@@ -588,8 +588,8 @@ impl WorkDir {
         // The new outputs are in place; an old one goes only when it
         // matches its list where it lies.
         for_asides(&self.path, |aside| {
-            if old_output_is_ours(aside, &both) {
-                remove_proven(aside);
+            if let Some(proof) = old_output_proof(aside, &both) {
+                remove_proven(aside, &proof);
             }
         });
         if !singles.is_empty() {
@@ -624,36 +624,51 @@ fn put_back(aside: &Path, to: &Path) -> std::io::Result<()> {
     sys::rename_no_replace(aside, to)
 }
 
-/// Remove the old output `p`, shown to match its list: a file, or a
-/// folder by [`remove_listed`].
-fn remove_proven(p: &Path) {
-    match std::fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => remove_listed(p),
-        Ok(_) => {
+/// What shows an old output to be the library's, and so what may be
+/// removed of it.
+#[derive(Debug)]
+enum Proof {
+    /// A plain file matching its line.
+    File,
+    /// A folder: the files the check found in it and hashed, each matching
+    /// its folder's list (`/`-separated, the list itself not among them).
+    Folder(Vec<String>),
+}
+
+/// Remove the old output `p` as far as `proof` shows it to be ours: a
+/// plain file, or in a folder the files the check found ([`remove_found`]).
+fn remove_proven(p: &Path, proof: &Proof) {
+    match (proof, std::fs::symlink_metadata(p)) {
+        (Proof::File, Ok(m)) if m.is_file() => {
             let _ = std::fs::remove_file(p);
         }
-        Err(_) => {}
+        (Proof::Folder(found), Ok(m)) if m.is_dir() => remove_found(p, found),
+        _ => {}
     }
 }
 
-/// Whether the old output `aside` matches its list where it lies: a folder
-/// holds nothing but files matching its own list, a file matches a line
-/// for its name in `top` (the output folder's list).
-fn old_output_is_ours(aside: &Path, top: &[Entry]) -> bool {
-    let Some(name) = aside
+/// What shows the old output `aside` to match its list where it lies: a
+/// folder holding nothing but files matching its own list, a file matching
+/// a line for its name in `top` (the output folder's list). A file of
+/// another size than its line is answered without reading it.
+fn old_output_proof(aside: &Path, top: &[Entry]) -> Option<Proof> {
+    let name = aside
         .file_name()
         .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_prefix(ASIDE))
-    else {
-        return false;
-    };
+        .and_then(|n| n.strip_prefix(ASIDE))?;
+    let m = std::fs::symlink_metadata(aside).ok()?;
     if name == LIST {
-        return matches!(read_list(aside), Ok(List::Ours(_)));
+        return (m.is_file() && matches!(read_list(aside), Ok(List::Ours(_))))
+            .then_some(Proof::File);
     }
-    match std::fs::symlink_metadata(aside) {
-        Ok(m) if m.is_dir() => old_is_ours(aside),
-        Ok(m) if m.is_file() => listed_as(top, name, aside, m.len()).unwrap_or(false),
-        _ => false,
+    if m.is_dir() {
+        old_folder_files(aside).map(Proof::Folder)
+    } else if m.is_file() {
+        listed_as(top, name, aside, m.len())
+            .unwrap_or(false)
+            .then_some(Proof::File)
+    } else {
+        None
     }
 }
 
@@ -675,23 +690,28 @@ fn new_output_is_whole(dest: &Path, name: &str, top: &[Entry]) -> bool {
 /// folders (`poster/<file>`, `/`-separated), to the record of the work
 /// folder `work`, so a later job can clear it by name.
 pub(crate) fn note_made(work: &Path, rel: &str) -> std::io::Result<()> {
-    let ok = rel.split('/').count() == 2
-        && rel
-            .split('/')
-            .all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains(['\\', '\n', '\r']));
-    if !ok {
-        return Err(std::io::Error::other(format!(
-            "{rel:?} is not a name for an output file"
-        )));
+    note_made_all(work, &[rel])
+}
+
+/// As [`note_made`] for many files at once: the record is written once.
+pub(crate) fn note_made_all<S: AsRef<str>>(work: &Path, rels: &[S]) -> std::io::Result<()> {
+    for rel in rels {
+        let rel = rel.as_ref();
+        if rel.split('/').count() != 2 || !plain_path(rel) {
+            return Err(std::io::Error::other(format!(
+                "{rel:?} is not a name for an output file"
+            )));
+        }
     }
-    note(work, std::iter::once(rel))
+    note(work, rels.iter().map(AsRef::as_ref))
 }
 
 /// Add `names` to the record of the work folder `work`.
 fn note<'a>(work: &Path, names: impl Iterator<Item = &'a str>) -> std::io::Result<()> {
     let mut all = recorded(work);
+    let mut seen: std::collections::HashSet<String> = all.iter().cloned().collect();
     for n in names {
-        if !all.iter().any(|a| a == n) {
+        if seen.insert(n.to_owned()) {
             all.push(n.to_owned());
         }
     }
@@ -767,26 +787,47 @@ fn clear_folder(p: &Path, top: &str, names: &[String]) -> bool {
     std::fs::remove_dir(p).is_ok()
 }
 
-/// Remove the old folder `dir`, shown to hold nothing but files matching
-/// its list: those files and the list, then every folder in it that this
-/// leaves empty, then `dir` itself if it is empty. Anything that appeared
-/// since stays, with the folders that hold it.
-fn remove_listed(dir: &Path) {
-    let Ok(List::Ours(entries)) = read_list(&dir.join(LIST)) else {
-        return;
-    };
+/// Remove from the old folder `dir` the files `found`, as the check found
+/// and hashed them there (never what its list names), then its list, then
+/// each folder among them this leaves empty, deepest first, then `dir` if
+/// it is empty. Only through real folders: where a part of the way is now
+/// a link or anything but a folder, or the file is no longer a plain
+/// file, that file stays. Anything that appeared since stays, with the
+/// folders that hold it.
+fn remove_found(dir: &Path, found: &[String]) {
     let mut folders = Vec::new();
-    for e in &entries {
-        let _ = std::fs::remove_file(under(dir, &e.path));
-        let mut parts: Vec<&str> = e.path.split('/').collect();
-        while parts.len() > 1 {
-            parts.pop();
-            folders.push(parts.join("/"));
+    for f in found {
+        let parts: Vec<&str> = f.split('/').collect();
+        let mut p = dir.to_path_buf();
+        let mut real = true;
+        for (i, part) in parts.iter().enumerate() {
+            p.push(part);
+            let last = i + 1 == parts.len();
+            let ok = std::fs::symlink_metadata(&p)
+                .is_ok_and(|m| if last { m.is_file() } else { m.is_dir() });
+            if !ok {
+                real = false;
+                break;
+            }
+            if !last {
+                folders.push(parts[..=i].join("/"));
+            }
+        }
+        if real {
+            let _ = std::fs::remove_file(&p);
         }
     }
-    let _ = std::fs::remove_file(dir.join(LIST));
+    let list = dir.join(LIST);
+    if std::fs::symlink_metadata(&list).is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::remove_file(&list);
+    }
     // The deepest first.
-    folders.sort_by_key(|f| std::cmp::Reverse(f.matches('/').count()));
+    folders.sort_by(|a, b| {
+        b.matches('/')
+            .count()
+            .cmp(&a.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
     folders.dedup();
     for f in folders {
         let _ = std::fs::remove_dir(under(dir, &f));
@@ -827,8 +868,10 @@ fn clear(dir: &Path) -> Vec<String> {
             if !clear_folder(&p, &name, &names) {
                 stays.push(name);
             }
-        } else {
-            let _ = std::fs::remove_file(&p);
+        } else if std::fs::remove_file(&p).is_err() && std::fs::symlink_metadata(&p).is_ok() {
+            // Held open, say by a scanner: it stays, and so do the records,
+            // so a later job clears it or reports it.
+            stays.push(name);
         }
     }
     if stays.is_empty() {
@@ -1023,7 +1066,7 @@ fn read_list(p: &Path) -> std::io::Result<List> {
                 && sha
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-            (hex && !path.is_empty()).then_some(Entry {
+            (hex && plain_path(path)).then_some(Entry {
                 sha256: sha.to_owned(),
                 bytes: bytes.parse().ok()?,
                 path: path.to_owned(),
@@ -1035,6 +1078,35 @@ fn read_list(p: &Path) -> std::io::Result<List> {
         }
     }
     Ok(List::Ours(entries))
+}
+
+/// True for one part of a path inside an output folder that names the same
+/// file on every system and stays inside the folder: not empty, `.` or
+/// `..`; no `/`, `\`, `:` (a drive or a stream) or control character; not
+/// ending in a dot or a space; not a Windows device name (`con`,
+/// `nul.mp4`, `com1.jpg`).
+pub(crate) fn plain_part(p: &str) -> bool {
+    const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
+    let stem = p.split('.').next().unwrap_or_default();
+    let b = stem.as_bytes();
+    let numbered = b.len() == 4
+        && (b[..3].eq_ignore_ascii_case(b"com") || b[..3].eq_ignore_ascii_case(b"lpt"))
+        && b[3].is_ascii_digit();
+    let device = numbered || DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d));
+    !p.is_empty()
+        && p != "."
+        && p != ".."
+        && !p.ends_with(['.', ' '])
+        && !p
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
+        && !device
+}
+
+/// True for a path in a list: `/`-separated parts, each [`plain_part`], so
+/// never absolute, a drive, a share or outside the folder.
+fn plain_path(p: &str) -> bool {
+    p.len() <= 1024 && p.split('/').all(plain_part)
 }
 
 /// Write `entries` as a list at `p`.
@@ -1138,55 +1210,62 @@ fn write_list(dir: &Path) -> std::io::Result<()> {
 /// Why the folder `dir`, the output `name`, cannot be shown to hold only
 /// files this library made there, unchanged; `None` when it can.
 fn folder_not_ours(dir: &Path, name: &str) -> std::io::Result<Option<String>> {
-    folder_check(dir, name, false)
+    Ok(folder_check(dir, name, false)?.err())
 }
 
-/// As `folder_not_ours`; with `complete`, every file its list names must
-/// also be there.
-fn folder_check(dir: &Path, name: &str, complete: bool) -> std::io::Result<Option<String>> {
+/// As `folder_not_ours`, with the files it found and hashed (the list
+/// itself not among them) when the folder is ours; with `complete`, every
+/// file its list names must also be there.
+fn folder_check(
+    dir: &Path,
+    name: &str,
+    complete: bool,
+) -> std::io::Result<std::result::Result<Vec<String>, String>> {
     let (files, other) = files_under(dir)?;
     if let Some(o) = other {
-        return Ok(Some(format!("{name}/{o} is not a plain file")));
+        return Ok(Err(format!("{name}/{o} is not a plain file")));
     }
     let entries = match read_list(&dir.join(LIST))? {
         List::Missing => {
-            return Ok(Some(format!(
+            return Ok(Err(format!(
                 "{name} has no list of what this library made in it"
             )));
         }
         List::Unknown => {
-            return Ok(Some(format!(
+            return Ok(Err(format!(
                 "{name}/{LIST} is not a list this version of the library wrote (older lists hold no content ids)"
             )));
         }
         List::Ours(entries) => entries,
     };
-    for f in files.iter().filter(|f| *f != LIST) {
+    let found: Vec<String> = files.into_iter().filter(|f| f != LIST).collect();
+    for f in &found {
         let p = under(dir, f);
         let bytes = std::fs::symlink_metadata(&p)?.len();
         if !listed_as(&entries, f, &p, bytes)? {
-            return Ok(Some(format!(
+            return Ok(Err(format!(
                 "{name}/{f} is not on its folder's list as this library made it"
             )));
         }
     }
-    if complete && let Some(e) = entries.iter().find(|e| !files.contains(&e.path)) {
-        return Ok(Some(format!("{name}/{} is missing", e.path)));
+    if complete && let Some(e) = entries.iter().find(|e| !found.contains(&e.path)) {
+        return Ok(Err(format!("{name}/{} is missing", e.path)));
     }
-    Ok(None)
+    Ok(Ok(found))
 }
 
-/// True when the old folder `aside` holds nothing but files matching its
-/// own list (what was checked before it went aside, unchanged since).
-fn old_is_ours(aside: &Path) -> bool {
-    matches!(folder_check(aside, "old", false), Ok(None))
+/// The files of the old folder `aside`, as found and hashed, when it holds
+/// nothing but files matching its own list (what was checked before it
+/// went aside, unchanged since).
+fn old_folder_files(aside: &Path) -> Option<Vec<String>> {
+    folder_check(aside, "old", false).ok()?.ok()
 }
 
 /// True when the new folder `dest` is in its place whole: every file its
 /// list names, each matching, and nothing else.
 fn new_is_whole(dest: &Path) -> bool {
     std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir())
-        && matches!(folder_check(dest, "new", true), Ok(None))
+        && matches!(folder_check(dest, "new", true), Ok(Ok(_)))
 }
 
 /// What in the work folder `work` has already been reported.
@@ -1265,10 +1344,16 @@ fn sweep(out: &Path, input: &Input) -> Vec<Kept> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     let _ = put_back(aside, &dest);
                 }
-                Ok(_) if new_output_is_whole(&dest, n, &top) && old_output_is_ours(aside, &top) => {
-                    remove_proven(aside);
+                // The old one first: a kept file of another size is
+                // answered without reading the new one.
+                Ok(_) => {
+                    if let Some(proof) = old_output_proof(aside, &top)
+                        && new_output_is_whole(&dest, n, &top)
+                    {
+                        remove_proven(aside, &proof);
+                    }
                 }
-                _ => {}
+                Err(_) => {}
             }
         });
         drop(held);
@@ -2184,10 +2269,12 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// A proven old folder loses its listed files and the folders they
-    /// leave empty; a file that appeared since stays, with its folders.
+    /// A proven old folder loses the files the check found and the folders
+    /// they leave empty; a file that appeared since stays, with its
+    /// folders, and so does a file its list names that was missing at the
+    /// check.
     #[test]
-    fn test_a_proven_folder_loses_only_its_listed_files() {
+    fn test_a_proven_folder_loses_only_the_files_found() {
         let d = scratch("listed");
         let old = d.join("old");
         std::fs::create_dir_all(old.join("a").join("b")).unwrap();
@@ -2196,20 +2283,141 @@ mod tests {
         std::fs::write(old.join("c").join("y"), b"y").unwrap();
         std::fs::write(old.join("z"), b"z").unwrap();
         write_list(&old).unwrap();
-        assert!(old_is_ours(&old));
+        // Listed, then missing at the check.
+        std::fs::remove_file(old.join("z")).unwrap();
+        let found = old_folder_files(&old).unwrap();
+        assert_eq!(found, ["a/b/x", "c/y"]);
         std::fs::write(old.join("a").join("late.txt"), b"the user's").unwrap();
-        remove_listed(&old);
-        assert_eq!(
-            std::fs::read(old.join("a").join("late.txt")).unwrap(),
-            b"the user's"
-        );
-        for gone in ["a/b", "c", "z", LIST] {
+        std::fs::write(old.join("z"), b"z").unwrap();
+        remove_found(&old, &found);
+        for kept in ["a/late.txt", "z"] {
+            assert!(under(&old, kept).exists(), "{kept}");
+        }
+        for gone in ["a/b", "c", LIST] {
             assert!(!under(&old, gone).exists(), "{gone}");
         }
-        std::fs::remove_file(old.join("a").join("late.txt")).unwrap();
+        for f in ["a/late.txt", "z"] {
+            std::fs::remove_file(under(&old, f)).unwrap();
+        }
         write_list(&old).unwrap();
-        remove_listed(&old);
+        let found = old_folder_files(&old).unwrap();
+        remove_found(&old, &found);
         assert!(!old.exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A list naming anything but a plain relative path inside its folder
+    /// is not the library's at all.
+    #[test]
+    fn test_a_list_naming_outside_its_folder_is_not_ours() {
+        let d = scratch("outside");
+        let zeros = "0".repeat(64);
+        let list = d.join(LIST);
+        let absolute = d.join("taxes.xlsx").display().to_string();
+        for path in [
+            "../taxes.xlsx",
+            "a/../../taxes.xlsx",
+            "/etc/passwd",
+            absolute.as_str(),
+            "C:/Users/x",
+            "C:x",
+            "\\\\server\\share\\x",
+            "a\\b",
+            "a/./b",
+            "a//b",
+            "x.jpg:stream",
+            "nul",
+            "poster/com1.jpg",
+            "CON.txt",
+            "seg.",
+            "seg ",
+            "a\tb",
+        ] {
+            std::fs::write(&list, format!("{LIST_HEADER}\n{zeros} 0 {path}\n")).unwrap();
+            assert!(
+                matches!(read_list(&list), Ok(List::Unknown)),
+                "{path:?} was taken"
+            );
+        }
+        for path in [
+            "a.mp4",
+            "poster/poster-1280.jpg",
+            "cmaf/seg-0-00001.m4s",
+            "console.jpg",
+            "com10.jpg",
+        ] {
+            std::fs::write(&list, format!("{LIST_HEADER}\n{zeros} 0 {path}\n")).unwrap();
+            assert!(matches!(read_list(&list), Ok(List::Ours(_))), "{path:?}");
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The case of a list planted in an output folder (by an unpacked
+    /// archive, say) that names a file beside it, absolute or by `..`:
+    /// that file stays, whether the job is refused or allowed to replace.
+    #[test]
+    fn test_a_planted_list_deletes_nothing_outside() {
+        let d = scratch("planted");
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let zeros = "0".repeat(64);
+        for absolute in [false, true] {
+            for replace in [OURS, ANY] {
+                let base = d.join(format!("case-{absolute}-{}", replace.others));
+                let out = base.join("out");
+                // Beside the output folder: `../../../` from the old folder
+                // once it is aside in the work folder.
+                let victim = base.join("taxes.xlsx");
+                std::fs::create_dir_all(out.join("poster")).unwrap();
+                std::fs::write(&victim, b"").unwrap();
+                let path = if absolute {
+                    victim.display().to_string()
+                } else {
+                    "../../../taxes.xlsx".to_owned()
+                };
+                std::fs::write(
+                    out.join("poster").join(LIST),
+                    format!("{LIST_HEADER}\n{zeros} 0 {path}\n"),
+                )
+                .unwrap();
+                let w = WorkDir::new(&out, &input, replace).unwrap();
+                std::fs::create_dir(w.path().join("poster")).unwrap();
+                note_made(w.path(), "poster/p.jpg").unwrap();
+                std::fs::write(w.path().join("poster").join("p.jpg"), b"new").unwrap();
+                let r = w.commit(&["poster"], true);
+                assert_eq!(r.is_ok(), replace.others, "{path}: {r:?}");
+                assert!(victim.exists(), "{path}");
+            }
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A folder on the way down that became a link since the check is not
+    /// followed: what it leads to stays.
+    #[test]
+    fn test_removal_does_not_follow_a_link_on_the_way() {
+        let d = scratch("linkway");
+        let old = d.join("old");
+        std::fs::create_dir_all(old.join("a")).unwrap();
+        std::fs::write(old.join("a").join("f"), b"f").unwrap();
+        write_list(&old).unwrap();
+        let found = old_folder_files(&old).unwrap();
+        let elsewhere = d.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("f"), b"the user's").unwrap();
+        std::fs::remove_file(old.join("a").join("f")).unwrap();
+        std::fs::remove_dir(old.join("a")).unwrap();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&elsewhere, old.join("a"));
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&elsewhere, old.join("a"));
+        if made.is_err() {
+            // Windows without the right to make links.
+            std::fs::remove_dir_all(&d).ok();
+            return;
+        }
+        remove_found(&old, &found);
+        assert_eq!(std::fs::read(elsewhere.join("f")).unwrap(), b"the user's");
         std::fs::remove_dir_all(&d).ok();
     }
 

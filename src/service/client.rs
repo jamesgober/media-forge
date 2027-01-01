@@ -491,10 +491,14 @@ fn media(
     work.check(&tops)?;
     // Every file inside an output folder is named in the work folder's
     // record before anything is written.
-    for f in manifest.files.iter().filter(|f| f.path.contains('/')) {
-        crate::outdir::note_made(work.path(), &f.path)
-            .map_err(|e| io("write work folder record", &e))?;
-    }
+    let inside: Vec<&str> = manifest
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .filter(|p| p.contains('/'))
+        .collect();
+    crate::outdir::note_made_all(work.path(), &inside)
+        .map_err(|e| io("write work folder record", &e))?;
     for f in &manifest.files {
         match c.recv()? {
             Message::File { path, size } if path == f.path && size == f.bytes => {

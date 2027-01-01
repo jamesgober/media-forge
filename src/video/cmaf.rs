@@ -232,7 +232,6 @@ pub(crate) fn tidy_playlist(text: &str) -> Result<(String, Vec<String>, u64)> {
     Ok((out, files, ms))
 }
 
-/// A segment name as the muxer writes it: no folders, no URLs.
 /// True for a name the packager is told to give a file, or its own
 /// temporary copy of one (`<name>.tmp`): the playlists and manifest, and
 /// the init and media segments of `package_args`.
@@ -268,6 +267,7 @@ fn remove_made(dir: &Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
+/// A segment name as the muxer writes it: no folders, no URLs.
 fn file_name(s: &str) -> Result<String> {
     let ok = !s.is_empty()
         && s.len() <= 64

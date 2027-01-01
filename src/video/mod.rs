@@ -188,6 +188,11 @@ pub fn process_watermarked(
     )
 }
 
+/// True for a name the CMAF packager is told to give a file in `cmaf`.
+pub(crate) fn cmaf_file(name: &str) -> bool {
+    cmaf::made_file(name)
+}
+
 pub(crate) fn run(config: &Config, input: &Path, out_dir: &Path, job: &Job) -> Result<VideoOutput> {
     // Every step runs on what is left of one limit; whichever step it ran
     // out in, the job reports the job's limit.
