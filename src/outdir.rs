@@ -3267,8 +3267,10 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// A left work folder whose entries cannot be listed keeps its records:
-    /// what could not be looked at is not taken as gone.
+    /// A work folder whose entries cannot be listed keeps its records, and
+    /// the failure is named: what could not be looked at is not taken as
+    /// gone. (A job never gets this far with such a folder, as it cannot
+    /// tell whether the input is in it; this is the clearing itself.)
     #[cfg(unix)]
     #[test]
     fn test_a_folder_that_cannot_be_listed_keeps_its_records() {
@@ -3277,13 +3279,12 @@ pub(crate) mod tests {
             return;
         }
         let d = scratch("unlisted");
-        let input = d.join("in.mp4");
-        std::fs::write(&input, b"original").unwrap();
-        let out = d.join("out");
-        let left = left_recorded(&out, 0);
+        let left = left_recorded(&d, 0);
         std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o300)).unwrap();
-        job(&out, &input, b"made", "p.jpg").unwrap();
+        let started = std::time::Instant::now();
+        let (_, refused) = clear_until(&left, started, started + CLEAR_WAIT);
         std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(refused.iter().any(|r| r.contains("entries")), "{refused:?}");
         for f in [ALIVE, NAMES, "a.mp4"] {
             assert!(left.join(f).exists(), "{f}");
         }
