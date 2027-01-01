@@ -554,7 +554,7 @@ fn media(
     let out = dir.join("out");
     c.send(&Message::Ready)?;
     {
-        let file = std::fs::File::create(&input).map_err(|e| io("create input", &e))?;
+        let file = std::fs::File::create_new(&input).map_err(|e| io("create input", &e))?;
         let mut w = std::io::BufWriter::new(file);
         c.recv_upload(size, &mut w, ctx.handshake_timeout, ctx.idle_timeout)?;
         std::io::Write::flush(&mut w).map_err(|e| io("write input", &e))?;

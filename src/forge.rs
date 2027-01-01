@@ -339,6 +339,26 @@ impl Forge {
         }
     }
 
+    /// Report a video or audio job that ended, with the work folders it
+    /// left. Without an observer they stay for `take_work_folders_left`,
+    /// after `earlier` (what the thread's earlier calls left).
+    fn finished_media(
+        &self,
+        kind: JobKind,
+        started: (std::time::Instant, Option<u64>),
+        r: std::result::Result<(), &Error>,
+        earlier: Vec<crate::observe::WorkFolderLeft>,
+    ) {
+        let mine = crate::outdir::take_work_folders_left();
+        if self.inner.observer.is_some() {
+            self.finished(kind, started, r, mine);
+            crate::outdir::keep_left(earlier, Vec::new());
+        } else {
+            self.finished(kind, started, r, Vec::new());
+            crate::outdir::keep_left(earlier, mine);
+        }
+    }
+
     /// The registered mark `name`, or `invalid_argument` naming it.
     fn mark(&self, name: &str) -> Result<&Watermark> {
         self.inner
@@ -408,6 +428,12 @@ impl Forge {
             }
             let _held = inner.manifest_lock(original.key());
             if let Some(mut m) = self.manifest(original.key())? {
+                #[cfg(test)]
+                AFTER_MANIFEST_READ.with(|h| {
+                    if let Some(h) = h.borrow_mut().as_mut() {
+                        h();
+                    }
+                });
                 let hex = r.recipe.to_hex();
                 for e in m.renditions.iter_mut().filter(|e| e.recipe == hex) {
                     e.built = Some(crate::manifest::Built {
@@ -628,8 +654,9 @@ impl VideoJob {
         };
         let _share = MediaShare::take(&f.inner)?;
         f.observe(|o| o.job_started(JobKind::Video));
-        // What an earlier call on this thread left is not this job's.
-        let _ = crate::outdir::take_work_folders_left();
+        // What an earlier call on this thread left is not this job's: set
+        // aside, and put back for the caller after it.
+        let earlier = crate::outdir::take_work_folders_left();
         let started = (std::time::Instant::now(), crate::limits::cpu_spent_ns());
         let out = crate::video::run(
             &config,
@@ -640,12 +667,7 @@ impl VideoJob {
                 poster_at: r.poster_at,
             },
         );
-        f.finished(
-            JobKind::Video,
-            started,
-            out.as_ref().map(|_| ()),
-            crate::outdir::take_work_folders_left(),
-        );
+        f.finished_media(JobKind::Video, started, out.as_ref().map(|_| ()), earlier);
         out
     }
 }
@@ -712,18 +734,22 @@ impl AudioJob {
         config.validate()?;
         let _share = MediaShare::take(&f.inner)?;
         f.observe(|o| o.job_started(JobKind::Audio));
-        // What an earlier call on this thread left is not this job's.
-        let _ = crate::outdir::take_work_folders_left();
+        // What an earlier call on this thread left is not this job's: set
+        // aside, and put back for the caller after it.
+        let earlier = crate::outdir::take_work_folders_left();
         let started = (std::time::Instant::now(), crate::limits::cpu_spent_ns());
         let out = crate::audio::process_with(&config, &self.input, out_dir.as_ref());
-        f.finished(
-            JobKind::Audio,
-            started,
-            out.as_ref().map(|_| ()),
-            crate::outdir::take_work_folders_left(),
-        );
+        f.finished_media(JobKind::Audio, started, out.as_ref().map(|_| ()), earlier);
         out
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Called by a deferred build on this thread just after it read the
+    /// manifest it is about to change.
+    static AFTER_MANIFEST_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn lock(q: &Mutex<Queue>) -> MutexGuard<'_, Queue> {

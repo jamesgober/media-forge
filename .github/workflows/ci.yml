@@ -64,6 +64,16 @@ jobs:
         run: cargo test --lib -- ffmpeg::tests::test_memory_watch_overshoot --nocapture
       - name: Test (all features)
         run: cargo test --all-features
+      # Moves that never replace, as on a system without the no-replace
+      # rename (a hard link, then an unlink) and without hard links too (a
+      # rename after checking the name is free).
+      - name: Moves without the system's no-replace rename (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          for way in link checked; do
+            MEDIA_FORGE_TEST_RENAME=$way cargo test --all-features --lib -- outdir:: sys::tests
+            MEDIA_FORGE_TEST_RENAME=$way cargo test --all-features --test outputs
+          done
       # A video job stopped by its time limit clears its work folder on
       # every ending; on Windows this is run 20 times in a row, printing
       # each refused or skipped attempt to clear it.

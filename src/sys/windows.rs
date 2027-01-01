@@ -546,7 +546,7 @@ struct ByHandleInfo {
 const FILE_ID_INFO: i32 = 18;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+pub(super) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// The volume and file id of `path` (a file or a folder): the 128-bit id
 /// where the file system has one (ReFS needs it), else the 64-bit index.

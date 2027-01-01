@@ -350,7 +350,8 @@ fn run_within(config: &Config, input: &Path, out_dir: &Path) -> Result<AudioOutp
             let path = dir.join("waveform.json");
             let part = dir.join(".waveform.json.part");
             let json = p.json(10f64.powf(gain_db / 20.0) as f32);
-            std::fs::write(&part, json).map_err(|e| io("write waveform", &e))?;
+            crate::outdir::write_new(&part, json.as_bytes())
+                .map_err(|e| io("write waveform", &e))?;
             std::fs::rename(&part, &path).map_err(|e| io("rename waveform", &e))?;
             Some(path)
         }
@@ -503,7 +504,8 @@ fn encode_args(
             push(&["-c:a", "flac", "-compression_level", "8", "-f", "flac"]);
         }
     }
-    push(&["-y"]);
+    // A name that exists is never written over.
+    push(&["-n"]);
     a.push(file_arg(output));
     a
 }
@@ -752,7 +754,11 @@ fn set_opus_gain(path: &Path, gain_db: f64) -> Result<()> {
         .ok_or_else(|| Error::engine("ffmpeg", "opus output: no Opus header in CodecPrivate"))?;
     // The output gain sits 16 bytes into the header.
     bytes[head + 16..head + 18].copy_from_slice(&q.to_le_bytes());
-    std::fs::write(path, bytes).map_err(|e| io("write opus output", &e))
+    let (dir, name) = path
+        .parent()
+        .zip(path.file_name().and_then(|n| n.to_str()))
+        .ok_or_else(|| Error::engine("ffmpeg", "opus output: no file name"))?;
+    crate::outdir::write_record(dir, name, &bytes, false).map_err(|e| io("write opus output", &e))
 }
 
 fn io(what: &str, e: &std::io::Error) -> Error {

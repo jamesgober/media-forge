@@ -159,6 +159,110 @@ fn test_store_manifest_merge_and_deferred() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A deferred file built while a job on the same original writes the
+/// manifest: both stay recorded, as the job waits for the build's write.
+#[test]
+fn test_a_deferred_build_and_a_job_at_once_both_stay_recorded() {
+    let (s, dir) = store("race");
+    let mut c = config();
+    c.set("image.deferred", "webp:96").unwrap();
+    let forge = Forge::builder(c).store(s).build().unwrap();
+    let o = forge.ingest(&photo(120, 90, 4)).unwrap();
+    let out = forge.image(&o).run().unwrap();
+    let d = out.deferred[0].clone();
+    let (read_tx, read_rx) = mpsc::channel();
+    let (f2, o2, recipe) = (forge.clone(), o.clone(), d.recipe.clone());
+    let builder = std::thread::spawn(move || {
+        AFTER_MANIFEST_READ.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let _ = read_tx.send(());
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }));
+        });
+        f2.build_deferred(&o2, &recipe).unwrap();
+    });
+    // The build has read the manifest and not yet written it.
+    read_rx.recv().unwrap();
+    forge.image(&o).preset("card").run().unwrap();
+    builder.join().unwrap();
+    let m = forge.manifest(o.key()).unwrap().unwrap();
+    assert_eq!(m.renditions.len(), 6, "{m:?}");
+    let hex = d.recipe.to_hex();
+    assert!(
+        m.renditions.iter().any(|e| e.recipe == hex && e.is_built()),
+        "{m:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The work folders a video or audio job leaves stay for
+/// `take_work_folders_left` when there is no observer, after those earlier
+/// calls left; with one, the observer is told the job's own and the
+/// earlier ones still wait.
+#[test]
+fn test_work_folders_left_reach_the_caller() {
+    if !ffmpeg_ok() {
+        return;
+    }
+    use crate::observe::{JobFinished, Observer, WorkFolderLeft};
+    struct Seen(Arc<Mutex<Vec<WorkFolderLeft>>>);
+    impl Observer for Seen {
+        fn job_finished(&self, f: &JobFinished) {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(f.work_folders_left.iter().cloned());
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("mf-forge-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = dir.join("tone.wav");
+    let o = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "sine=f=220:duration=1,volume=0.1"])
+        .arg(&wav)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let earlier = WorkFolderLeft {
+        path: PathBuf::from("earlier"),
+        why: "an earlier call".into(),
+    };
+    for observed in [false, true] {
+        let _ = crate::outdir::take_work_folders_left();
+        crate::outdir::keep_left(vec![earlier.clone()], Vec::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut b = Forge::builder(config());
+        if observed {
+            b = b.observer(Seen(Arc::clone(&seen)));
+        }
+        let forge = b.build().unwrap();
+        // The job's folder cannot be told apart from the input: it stays.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        crate::outdir::tests::IN_FOLDER_FAILS_UNTIL.with(|c| c.set(Some(until)));
+        let r = forge
+            .audio(&wav)
+            .no_waveform()
+            .run(dir.join(format!("out-{observed}")));
+        crate::outdir::tests::IN_FOLDER_FAILS_UNTIL.with(|c| c.set(None));
+        r.unwrap();
+        let left = crate::outdir::take_work_folders_left();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(left.first(), Some(&earlier), "{left:?}");
+        let (mine, other) = if observed {
+            assert_eq!(left.len(), 1, "{left:?}");
+            (seen, "observer")
+        } else {
+            assert!(seen.is_empty());
+            (left[1..].to_vec(), "caller")
+        };
+        assert_eq!(mine.len(), 1, "{other}: {mine:?}");
+        assert!(mine[0].why.contains("not cleared: "), "{}", mine[0].why);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn test_job_overrides_and_build() {
     let forge = Forge::new(config()).unwrap();
