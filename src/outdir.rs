@@ -2903,6 +2903,16 @@ pub(crate) mod tests {
             }
             let _ = std::fs::remove_dir_all(&out);
         }
+        // A lock file that leads to a folder (a junction on Windows):
+        // refused.
+        let elsewhere = d.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        folder_link(&elsewhere, &out.join(LOCK));
+        let e = WorkDir::new(&out, &input, ANY).unwrap_err();
+        assert!(e.to_string().contains("not a plain file"), "{e}");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&out);
         // A lock file that is a hard link: to a file with data, refused; to
         // an empty one, taken, and only the name goes at the end.
         std::fs::create_dir_all(&out).unwrap();
@@ -3001,6 +3011,26 @@ pub(crate) mod tests {
         );
         job(&d, &input, b"made", "p.jpg").unwrap();
         assert!(!work.exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Output names are plain names that every system reads as the same
+    /// file, as a list takes them later: a Windows device name, a trailing
+    /// dot or space, a stream are refused before any work.
+    #[test]
+    fn test_output_names_are_plain_names() {
+        let d = scratch("plainnames");
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let w = WorkDir::new(&d, &input, OURS).unwrap();
+        for bad in [
+            "nul.mp4", "COM1.jpg", "clip.", "clip ", "a:b", "a\\b", ".hidden", "",
+        ] {
+            let e = w.check(&[bad]).unwrap_err();
+            assert_eq!(e.code(), "invalid_argument", "{bad:?}: {e}");
+        }
+        w.check(&["720p.h264.mp4"]).unwrap();
+        drop(w);
         std::fs::remove_dir_all(&d).ok();
     }
 
