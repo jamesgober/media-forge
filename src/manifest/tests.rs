@@ -134,7 +134,10 @@ fn test_unknown_fields_are_ignored_from_version_2() {
     ];
     for at in places {
         let got = edited(|t| *t = t.replacen(at, &format!("{extra}{at}"), 1));
-        assert_eq!(got.unwrap(), m, "{at}");
+        let got = got.unwrap();
+        assert_eq!(got, m, "{at}");
+        // Not kept: written again, the manifest has lost the field.
+        assert_eq!(got.to_json().unwrap(), m.to_json().unwrap());
     }
     // Ignored, not merged: a known field still has to be valid, and a
     // second copy of one is still refused.

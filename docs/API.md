@@ -195,7 +195,9 @@ One record per original, JSON, written by `Manifest::to_json()` and read by `Man
 The format's rules, for any reader:
 
 - `manifest` is the format's version, 2 since the anchored search. A reader refuses a version it does not know, and from version 2 on ignores any field it does not know, wherever it is, so later versions add fields without breaking readers of this one. A malformed value, a duplicate key or a missing required field is still refused. `from_json` also reads version 1, as strictly as before (unknown fields refused), and takes `met` from its score and target.
-- A lossy built file has `score`, `target` and `met` together, and `met` is true exactly when `score >= target`; a lossless one has none of the three. A file whose best quality missed the target is kept with `met: false`, and its score is stored below the target. A misspelt or missing one of the three is refused, not read as a lossless file.
+- A lossy built file has `score`, `target` and `met` together, and `met` is true exactly when `score >= target`; a lossless one has none of the three. A file whose best quality missed the target is kept with `met: false`, and its score is stored below the target. A misspelt or missing one of the three is refused, not read as a lossless file, and so is a `met` that contradicts the two numbers.
+- A program that reads a manifest and writes it again keeps only the fields it knows: `Manifest` holds no unknown fields, so a manifest from a later version loses its new ones when rewritten by this one.
+- A new field is added without a new version only when a reader may overlook it safely. A field that a reader must not overlook, or a change to what an existing field means, comes with a new version, which older readers refuse.
 
 ### Plan **(in)**
 

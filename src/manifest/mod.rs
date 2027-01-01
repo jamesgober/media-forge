@@ -7,7 +7,8 @@
 //! never guessing at either. From version 2 on, a field the reader does not
 //! know is ignored, so a later version can add fields without breaking
 //! readers of this one; version 1 manifests are still read, strictly, as
-//! before.
+//! before. Ignored fields are not kept: a manifest read and written again
+//! loses them. A field a reader must not overlook needs a new version.
 
 mod json;
 mod media;
