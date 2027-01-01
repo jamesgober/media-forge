@@ -537,7 +537,13 @@ impl Forge {
 
     fn run(&self, original: &Original, request: &Request) -> Result<ImageOutput> {
         let inner = &self.inner;
-        let out = image::run(&inner.config, &inner.marks, original, request)?;
+        let out = image::run(
+            &inner.config,
+            &inner.marks,
+            original,
+            request,
+            &Pool(Arc::clone(inner)),
+        )?;
         if let Some(store) = &inner.store {
             self.keep_original(original)?;
             for r in &out.renditions {
@@ -836,6 +842,31 @@ fn dispatch(inner: &Arc<Inner>, q: &mut Queue) {
             q.memory = q.memory.saturating_sub(estimate);
             break;
         }
+    }
+}
+
+/// The forge's workers, lent to a running image job for its renditions:
+/// a slot only while a worker is free, no job is waiting for one (a
+/// waiting job goes first), and the rendition's memory fits beside the
+/// running jobs under `limits.memory_total`.
+struct Pool(Arc<Inner>);
+
+impl image::Slots for Pool {
+    fn borrow(&self, memory: u64) -> Option<Box<dyn Send + '_>> {
+        let inner = &self.0;
+        let mut q = lock(&inner.queue);
+        if !q.waiting.is_empty()
+            || q.running >= inner.workers
+            || q.memory.saturating_add(memory) > inner.config.limits.memory_total
+        {
+            return None;
+        }
+        q.running += 1;
+        q.memory = q.memory.saturating_add(memory);
+        Some(Box::new(Slot {
+            inner: Arc::clone(inner),
+            estimate: memory,
+        }))
     }
 }
 

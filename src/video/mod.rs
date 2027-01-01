@@ -741,7 +741,8 @@ fn poster(
             .image_time_ms_for(u64::from(top.width) * u64::from(top.height))
             .min(left_ms),
     );
-    let out = crate::image::run(&within, &marks, &original, &request)?;
+    // The poster stays on the video job's thread, within its time.
+    let out = crate::image::run(&within, &marks, &original, &request, &crate::image::Alone)?;
     let dir = out_dir.join("poster");
     std::fs::create_dir_all(&dir).map_err(|e| io("create poster folder", &e))?;
     for r in &out.renditions {

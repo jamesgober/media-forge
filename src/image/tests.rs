@@ -81,11 +81,11 @@ fn test_image_jobs_stop_at_their_wall_time_limit() {
     let mut c = small_config();
     let original = Original::new(&bytes, &c.limits).unwrap();
     let request = Request::default();
-    let out = run(&c, &BTreeMap::new(), &original, &request).unwrap();
+    let out = run(&c, &BTreeMap::new(), &original, &request, &Alone).unwrap();
     let recipe = out.renditions[0].recipe;
     // A limit already passed stops the job between steps.
     c.limits.image_time_ms = Some(0);
-    let e = run(&c, &BTreeMap::new(), &original, &request).unwrap_err();
+    let e = run(&c, &BTreeMap::new(), &original, &request, &Alone).unwrap_err();
     assert_eq!(e.code(), "limit.time", "{e}");
     let e = build_recipe(&c, &BTreeMap::new(), &original, &[request], &recipe).unwrap_err();
     assert_eq!(e.code(), "limit.time", "{e}");
@@ -114,7 +114,7 @@ fn test_a_photo_gets_every_format_at_every_width() {
     let bytes = jpeg(&photo(160, 120, 1));
     let c = small_config();
     let original = Original::new(&bytes, &c.limits).unwrap();
-    let out = run(&c, &BTreeMap::new(), &original, &Request::default()).unwrap();
+    let out = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
     // 64, 128 and the source width (160 is under max_width, so no rung
     // was cut and it is not added).
     let sizes: Vec<_> = out
@@ -177,7 +177,7 @@ fn test_widths_start_at_their_anchor_and_build_alike_later() {
         ..Request::default()
     };
     let all = request(vec![64, 96, 128, 160, 200]);
-    let out = run(&c, &BTreeMap::new(), &original, &all).unwrap();
+    let out = run(&c, &BTreeMap::new(), &original, &all, &Alone).unwrap();
     assert_eq!(out.renditions.len(), 10);
     // A file built later on its own, anchor and all, is the same file.
     for r in &out.renditions {
@@ -200,7 +200,14 @@ fn test_widths_start_at_their_anchor_and_build_alike_later() {
         .renditions
         .iter()
         .map(|r| {
-            let one = run(&c, &BTreeMap::new(), &original, &request(vec![r.width])).unwrap();
+            let one = run(
+                &c,
+                &BTreeMap::new(),
+                &original,
+                &request(vec![r.width]),
+                &Alone,
+            )
+            .unwrap();
             let same = one
                 .renditions
                 .iter()
@@ -219,13 +226,92 @@ fn test_widths_start_at_their_anchor_and_build_alike_later() {
     assert!(anchored < alone, "anchored {anchored}, alone {alone}");
 }
 
+/// Slots for tests: at most `threads` at once within `memory`, counting
+/// the most borrowed at once.
+struct Counted {
+    limit: (usize, u64),
+    now: std::sync::Mutex<(usize, u64)>,
+    most: std::sync::Mutex<(usize, u64)>,
+}
+
+impl Counted {
+    fn new(threads: usize, memory: u64) -> Self {
+        Self {
+            limit: (threads, memory),
+            now: std::sync::Mutex::new((0, 0)),
+            most: std::sync::Mutex::new((0, 0)),
+        }
+    }
+}
+
+struct CountedSlot<'a>(&'a Counted, u64);
+
+impl Drop for CountedSlot<'_> {
+    fn drop(&mut self) {
+        let mut now = self.0.now.lock().unwrap();
+        now.0 -= 1;
+        now.1 -= self.1;
+    }
+}
+
+impl Slots for Counted {
+    fn borrow(&self, memory: u64) -> Option<Box<dyn Send + '_>> {
+        let mut now = self.now.lock().unwrap();
+        if now.0 >= self.limit.0 || now.1 + memory > self.limit.1 {
+            return None;
+        }
+        now.0 += 1;
+        now.1 += memory;
+        let mut most = self.most.lock().unwrap();
+        *most = (most.0.max(now.0), most.1.max(now.1));
+        Some(Box::new(CountedSlot(self, memory)))
+    }
+}
+
+#[test]
+fn test_the_files_are_the_same_whatever_the_number_of_slots() {
+    let bytes = jpeg(&photo(120, 90, 9));
+    let mut c = Config::default();
+    c.set("image.widths", "32, 48, 64, 96").unwrap();
+    let original = Original::new(&bytes, &c.limits).unwrap();
+    let alone = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
+    assert_eq!(alone.renditions.len(), 12);
+    let biggest = 96 * 72 * side::RENDITION_BYTES_PER_PIXEL;
+    for (threads, memory) in [(1, u64::MAX), (8, u64::MAX), (8, 2 * biggest)] {
+        let slots = Counted::new(threads, memory);
+        let out = run(&c, &BTreeMap::new(), &original, &Request::default(), &slots).unwrap();
+        assert_eq!(out, alone, "{threads} threads, {memory} bytes");
+        let most = *slots.most.lock().unwrap();
+        // Helpers ran, never more than allowed, each counting its
+        // rendition's memory, and all were given back.
+        let smallest = 32 * 24 * side::RENDITION_BYTES_PER_PIXEL;
+        assert!(most.0 >= 1 && most.0 <= threads, "{most:?}");
+        assert!(most.1 >= smallest && most.1 <= memory, "{most:?}");
+        assert_eq!(*slots.now.lock().unwrap(), (0, 0));
+    }
+    // A failure in one rendition fails the job, with helpers or without.
+    let mut hurried = c.clone();
+    hurried.limits.image_time_ms = Some(0);
+    for slots in [&Alone as &dyn Slots, &Counted::new(8, u64::MAX)] {
+        let e = run(
+            &hurried,
+            &BTreeMap::new(),
+            &original,
+            &Request::default(),
+            slots,
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), "limit.time", "{e}");
+    }
+}
+
 #[test]
 fn test_runs_are_deterministic() {
     let bytes = jpeg(&photo(100, 80, 2));
     let c = small_config();
     let original = Original::new(&bytes, &c.limits).unwrap();
-    let a = run(&c, &BTreeMap::new(), &original, &Request::default()).unwrap();
-    let b = run(&c, &BTreeMap::new(), &original, &Request::default()).unwrap();
+    let a = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
+    let b = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
     assert_eq!(a, b);
 }
 
@@ -244,7 +330,7 @@ fn test_a_graphic_is_lossless_and_exact() {
     let mut c = Config::default();
     c.set("image.widths", "60, 120").unwrap();
     let original = Original::new(&bytes, &c.limits).unwrap();
-    let out = run(&c, &BTreeMap::new(), &original, &Request::default()).unwrap();
+    let out = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
     let formats: Vec<_> = out.renditions.iter().map(|r| (r.width, r.format)).collect();
     assert_eq!(
         formats,
@@ -279,7 +365,7 @@ fn test_alpha_turns_jpeg_into_png() {
     let mut c = Config::default();
     c.set("image.widths", "96").unwrap();
     let original = Original::new(&bytes, &c.limits).unwrap();
-    let out = run(&c, &BTreeMap::new(), &original, &Request::default()).unwrap();
+    let out = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
     let formats: Vec<_> = out.renditions.iter().map(|r| r.format).collect();
     assert_eq!(formats, [Format::Avif, Format::WebP, Format::Png]);
     for r in &out.renditions {
@@ -303,7 +389,7 @@ fn test_alpha_turns_jpeg_into_png() {
     )
     .unwrap();
     let original = Original::new(&bytes, &c.limits).unwrap();
-    let out = run(&c, &BTreeMap::new(), &original, &Request::default()).unwrap();
+    let out = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
     assert_eq!(out.renditions[2].format, Format::Jpeg);
 }
 
@@ -314,7 +400,7 @@ fn test_orientation_capture_time_and_crop() {
     c.set("image.widths", "60").unwrap();
     c.set("image.formats", "jpeg").unwrap();
     let original = Original::new(&bytes, &c.limits).unwrap();
-    let out = run(&c, &BTreeMap::new(), &original, &Request::default()).unwrap();
+    let out = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
     // Turned upright: 120 x 160.
     let m = out.manifest();
     assert_eq!((m.original.width, m.original.height), (120, 160));
@@ -331,7 +417,7 @@ fn test_orientation_capture_time_and_crop() {
         focal_point: Some((0.5, 0.0)),
         ..Request::default()
     };
-    let out = run(&c, &BTreeMap::new(), &original, &r).unwrap();
+    let out = run(&c, &BTreeMap::new(), &original, &r, &Alone).unwrap();
     assert_eq!(out.renditions.len(), 1);
     assert_eq!(
         (out.renditions[0].width, out.renditions[0].height),
@@ -339,7 +425,7 @@ fn test_orientation_capture_time_and_crop() {
     );
     // Policy off: no capture time.
     c.metadata.extract_capture_time = false;
-    let out = run(&c, &BTreeMap::new(), &original, &Request::default()).unwrap();
+    let out = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
     assert_eq!(out.manifest().original.capture_time, None);
 }
 
@@ -354,7 +440,7 @@ fn test_a_large_source_is_capped_at_the_master_edge() {
     let m = master(&original, &c).unwrap();
     assert_eq!((m.frame.width(), m.frame.height()), (150, 100));
     assert_eq!((m.source.width, m.source.height), (300, 200));
-    let out = run(&c, &BTreeMap::new(), &original, &Request::default()).unwrap();
+    let out = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
     let sizes: Vec<_> = out.renditions.iter().map(|r| (r.width, r.height)).collect();
     assert_eq!(sizes, [(100, 67), (300, 200)]);
 }
@@ -390,6 +476,7 @@ fn test_hostile_and_unsupported_inputs_are_refused() {
         &BTreeMap::new(),
         &original,
         &Request::default(),
+        &Alone,
     )
     .unwrap_err();
     assert_eq!(e.code(), "unsupported", "{e}");
@@ -402,13 +489,14 @@ fn test_hostile_and_unsupported_inputs_are_refused() {
             &BTreeMap::new(),
             &original,
             &Request::default(),
+            &Alone,
         );
     }
     // Over the job memory budget: refused before decoding.
     let mut c = Config::default();
     c.limits.job_memory = 1000;
     let original = Original::new(&bytes, &c.limits).unwrap();
-    let e = run(&c, &BTreeMap::new(), &original, &Request::default()).unwrap_err();
+    let e = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap_err();
     assert_eq!(e.code(), "refused.memory", "{e}");
 }
 
@@ -420,7 +508,7 @@ fn test_no_metadata_reaches_the_files() {
     let mut c = Config::default();
     c.set("image.widths", "48, 96").unwrap();
     let original = Original::new(&bytes, &c.limits).unwrap();
-    let out = run(&c, &BTreeMap::new(), &original, &Request::default()).unwrap();
+    let out = run(&c, &BTreeMap::new(), &original, &Request::default(), &Alone).unwrap();
     assert_eq!(out.renditions.len(), 6);
     for r in &out.renditions {
         let has = |needle: &[u8]| r.bytes.windows(needle.len()).any(|w| w == needle);

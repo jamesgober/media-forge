@@ -21,6 +21,9 @@ use crate::sniff::{Format, MediaKind};
 use crate::watermark::Watermark;
 
 mod render;
+mod side;
+
+pub(crate) use side::{Alone, Cores, Slots};
 
 pub(crate) use render::{Master, master};
 
@@ -213,6 +216,8 @@ impl ImageOutput {
 
 /// Run the default plan on `bytes`: every ladder width in AVIF, WebP and
 /// JPEG (graphics losslessly in WebP and PNG), deferred files included.
+/// The renditions are built side by side on every core, within
+/// `limits.job_memory`; the files are the same as one at a time.
 ///
 /// ```no_run
 /// let bytes = std::fs::read("photo.jpg")?;
@@ -229,7 +234,10 @@ pub fn process(bytes: &[u8]) -> Result<ImageOutput> {
         eager: true,
         ..Request::default()
     };
-    run(&config, &BTreeMap::new(), &original, &request)
+    // Nothing else runs in this call: every core, within the job's memory.
+    let own = crate::limits::estimate_image_memory(&original.probe, config.image.master_max_edge);
+    let cores = Cores::new(config.limits.job_memory.saturating_sub(own));
+    run(&config, &BTreeMap::new(), &original, &request, &cores)
 }
 
 /// One file in `format`, at the largest size within `image.max_width` x
@@ -300,6 +308,7 @@ pub(crate) fn run(
     marks: &BTreeMap<String, Watermark>,
     original: &Original,
     request: &Request,
+    slots: &dyn Slots,
 ) -> Result<ImageOutput> {
     let deadline = Deadline::after_ms(time_ms(&config.limits, original));
     let m = master(original, config)?;
@@ -307,44 +316,18 @@ pub(crate) fn run(
     let key = &original.key;
     let template = &config.image.path_template;
     let outputs = &plan.outputs;
-    // Anchors an eager output starts from are built first (a deferred
-    // anchor only for the quality it finds), then every other eager output
-    // in plan order.
-    let needed: Vec<bool> = (0..outputs.len())
-        .map(|i| outputs.iter().any(|p| !p.deferred && p.anchor() == Some(i)))
-        .collect();
-    let order: Vec<usize> = (0..outputs.len())
-        .filter(|&i| needed[i])
-        .chain((0..outputs.len()).filter(|&i| !needed[i] && !outputs[i].deferred))
-        .collect();
-    let mut starts = vec![render::Start::default(); outputs.len()];
-    let mut built: Vec<Option<Rendition>> = (0..outputs.len()).map(|_| None).collect();
-    // Outputs of one crop and size (one per format) are next to each other
-    // in that order; the resized frame is made once for them.
-    let mut last: Option<(crate::plan::Crop, u32, u32, crate::frame::Frame<u16>)> = None;
-    for i in order {
-        let p = &outputs[i];
-        let fresh =
-            !matches!(&last, Some((c, w, h, _)) if (*c, *w, *h) == (p.crop, p.width, p.height));
-        if fresh {
-            // The previous frame goes before the next is made, so only one
-            // is held at a time.
-            drop(last.take());
+    // Anchors first (a deferred anchor only for the quality it finds),
+    // then the outputs that start from them, side by side as far as the
+    // slots allow.
+    let built = side::build_all(
+        outputs,
+        slots,
+        |p| {
             deadline.check()?;
-            last = Some((p.crop, p.width, p.height, render::sized(&m, p)?));
-        }
-        let sized = last
-            .as_ref()
-            .map(|l| &l.3)
-            .ok_or_else(|| Error::invalid("image", "rendition frame"))?;
-        let start = p.anchor().map(|a| starts[a]).unwrap_or_default();
-        let (r, next) = finish_build(sized, p, key, config, marks, &deadline, start)?;
-        starts[i] = next;
-        if !p.deferred {
-            built[i] = Some(r);
-        }
-    }
-    drop(last);
+            render::sized(&m, p)
+        },
+        |p, sized, start| finish_build(sized, p, key, config, marks, &deadline, start),
+    )?;
     let mut renditions = Vec::new();
     let mut deferred = Vec::new();
     let mut entries = Vec::new();
@@ -582,7 +565,14 @@ pub fn bench_process(bytes: &[u8], config: &Config, eager: bool) -> Result<Image
         eager,
         ..Request::default()
     };
-    run(config, &BTreeMap::new(), &original, &request)
+    let own = crate::limits::estimate_image_memory(&original.probe, config.image.master_max_edge);
+    let memory = config.limits.job_memory.saturating_sub(own);
+    // `workers` threads in all (0: one per logical core).
+    let cores = match config.workers {
+        0 => Cores::new(memory),
+        n => Cores::with(n - 1, memory),
+    };
+    run(config, &BTreeMap::new(), &original, &request, &cores)
 }
 
 #[cfg(all(

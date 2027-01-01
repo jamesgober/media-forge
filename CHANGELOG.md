@@ -12,6 +12,13 @@
 ## [Unreleased]
 
 ### Changed
+- An image job builds its renditions side by side on workers nobody else
+  needs: through `Forge`, it borrows a free worker for one rendition at a
+  time while no job is waiting and the rendition's memory fits under
+  `limits.memory_total`, and gives it back after that rendition;
+  `image::process` uses every core within `limits.job_memory`. Encoders
+  stay single-threaded, and the files are the same however many workers a
+  job borrows.
 - `PIPELINE_VERSION` is 3, so every derived name changes once. A lossy
   file's quality search starts where the search of the smallest width of
   the same format and target ended (its anchor), instead of at a fixed

@@ -367,6 +367,40 @@ fn test_submit_queue_and_admission() {
 }
 
 #[test]
+fn test_a_running_job_borrows_only_free_workers() {
+    let mut c = config();
+    c.workers = 3;
+    c.limits.memory_total = 1000;
+    c.limits.job_memory = 1000;
+    let o = Original::new(&photo(64, 48, 6), &c.limits).unwrap();
+    let forge = Forge::new(c).unwrap();
+    let pool = Pool(Arc::clone(&forge.inner));
+    use crate::image::Slots;
+    let a = pool.borrow(400).unwrap();
+    let b = pool.borrow(400).unwrap();
+    // The memory would not fit; a smaller rendition does.
+    assert!(pool.borrow(400).is_none());
+    let third = pool.borrow(200).unwrap();
+    // Every worker is busy.
+    assert!(pool.borrow(0).is_none());
+    drop(third);
+    assert_eq!(lock(&forge.inner.queue).running, 2);
+    // A waiting job goes before a second slot for a running one.
+    let (reply, _rx) = mpsc::channel();
+    lock(&forge.inner.queue).waiting.push_back(Task {
+        job: forge.image(&o),
+        estimate: 0,
+        reply,
+    });
+    assert!(pool.borrow(0).is_none());
+    lock(&forge.inner.queue).waiting.clear();
+    assert!(pool.borrow(0).is_some());
+    drop((a, b));
+    let q = lock(&forge.inner.queue);
+    assert_eq!((q.running, q.memory), (0, 0));
+}
+
+#[test]
 fn test_memory_admission_runs_jobs_one_at_a_time() {
     let mut c = config();
     c.workers = 4;
