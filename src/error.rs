@@ -85,7 +85,7 @@ pub enum Error {
 }
 
 /// Every code `Error::code` can return.
-pub const CODES: [&str; 29] = [
+pub const CODES: [&str; 30] = [
     "busy",
     "config.invalid",
     "engine.failed",
@@ -109,6 +109,7 @@ pub const CODES: [&str; 29] = [
     "refused.type_mismatch",
     "store.bad_key",
     "store.conflict",
+    "store.exists",
     "store.integrity",
     "store.io",
     "store.not_found",
@@ -236,6 +237,12 @@ pub enum StoreFailure {
     Conflict {
         /// The name.
         key: String,
+    },
+    /// A file, folder or link is already at the name [`save`](crate::save)
+    /// was given, and was left as it is. Pick another name.
+    Exists {
+        /// The name.
+        name: String,
     },
     /// The key is not a valid key (wrong length or characters).
     BadKey,
@@ -370,6 +377,7 @@ impl StoreFailure {
             StoreFailure::Io { .. } => "store.io",
             StoreFailure::Integrity { .. } => "store.integrity",
             StoreFailure::Conflict { .. } => "store.conflict",
+            StoreFailure::Exists { .. } => "store.exists",
             StoreFailure::BadKey => "store.bad_key",
             StoreFailure::NotFound { .. } => "store.not_found",
         }
@@ -498,6 +506,10 @@ impl fmt::Display for StoreFailure {
                     "{key} already holds different bytes; names are never reused"
                 )
             }
+            StoreFailure::Exists { name } => write!(
+                f,
+                "{name} is already in that folder and was left as it is; pick another name"
+            ),
             StoreFailure::BadKey => f.write_str("not a valid key"),
             StoreFailure::NotFound { key } => write!(f, "nothing stored under {key}"),
         }
@@ -586,6 +598,7 @@ mod tests {
             }),
             Error::Store(StoreFailure::Integrity { key: "k".into() }),
             Error::Store(StoreFailure::Conflict { key: "k".into() }),
+            Error::Store(StoreFailure::Exists { name: "n".into() }),
             Error::Store(StoreFailure::BadKey),
             Error::Store(StoreFailure::NotFound { key: "k".into() }),
             Error::Config(vec!["x".into()]),

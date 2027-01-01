@@ -62,6 +62,8 @@ pub fn decode_with(data: &[u8], limits: &Limits, ffmpeg: &Ffmpeg) -> Result<Imag
     let channels = if item.alpha.is_some() { 4 } else { 3 };
     let canvas_bytes = decode_memory(item.width, item.height, channels);
     limits.check_memory(canvas_bytes)?;
+    // Every ffmpeg run of this picture is held to the same share.
+    let held = heic_limits(limits, item.width, item.height);
 
     let (ids, columns, size) = match (item.codec, item.tile_codec) {
         (ItemCodec::Hevc, _) => (vec![item.id], 1, (item.width, item.height)),
@@ -86,6 +88,7 @@ pub fn decode_with(data: &[u8], limits: &Limits, ffmpeg: &Ffmpeg) -> Result<Imag
         item.color.as_ref(),
         canvas_bytes,
         limits,
+        &held,
     )?;
     if ids.len() == 1 && (stream.width, stream.height) != size {
         return Err(Error::corrupt("heic: coded size differs from ispe"));
@@ -99,7 +102,15 @@ pub fn decode_with(data: &[u8], limits: &Limits, ffmpeg: &Ffmpeg) -> Result<Imag
     }
     let mut rgb = with_icc(canvas.finish()?, item.color.as_ref(), limits)?;
     if let Some(alpha_id) = item.alpha {
-        let alpha = decode_tiles(ffmpeg, &heif, &[alpha_id], None, canvas_bytes, limits)?;
+        let alpha = decode_tiles(
+            ffmpeg,
+            &heif,
+            &[alpha_id],
+            None,
+            canvas_bytes,
+            limits,
+            &held,
+        )?;
         rgb = attach_alpha(rgb, &alpha.picture(0)?)?;
     }
     Ok(Image {
@@ -168,10 +179,16 @@ impl Stream {
     }
 }
 
-/// What one ffmpeg run of a HEIC decode is held to: the job's memory
-/// budget, `job_memory`.
-fn heic_limits(limits: &Limits) -> crate::sys::ChildLimits {
-    crate::ffmpeg::picture_limits(limits.job_memory)
+/// What one ffmpeg run of a HEIC decode of a `width` x `height` picture is
+/// held to: what a picture that size can need, never more than the job's
+/// memory budget, `job_memory` (the share a queue counts for the job).
+fn heic_limits(limits: &Limits, width: u32, height: u32) -> crate::sys::ChildLimits {
+    crate::ffmpeg::picture_limits(crate::limits::heic_run_memory(
+        width,
+        height,
+        crate::ffmpeg::decode_threads(),
+        limits.job_memory,
+    ))
 }
 
 /// The ffmpeg pixel format for raw planar output of this shape.
@@ -202,6 +219,7 @@ fn decode_tiles(
     color: Option<&ColorInfo>,
     canvas_bytes: u64,
     limits: &Limits,
+    held: &crate::sys::ChildLimits,
 ) -> Result<Stream> {
     let mut annex_b = Vec::new();
     let mut shape: Option<(u32, u32, u8, u8)> = None;
@@ -316,10 +334,7 @@ fn decode_tiles(
         .saturating_mul(u64::from(height))
         .saturating_mul(ids.len() as u64);
     let timeout = Duration::from_millis(limits.image_time_ms_for(pixels));
-    // The run is held to the job's memory budget, as the decode in this
-    // process is.
-    let held = heic_limits(limits);
-    let raw = ffmpeg.run_held(&args, &annex_b, expected, timeout, &held)?;
+    let raw = ffmpeg.run_held(&args, &annex_b, expected, timeout, held)?;
     if raw.len() != expected {
         return Err(Error::corrupt(
             "heic: the HEVC data decoded to fewer pictures than tiles",
@@ -330,7 +345,7 @@ fn decode_tiles(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::codec::Pixels;
     use crate::codec::hevc::tests::to_items;
@@ -366,6 +381,11 @@ mod tests {
         make_box(b"hvcC", cfg)
     }
 
+    /// A 64 x 64 HEIC picture of one 8-bit tile.
+    pub(crate) fn sample() -> Vec<u8> {
+        single(TILES8, 8)
+    }
+
     fn single(stream: &[u8], depth: u8) -> Vec<u8> {
         let (cfg, pics) = to_items(stream, 1, depth);
         let items = vec![ItemSpec {
@@ -392,17 +412,28 @@ mod tests {
         sum / f64::from(w * h * 3)
     }
 
-    /// Every ffmpeg run of a HEIC decode is held to the job's memory
-    /// budget: watched at the budget, with the system limit above it.
+    /// Every ffmpeg run of a HEIC decode is held to what a picture that
+    /// size can need and never to more than the job's memory budget:
+    /// watched at that, with the system limit above it.
     #[test]
-    fn test_heic_runs_are_held_to_the_job_memory() {
+    fn test_heic_runs_are_held_to_the_picture_and_the_job_memory() {
         let limits = Limits {
-            job_memory: 300 << 20,
+            job_memory: 2 << 30,
             ..Limits::default()
         };
-        let held = heic_limits(&limits);
-        assert_eq!(held.watch_memory, Some(300 << 20));
-        assert!(held.memory.is_some_and(|m| m > 300 << 20), "{held:?}");
+        let small = heic_limits(&limits, 64, 64);
+        let want = crate::limits::heic_run_memory(
+            64,
+            64,
+            crate::ffmpeg::decode_threads(),
+            limits.job_memory,
+        );
+        assert_eq!(small.watch_memory, Some(want));
+        assert!(want > 256 << 20 && want < 300 << 20, "{want}");
+        assert!(small.memory.is_some_and(|m| m > want), "{small:?}");
+        let large = heic_limits(&limits, 10_000, 10_000);
+        assert_eq!(large.watch_memory, Some(2 << 30));
+        assert!(large.memory.is_some_and(|m| m > 2 << 30), "{large:?}");
     }
 
     /// A HEIC decode whose ffmpeg needs more than the job's memory budget
