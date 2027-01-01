@@ -1251,6 +1251,11 @@ impl Drop for Lock {
 /// name with data in it is not the library's, and the job is refused.
 fn lock(out: &Path, input: &Input) -> Result<Lock> {
     let path = out.join(LOCK);
+    let not_plain = || {
+        refused(format!(
+            "{LOCK} there is not a plain file, so it is not this library's lock file; move it out of the way"
+        ))
+    };
     for _ in 0..64 {
         // A new file, or the one there opened as it is, never through a
         // link. Write access only because a lock on some network file
@@ -1259,9 +1264,7 @@ fn lock(out: &Path, input: &Input) -> Result<Lock> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 match sys::open_plain(&path, true) {
                     Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                        return Err(refused(format!(
-                            "{LOCK} there is not a plain file, so it is not this library's lock file; move it out of the way"
-                        )));
+                        return Err(not_plain());
                     }
                     r => r,
                 }
@@ -1276,8 +1279,12 @@ fn lock(out: &Path, input: &Input) -> Result<Lock> {
                 std::fs::create_dir_all(out).map_err(|e| io("create output folder", &e))?;
                 continue;
             }
-            // Windows: the file is being removed by the job before.
+            // Windows: the file is being removed by the job before, or a
+            // folder or junction is at the name, which is not ours.
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+                    return Err(not_plain());
+                }
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
