@@ -33,11 +33,13 @@ pub(crate) const NEW: &str = ".mf-new-";
 /// another program makes at that name in between is replaced.
 ///
 /// ```no_run
+/// # #[cfg(feature = "hash")] {
 /// let bytes = std::fs::read("photo.jpg")?;
 /// let out = media_forge::image::process(&bytes)?;
 /// for r in &out.renditions {
 ///     media_forge::save("renditions", r.file_name(), &r.bytes)?;
 /// }
+/// # }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn save(dir: impl AsRef<Path>, name: &str, bytes: &[u8]) -> Result<PathBuf> {
