@@ -388,6 +388,48 @@ fn test_memory_admission_runs_jobs_one_at_a_time() {
     }
 }
 
+/// A HEIC job counts what its ffmpeg run is held to beside its own estimate,
+/// so HEIC jobs that would pass `memory_total` together run one at a time.
+#[cfg(feature = "heic")]
+#[test]
+fn test_heic_jobs_count_their_ffmpeg_run() {
+    if let Err(e) = crate::ffmpeg::Ffmpeg::find(None) {
+        assert!(
+            std::env::var_os("MEDIA_FORGE_REQUIRE_FFMPEG").is_none(),
+            "ffmpeg required: {e}"
+        );
+        return;
+    }
+    let mut c = config();
+    c.workers = 4;
+    c.limits.job_memory = 400 << 20;
+    let o = Original::new(&crate::codec::heic::tests::sample(), &c.limits).unwrap();
+    let p = o.probe();
+    let own = estimate_image_memory(p, c.image.master_max_edge);
+    let run = crate::limits::heic_run_memory(
+        p.width,
+        p.height,
+        crate::ffmpeg::decode_threads(),
+        c.limits.job_memory,
+    );
+    assert!(run > own, "the run's share is the larger part here");
+    // Room for one HEIC job with its run, not for two.
+    c.limits.memory_total = (own + run) * 7 / 4;
+    assert!(c.limits.memory_total >= c.limits.job_memory);
+    let forge = Forge::new(c).unwrap();
+    let tickets: Vec<_> = (0..3)
+        .map(|_| forge.submit(forge.image(&o).preset("card")).unwrap())
+        .collect();
+    {
+        let q = lock(&forge.inner.queue);
+        assert!(q.running <= 1, "{} HEIC jobs at once", q.running);
+        assert!(q.running == 0 || q.memory == own + run, "{}", q.memory);
+    }
+    for t in tickets {
+        assert!(t.wait().is_ok());
+    }
+}
+
 /// A video or audio job holds `ffmpeg_memory` and 256 MiB of the memory
 /// budget: a second one that does not fit is `busy`, and image jobs wait.
 #[test]
