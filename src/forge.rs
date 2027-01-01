@@ -167,6 +167,19 @@ struct Queue {
     /// Video and audio jobs running, each holding a share of `memory`.
     media: usize,
     memory: u64,
+    /// The most workers and memory in use at once (tests only).
+    #[cfg(test)]
+    most: (usize, u64),
+}
+
+impl Queue {
+    /// Keep the high-water mark the tests read.
+    fn note(&mut self) {
+        #[cfg(test)]
+        {
+            self.most = (self.most.0.max(self.running), self.most.1.max(self.memory));
+        }
+    }
 }
 
 struct Task {
@@ -516,8 +529,11 @@ impl Forge {
     pub fn submit(&self, job: ImageJob) -> Result<Ticket> {
         let inner = &self.inner;
         let p = job.original.probe();
-        let estimate = estimate_image_memory(p, inner.config.image.master_max_edge);
-        inner.config.limits.check_memory(estimate)?;
+        inner
+            .config
+            .limits
+            .check_memory(estimate_image_memory(p, inner.config.image.master_max_edge))?;
+        let estimate = job_estimate(p, &inner.config);
         let (reply, rx) = mpsc::channel();
         let mut q = lock(&inner.queue);
         if q.waiting.len() >= inner.config.limits.queue_jobs as usize {
@@ -535,14 +551,21 @@ impl Forge {
         Ok(Ticket { rx })
     }
 
-    fn run(&self, original: &Original, request: &Request) -> Result<ImageOutput> {
+    fn run(&self, original: &Original, request: &Request, queued: bool) -> Result<ImageOutput> {
         let inner = &self.inner;
         let out = image::run(
             &inner.config,
             &inner.marks,
             original,
             request,
-            &Pool(Arc::clone(inner)),
+            &Pool {
+                inner: Arc::clone(inner),
+                own: if queued {
+                    0
+                } else {
+                    job_estimate(original.probe(), &inner.config)
+                },
+            },
         )?;
         if let Some(store) = &inner.store {
             self.keep_original(original)?;
@@ -762,6 +785,28 @@ fn lock(q: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
     q.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What an image job counts against `limits.memory_total`: its own
+/// estimate and, for HEIC, its ffmpeg run.
+fn job_estimate(p: &Probe, config: &Config) -> u64 {
+    estimate_image_memory(p, config.image.master_max_edge)
+        .saturating_add(heic_share(p, &config.limits))
+}
+
+/// What a HEIC job's ffmpeg run may take beside the job's own estimate: the
+/// memory the run is held to. Other images decode in this process.
+fn heic_share(p: &Probe, limits: &crate::limits::Limits) -> u64 {
+    if cfg!(feature = "heic") && p.format == Format::Heic {
+        crate::limits::heic_run_memory(
+            p.width,
+            p.height,
+            crate::ffmpeg::decode_threads(),
+            limits.job_memory,
+        )
+    } else {
+        0
+    }
+}
+
 /// A video or audio job's share of `limits.memory_total`: what one of its
 /// ffmpeg runs may use, and room for the job itself.
 fn media_share(limits: &crate::limits::Limits) -> u64 {
@@ -790,6 +835,7 @@ impl MediaShare {
         }
         q.media += 1;
         q.memory = q.memory.saturating_add(share);
+        q.note();
         Ok(Self {
             inner: Arc::clone(inner),
             share,
@@ -822,6 +868,7 @@ fn dispatch(inner: &Arc<Inner>, q: &mut Queue) {
         };
         q.running += 1;
         q.memory = q.memory.saturating_add(task.estimate);
+        q.note();
         let (job, reply, estimate) = (task.job, task.reply, task.estimate);
         let shared = Arc::clone(inner);
         let spawned = std::thread::Builder::new()
@@ -833,7 +880,7 @@ fn dispatch(inner: &Arc<Inner>, q: &mut Queue) {
                     inner: shared,
                     estimate,
                 };
-                let _ = reply.send(job.run());
+                let _ = reply.send(job.run_counted(true));
             });
         if spawned.is_err() {
             // The job and its reply are gone with the closure; the ticket
@@ -849,20 +896,27 @@ fn dispatch(inner: &Arc<Inner>, q: &mut Queue) {
 /// a slot only while a worker is free, no job is waiting for one (a
 /// waiting job goes first), and the rendition's memory fits beside the
 /// running jobs under `limits.memory_total`.
-struct Pool(Arc<Inner>);
+struct Pool {
+    inner: Arc<Inner>,
+    /// The job's own estimate when it runs on the caller's thread, outside
+    /// the queue's count (0 for a queued job, which the queue counts).
+    own: u64,
+}
 
 impl image::Slots for Pool {
     fn borrow(&self, memory: u64) -> Option<Box<dyn Send + '_>> {
-        let inner = &self.0;
+        let inner = &self.inner;
         let mut q = lock(&inner.queue);
         if !q.waiting.is_empty()
             || q.running >= inner.workers
-            || q.memory.saturating_add(memory) > inner.config.limits.memory_total
+            || q.memory.saturating_add(self.own).saturating_add(memory)
+                > inner.config.limits.memory_total
         {
             return None;
         }
         q.running += 1;
         q.memory = q.memory.saturating_add(memory);
+        q.note();
         Some(Box::new(Slot {
             inner: Arc::clone(inner),
             estimate: memory,
@@ -1005,10 +1059,16 @@ impl ImageJob {
 
     /// Run on the calling thread.
     pub fn run(self) -> Result<ImageOutput> {
+        self.run_counted(false)
+    }
+
+    /// Run on the calling thread; `queued` when the queue already counts
+    /// this job's memory (a worker started it).
+    fn run_counted(self, queued: bool) -> Result<ImageOutput> {
         let f = &self.forge;
         f.observe(|o| o.job_started(JobKind::Image));
         let started = (std::time::Instant::now(), crate::limits::cpu_spent_ns());
-        let out = f.run(&self.original, &self.request);
+        let out = f.run(&self.original, &self.request, queued);
         f.finished(
             JobKind::Image,
             started,

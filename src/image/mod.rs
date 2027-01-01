@@ -23,6 +23,8 @@ use crate::watermark::Watermark;
 mod render;
 mod side;
 
+#[cfg(test)]
+pub(crate) use side::RENDITION_BYTES_PER_PIXEL;
 pub(crate) use side::{Alone, Cores, Slots};
 
 pub(crate) use render::{Master, master};

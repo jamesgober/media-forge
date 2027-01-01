@@ -374,7 +374,10 @@ fn test_a_running_job_borrows_only_free_workers() {
     c.limits.job_memory = 1000;
     let o = Original::new(&photo(64, 48, 6), &c.limits).unwrap();
     let forge = Forge::new(c).unwrap();
-    let pool = Pool(Arc::clone(&forge.inner));
+    let pool = Pool {
+        inner: Arc::clone(&forge.inner),
+        own: 0,
+    };
     use crate::image::Slots;
     let a = pool.borrow(400).unwrap();
     let b = pool.borrow(400).unwrap();
@@ -398,6 +401,50 @@ fn test_a_running_job_borrows_only_free_workers() {
     drop((a, b));
     let q = lock(&forge.inner.queue);
     assert_eq!((q.running, q.memory), (0, 0));
+}
+
+/// With memory for one job and nothing more, a job borrows no worker,
+/// queued or on the caller's thread; with room for one more rendition it
+/// borrows, never past `memory_total`, and the files are the same. HEIC
+/// counts its ffmpeg run as its own, though the run ends before the first
+/// rendition starts.
+#[test]
+fn test_a_job_borrows_only_the_memory_left() {
+    let mut originals = vec![photo(240, 180, 6)];
+    #[cfg(feature = "heic")]
+    if crate::ffmpeg::Ffmpeg::find(None).is_ok() {
+        originals.push(crate::codec::heic::tests::sample());
+    }
+    for bytes in originals {
+        let mut c = config();
+        c.workers = 4;
+        c.set("image.widths", "48, 64, 96, 128").unwrap();
+        c.limits.job_memory = 4 << 30;
+        let o = Original::new(&bytes, &c.limits).unwrap();
+        let estimate = job_estimate(o.probe(), &c);
+        let largest = 128 * 128 * crate::image::RENDITION_BYTES_PER_PIXEL;
+        let mut outputs = Vec::new();
+        for (room, helpers) in [(0, false), (largest, true)] {
+            let mut c = c.clone();
+            c.limits.memory_total = estimate + room;
+            c.limits.job_memory = c.limits.memory_total;
+            let forge = Forge::new(c).unwrap();
+            let queued = forge.submit(forge.image(&o)).unwrap().wait().unwrap();
+            let most = lock(&forge.inner.queue).most;
+            assert_eq!(most.0 > 1, helpers, "{most:?}");
+            assert!(most.1 <= estimate + room, "{most:?}");
+            // On the caller's thread the job is not in the queue's count;
+            // its helpers count it all the same.
+            lock(&forge.inner.queue).most = (0, 0);
+            let here = forge.image(&o).run().unwrap();
+            let most = lock(&forge.inner.queue).most;
+            assert_eq!(most.0 > 0, helpers, "{most:?}");
+            assert!(most.1 + estimate <= estimate + room, "{most:?}");
+            assert_eq!(here, queued);
+            outputs.push(here);
+        }
+        assert_eq!(outputs[0], outputs[1]);
+    }
 }
 
 #[test]
