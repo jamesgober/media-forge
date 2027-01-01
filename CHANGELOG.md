@@ -167,6 +167,12 @@
   seconds (Windows error 10055).
 
 ### Added
+- `save(dir, name, bytes)` writes a result the library returns as bytes
+  (image renditions, encoded frames) to disk: a new file in `dir`,
+  written whole under a hidden name, synced, and only then given `name`
+  with a rename that never replaces. A file, folder or link of that name
+  is left as it is and the call fails as `invalid_argument`; nothing is
+  written through a link. The examples use it.
 - `limits.ffmpeg_memory` (default 6 GiB): the memory one ffmpeg run of a
   video or audio job may use. A run past it is stopped and the job
   refused with `refused.memory`. A running video or audio job holds it,
