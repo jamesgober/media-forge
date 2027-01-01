@@ -36,13 +36,16 @@ jobs:
           ffmpeg -hide_banner -version | head -n 1; nasm -v
       - name: Pictures
         run: |
+          # The same pictures every run: every colour given (gradients picks
+          # unset ones at random, whatever its seed), one thread, and no
+          # SIMD, so neither threads nor the processor change a byte.
           mkdir pics
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "mandelbrot=s=4032x3024:maxiter=2000,noise=alls=4:allf=t" -frames:v 1 -q:v 3 -y pics/m12.jpg
-          ffmpeg -hide_banner -loglevel error -f lavfi -i "gradients=s=6000x4000:c0=0x6080a0:c1=0xd0a070:c2=0x305020:n=5:seed=1,noise=alls=6:allf=t,gblur=sigma=0.8" -frames:v 1 -q:v 3 -y pics/p24.jpg
+          ffmpeg -hide_banner -loglevel error -cpuflags 0 -threads 1 -filter_threads 1 -f lavfi -i "mandelbrot=s=4032x3024:maxiter=2000,noise=alls=4:allf=t" -frames:v 1 -q:v 3 -y pics/m12.jpg
+          ffmpeg -hide_banner -loglevel error -cpuflags 0 -threads 1 -filter_threads 1 -f lavfi -i "gradients=s=6000x4000:c0=0x6080a0:c1=0xd0a070:c2=0x305020:c3=0x8a6a50:c4=0x4a7090:n=5:seed=1,noise=alls=6:allf=t,gblur=sigma=0.8" -frames:v 1 -q:v 3 -y pics/p24.jpg
           # Closer to a photo: a smooth picture and a textured copy of it
           # (blurred noise), merged by a region mask, a little grain on top.
           mk() {
-            ffmpeg -hide_banner -loglevel error -f lavfi -i "nullsrc=s=4032x3024,format=gbrp,geq=r='$2':g='$3':b='$4',split=2[a][t];[t]noise=alls=100:allf=u,gblur=sigma=$6,eq=contrast=$7,noise=alls=40:allf=u,gblur=sigma=0.6[bt];nullsrc=s=4032x3024,format=gray,geq=lum='$5',gblur=sigma=3,format=gbrp[m];[a][bt][m]maskedmerge,noise=alls=2:allf=t,gblur=sigma=0.5,format=yuv420p" -frames:v 1 -q:v 2 -y pics/$1.jpg
+            ffmpeg -hide_banner -loglevel error -cpuflags 0 -threads 1 -filter_threads 1 -f lavfi -i "nullsrc=s=4032x3024,format=gbrp,geq=r='$2':g='$3':b='$4',split=2[a][t];[t]noise=alls=100:allf=u,gblur=sigma=$6,eq=contrast=$7,noise=alls=40:allf=u,gblur=sigma=0.6[bt];nullsrc=s=4032x3024,format=gray,geq=lum='$5',gblur=sigma=3,format=gbrp[m];[a][bt][m]maskedmerge,noise=alls=2:allf=t,gblur=sigma=0.5,format=yuv420p" -frames:v 1 -q:v 2 -y pics/$1.jpg
           }
           SEA='gt(Y,H*0.55)'
           mk sky "if($SEA,25+20*Y/H,95+70*Y/H+30*sin(X/410+2*sin(Y/260))*cos(Y/330+X/1200))" "if($SEA,70+30*Y/H,140+55*Y/H+30*sin(X/410+2*sin(Y/260))*cos(Y/330+X/1200))" "if($SEA,110+20*Y/H,215+25*Y/H+20*sin(X/410+2*sin(Y/260))*cos(Y/330+X/1200))" "if($SEA,255,0)" 1.4 2.5
