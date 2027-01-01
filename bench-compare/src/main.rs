@@ -2047,10 +2047,14 @@ const GROWTH_LIMIT: f64 = 1.10;
 /// its recorded baseline.
 fn memory(files: &[PathBuf], formats: Option<&str>, baseline: &Baseline) -> bool {
     let mut config = untimed();
-    // Worker threads for a job (perf runs): 1 builds one rendition at a time.
-    if let Ok(n) = std::env::var("MF_WORKERS") {
-        config.workers = n.parse().expect("MF_WORKERS");
+    // Threads for a job's renditions: BENCH_WORKERS, else one per core.
+    if let Ok(n) = std::env::var("BENCH_WORKERS") {
+        config.workers = n.parse().expect("BENCH_WORKERS");
     }
+    let threads = match config.workers {
+        0 => std::thread::available_parallelism().map_or(1, usize::from),
+        n => n,
+    };
     if let Ok(w) = std::env::var("BENCH_WIDTHS") {
         config.set("image.widths", &w).expect("widths");
         let top = config.image.widths.iter().copied().max().unwrap_or(1);
@@ -2104,13 +2108,13 @@ fn memory(files: &[PathBuf], formats: Option<&str>, baseline: &Baseline) -> bool
         let peak = (heap::peak() - base) as u64;
         peaks.push(peak);
         ratios.push(peak as f64 / decoded as f64);
-        let largest = out
+        let mut pixels: Vec<u64> = out
             .renditions
             .iter()
             .map(|r| u64::from(r.width) * u64::from(r.height))
-            .max()
-            .unwrap_or(0);
-        let share = peak as f64 / bound(decoded, largest) as f64;
+            .collect();
+        pixels.sort_unstable_by(|a, b| b.cmp(a));
+        let share = peak as f64 / bound(decoded, &pixels, threads) as f64;
         shares.push(share);
         if std::env::var_os("BENCH_VERBOSE").is_some() {
             eprintln!(
@@ -2142,7 +2146,7 @@ fn memory(files: &[PathBuf], formats: Option<&str>, baseline: &Baseline) -> bool
     let n = ratios.len() as f64;
     let mb = |b: u64| b as f64 / 1_048_576.0;
     println!(
-        "## Peak heap per whole job, {} files, default ladder, nothing deferred, one at a time\n",
+        "## Peak heap per whole job, {} files, default ladder, nothing deferred, one job at a time, {threads} threads for its renditions\n",
         files.len()
     );
     println!("| measure | mean | highest |");
@@ -2269,9 +2273,14 @@ fn untimed() -> Config {
 
 /// The peak-memory bound for one image job (plan section 12.1): 3.5 times
 /// the 8-bit decoded input, plus 56 bytes per pixel of the largest
-/// rendition, which is encoded and scored while the master is held.
-fn bound(decoded: u64, largest_rendition_pixels: u64) -> u64 {
-    decoded * 7 / 2 + largest_rendition_pixels * 56
+/// rendition, which is encoded and scored while the master is held; with
+/// helpers, what they may hold beside it: 72 bytes a pixel (the library's
+/// count for a rendition) for the next largest renditions, one a helper.
+/// `pixels` is largest first.
+fn bound(decoded: u64, pixels: &[u64], threads: usize) -> u64 {
+    let largest = pixels.first().copied().unwrap_or(0);
+    let helpers: u64 = pixels.iter().skip(1).take(threads.saturating_sub(1)).sum();
+    decoded * 7 / 2 + largest * 56 + helpers * 72
 }
 
 /// The table of renditions below their quality target.

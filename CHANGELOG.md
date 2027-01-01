@@ -18,7 +18,8 @@
   `limits.memory_total`, and gives it back after that rendition;
   `image::process` uses every core within `limits.job_memory`. Encoders
   stay single-threaded, and the files are the same however many workers a
-  job borrows.
+  job borrows. The job's time limit is one budget of CPU time for all its
+  threads, and the CPU time the observer reports includes them.
 - `PIPELINE_VERSION` is 3, so every derived name changes once. A lossy
   file's quality search starts where the search of the smallest width of
   the same format and target ended (its anchor), instead of at a fixed

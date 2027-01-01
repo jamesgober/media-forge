@@ -78,7 +78,10 @@ Other modes, for tuning and for the decisions in `dev/PLAN.md`:
   quality-search probes per output, one job at a time (default 51 files).
   It exits with status 1 if any job breaks the bound in plan section 12.1:
   3.5 times the 8-bit decoded input (3 bytes a pixel, 4 with alpha) plus
-  56 bytes per pixel of the largest rendition. `--record-baseline <file>`
+  56 bytes per pixel of the largest rendition, and 72 bytes a pixel for
+  each further rendition its helpers may build at once. A job builds its
+  renditions on one thread per core; `BENCH_WORKERS=<n>` sets the threads
+  (1: one rendition at a time). `--record-baseline <file>`
   writes each job's peak, keyed by a hash of the photo's bytes and the
   settings; `--baseline <file>` also exits with status 1 if any job's
   peak is more than 10% over its recorded one.
