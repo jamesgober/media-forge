@@ -326,7 +326,12 @@ pub(crate) fn run(
             deadline.check()?;
             render::sized(&m, p)
         },
-        |p, sized, start| finish_build(sized, p, key, config, marks, &deadline, start),
+        |p, sized, start| {
+            let built = finish_build(sized, p, key, config, marks, &deadline, start);
+            // All of this rendition's CPU time into the job's one budget.
+            deadline.settle();
+            built
+        },
     )?;
     let mut renditions = Vec::new();
     let mut deferred = Vec::new();

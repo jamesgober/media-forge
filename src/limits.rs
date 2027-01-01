@@ -5,6 +5,8 @@
 //! be changed through [`crate::Config`].
 
 use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::error::{Error, Refusal, Result};
@@ -13,7 +15,13 @@ thread_local! {
     /// CPU time spent elsewhere on this thread's work, in nanoseconds: the
     /// engine threads it waited for and the processes it started.
     static CHARGED: Cell<u64> = const { Cell::new(0) };
+    /// The job whose CPU time this thread last reported, and the thread's
+    /// CPU reading then.
+    static REPORTED: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
+
+/// Job numbers for [`Deadline`]: never 0, never reused.
+static JOBS: AtomicU64 = AtomicU64::new(1);
 
 /// The CPU time the calling thread's work has used so far, in nanoseconds:
 /// its own, plus what was charged to it. `None` where the platform cannot
@@ -32,45 +40,90 @@ pub(crate) fn charge_cpu_ns(ns: u64) {
 /// the backstop for a job starved of CPU by others.
 pub(crate) const IMAGE_WALL_FACTOR: u64 = 4;
 
-/// An image job's time limit, counted from the start of the job on the
-/// thread that runs it: the CPU time the job uses (its thread, the engine
-/// threads it starts and the processes it starts), with a wall-time
-/// backstop at `IMAGE_WALL_FACTOR` times the limit. Where the platform
-/// cannot read a thread's CPU time, wall time at the limit itself. Work
-/// checks it between steps: a step already running (one decode, one
-/// encode) is not interrupted, so a job can overrun by one step. Isolated
-/// decoders are stopped by their own limits.
+/// An image job's time limit: one budget of CPU time for the whole job,
+/// counted from its start. Every thread that works for the job (its own,
+/// the helpers that build its renditions, the engine threads and processes
+/// they start) adds its CPU time to the job's total when it checks, and
+/// each check compares the total with the limit; a wall-time backstop at
+/// `IMAGE_WALL_FACTOR` times the limit stops a job starved of CPU. Where
+/// the platform cannot read a thread's CPU time, wall time at the limit
+/// itself. Work checks between steps: a step already running (one decode,
+/// one encode) is not interrupted, so a job can overrun by one step on each
+/// of its threads. Isolated decoders are stopped by their own limits.
 #[cfg_attr(not(feature = "hash"), allow(dead_code))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Deadline {
     start: Instant,
-    cpu_start: Option<u64>,
-    thread: std::thread::ThreadId,
     limit_ms: u64,
+    /// This job's number, for the threads' last reports.
+    job: u64,
+    /// The job's CPU time so far in nanoseconds, as its threads reported
+    /// it; `None` without a CPU clock.
+    spent: Option<Arc<AtomicU64>>,
 }
 
 #[cfg_attr(not(feature = "hash"), allow(dead_code))]
 impl Deadline {
-    /// `limit_ms` of CPU time from now, on the calling thread.
+    /// `limit_ms` of CPU time from now, counted on the calling thread
+    /// from now and on any other from its first check.
     pub(crate) fn after_ms(limit_ms: u64) -> Self {
+        let job = JOBS.fetch_add(1, Ordering::Relaxed);
+        let spent = cpu_spent_ns().map(|now| {
+            REPORTED.with(|r| r.set((job, now)));
+            Arc::new(AtomicU64::new(0))
+        });
         Self {
             start: Instant::now(),
-            cpu_start: cpu_spent_ns(),
-            thread: std::thread::current().id(),
             limit_ms,
+            job,
+            spent,
         }
     }
 
-    /// `Timeout` once the job has used its CPU time, or once its wall time
-    /// passes the backstop (the error then names the backstop). Checked on
-    /// another thread than the one that made it, or without a CPU clock,
-    /// the limit is wall time.
+    /// Add the calling thread's CPU time since its last report to the
+    /// job's total, and return the total. A thread's first report for this
+    /// job only starts its count, so a helper checks before its first step.
+    fn report(&self) -> Option<u64> {
+        let spent = self.spent.as_ref()?;
+        let now = cpu_spent_ns()?;
+        let delta = REPORTED.with(|r| {
+            let (job, last) = r.get();
+            r.set((self.job, now));
+            if job == self.job {
+                now.saturating_sub(last)
+            } else {
+                0
+            }
+        });
+        Some(
+            spent
+                .fetch_add(delta, Ordering::Relaxed)
+                .saturating_add(delta),
+        )
+    }
+
+    /// Report the calling thread's CPU time without checking: a helper
+    /// does when its rendition is done, so the job's total has it all.
+    pub(crate) fn settle(&self) {
+        let _ = self.report();
+    }
+
+    /// The job's CPU time reported so far, in milliseconds.
+    #[cfg(test)]
+    pub(crate) fn spent_ms(&self) -> Option<u64> {
+        self.spent
+            .as_ref()
+            .map(|s| s.load(Ordering::Relaxed) / 1_000_000)
+    }
+
+    /// `Timeout` once the job's threads together have used its CPU time,
+    /// or once its wall time passes the backstop (the error then names the
+    /// backstop). Without a CPU clock the limit is wall time.
     pub(crate) fn check(&self) -> Result<()> {
         let wall_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let here = std::thread::current().id() == self.thread;
-        match (self.cpu_start, cpu_spent_ns()) {
-            (Some(from), Some(now)) if here => {
-                if now.saturating_sub(from) / 1_000_000 >= self.limit_ms {
+        match self.report() {
+            Some(total) => {
+                if total / 1_000_000 >= self.limit_ms {
                     return Err(Error::Timeout {
                         limit_ms: self.limit_ms,
                     });
@@ -80,12 +133,12 @@ impl Deadline {
                     return Err(Error::Timeout { limit_ms: backstop });
                 }
             }
-            _ if wall_ms >= self.limit_ms => {
+            None if wall_ms >= self.limit_ms => {
                 return Err(Error::Timeout {
                     limit_ms: self.limit_ms,
                 });
             }
-            _ => {}
+            None => {}
         }
         Ok(())
     }
@@ -539,14 +592,65 @@ pub(crate) mod tests {
         assert!(e.to_string().contains("400 ms"), "{e}");
     }
 
-    /// Checked on another thread than its job's, the limit is wall time:
-    /// that thread's CPU says nothing about the job.
+    /// A job's threads share one budget: CPU time used on another thread
+    /// for the job counts toward it as much as the job's own.
     #[test]
-    fn test_a_deadline_checked_elsewhere_counts_wall_time() {
-        let d = Deadline::after_ms(50);
-        std::thread::sleep(Duration::from_millis(80));
-        let other = std::thread::spawn(move || d.check().is_err());
-        assert!(other.join().unwrap());
+    fn test_a_jobs_threads_share_one_budget() {
+        let d = Deadline::after_ms(300);
+        if d.spent_ms().is_none() {
+            return;
+        }
+        let helper = |d: Deadline| {
+            std::thread::spawn(move || {
+                assert!(d.check().is_ok());
+                spin(200);
+                d.check().is_ok()
+            })
+            .join()
+            .unwrap()
+        };
+        // 200 ms on one helper is within the limit; 200 more on a second
+        // is not, though neither thread alone used 300.
+        assert!(helper(d.clone()));
+        assert!(!helper(d.clone()));
+        assert_eq!(d.check().unwrap_err().code(), "limit.time");
+    }
+
+    /// Working side by side, a job stops at the same total as alone: its
+    /// limit, plus at most one step on each thread (a step as the thread's
+    /// CPU clock reads it: Windows counts in ticks of about 16 ms). With a
+    /// limit per thread, four threads would use about four times as much.
+    #[test]
+    fn test_helpers_stop_at_the_same_total() {
+        const LIMIT: u64 = 200;
+        const STEP: u64 = 20;
+        const TICK: u64 = 16;
+        let total = |threads: u64| {
+            let d = Deadline::after_ms(LIMIT);
+            d.spent_ms()?;
+            let work = |d: Deadline| {
+                while d.check().is_ok() {
+                    spin(STEP);
+                }
+            };
+            std::thread::scope(|s| {
+                for _ in 1..threads {
+                    let d = d.clone();
+                    s.spawn(move || work(d));
+                }
+                work(d.clone());
+            });
+            d.spent_ms()
+        };
+        let Some(alone) = total(1) else {
+            return;
+        };
+        let side_by_side = total(4).unwrap();
+        assert!((LIMIT..=LIMIT + STEP + TICK).contains(&alone), "{alone} ms");
+        assert!(
+            (LIMIT..=LIMIT + 4 * (STEP + TICK)).contains(&side_by_side),
+            "alone {alone} ms, four threads {side_by_side} ms"
+        );
     }
 
     /// CPU charged from elsewhere (an engine thread, a child) counts.
