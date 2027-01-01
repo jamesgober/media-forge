@@ -1,13 +1,18 @@
 //! Probe counts, sizes and time per rendition for the default plan, every
 //! file built now. For before and after comparisons of the quality search.
-//! Arguments: a picture, then formats (jpeg,webp,avif; all by default).
+//! Arguments: a picture, then formats (jpeg,webp,avif, or all), then
+//! worker threads for the job (0: one per core; ignored by trees that
+//! build one rendition at a time).
 use media_forge::{Config, Format};
 fn main() {
     media_forge::worker::run_if_worker();
     let a: Vec<String> = std::env::args().collect();
     let bytes = std::fs::read(&a[1]).expect("read picture");
     let mut config = Config::default();
-    if let Some(f) = a.get(2) {
+    if let Some(n) = a.get(3) {
+        config.workers = n.parse().expect("workers");
+    }
+    if let Some(f) = a.get(2).filter(|f| *f != "all") {
         config.image.formats = f
             .split(',')
             .map(|n| match n {

@@ -1,7 +1,8 @@
 name: Perf search
 
 # Probes, sizes and time for every file of the default plan, before and
-# after a change to the quality search, on one clean runner. Both trees are
+# after the changes to the quality search and to how a job uses the
+# cores, on one clean runner. Both trees are
 # built the same way, with the AV1 encoder's assembly. Runs on pushes to
 # perf-* branches only.
 on:
@@ -61,11 +62,15 @@ jobs:
           cp ../base/target/release/examples/probes probes-before
       - name: Compare
         run: |
+          # before: one rendition at a time, searches from the fixed start.
+          # anchored: the new search, one rendition at a time.
+          # side by side: the new search on every core.
           for p in m12 p24 sky portrait foliage; do
-            for v in before after; do
-              echo "### $p, $v" | tee -a results.md
+            for v in "before probes-before 1" "anchored probes-after 1" "side-by-side probes-after 0"; do
+              set -- $v
+              echo "### $p, $1" | tee -a results.md
               echo '```' >> results.md
-              ./probes-$v pics/$p.jpg | tee -a results.md
+              ./$2 pics/$p.jpg all $3 | tee -a results.md
               echo '```' >> results.md
             done
           done
@@ -73,11 +78,12 @@ jobs:
         run: |
           (cd bench-compare && cargo build --release)
           (cd ../base/bench-compare && cargo build --release)
-          for v in before after; do
+          for v in "before 1" "anchored 1" "side-by-side 0"; do
+            set -- $v
             b=bench-compare/target/release/bench-compare
-            [ "$v" = before ] && b=../base/bench-compare/target/release/bench-compare
-            echo "### peak memory, $v" | tee -a results.md
-            "$b" --memory pics 5 --cap-gb 12 | tee -a results.md || echo "(bound broken: exit $?)" | tee -a results.md
+            [ "$1" = before ] && b=../base/bench-compare/target/release/bench-compare
+            echo "### peak memory, $1" | tee -a results.md
+            MF_WORKERS=$2 "$b" --memory pics 5 --cap-gb 12 | tee -a results.md || echo "(a bound was broken)" | tee -a results.md
           done
       - name: Summary
         if: always()

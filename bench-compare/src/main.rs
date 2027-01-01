@@ -2047,6 +2047,10 @@ const GROWTH_LIMIT: f64 = 1.10;
 /// its recorded baseline.
 fn memory(files: &[PathBuf], formats: Option<&str>, baseline: &Baseline) -> bool {
     let mut config = untimed();
+    // Worker threads for a job (perf runs): 1 builds one rendition at a time.
+    if let Ok(n) = std::env::var("MF_WORKERS") {
+        config.workers = n.parse().expect("MF_WORKERS");
+    }
     if let Ok(w) = std::env::var("BENCH_WIDTHS") {
         config.set("image.widths", &w).expect("widths");
         let top = config.image.widths.iter().copied().max().unwrap_or(1);
