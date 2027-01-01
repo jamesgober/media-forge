@@ -16,9 +16,9 @@ from these numbers are D-032, D-044 to D-047, D-050 and D-051 there.
   the AVX2 kernels are picked at run time (D-047).
 - **Harness:** `bench-compare/` in the repository, its own workspace,
   never published. Single thread, best of three runs per file.
-- **Corpus:** a local folder of 51 licensed stock photos, mean 20.6
-  megapixels, not in the repository. Tables marked "12 photos" used 12 of
-  them spread evenly through the folder (mean 26.0 megapixels). The plan's
+- **Corpus:** 51 photos (a private set), mean 20.6 megapixels. Tables
+  marked "12 photos" used 12 of them spread evenly through the folder
+  (mean 26.0 megapixels). The plan's
   corpus of real uploads and the reference Linux box come later.
 - **Memory caps:** whole-job and throughput runs set a hard cap on
   committed memory (`--cap-gb`: a job object on Windows, `RLIMIT_AS` on

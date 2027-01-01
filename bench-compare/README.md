@@ -5,11 +5,11 @@ Measures media-forge against other pipelines and tools, for
 published, never run by CI.
 
 ```
-cargo run --release -- D:/Archive 12
+cargo run --release -- <folder of JPEG photos> 12
 ```
 
-Arguments: a folder of JPEG photos (the plan's corpus; never committed) and
-how many of them to use, spread evenly by name. Output is Markdown on
+Arguments: a folder of JPEG photos (required, there is no default; never
+committed) and how many of them to use, spread evenly by name. Output is Markdown on
 stdout. Run it on a quiet machine and note the load with the numbers.
 
 What it measures, single thread, best of three runs per file:
