@@ -168,6 +168,12 @@ impl Stream {
     }
 }
 
+/// What one ffmpeg run of a HEIC decode is held to: the job's memory
+/// budget, `job_memory`.
+fn heic_limits(limits: &Limits) -> crate::sys::ChildLimits {
+    crate::ffmpeg::picture_limits(limits.job_memory)
+}
+
 /// The ffmpeg pixel format for raw planar output of this shape.
 fn pix_fmt(s: Subsampling, depth: u8) -> &'static str {
     match (s, depth) {
@@ -276,13 +282,17 @@ fn decode_tiles(
     limits.check_memory(canvas_bytes.saturating_add(expected as u64))?;
 
     // The decoder refuses any picture larger than a declared tile, before
-    // it decodes it.
+    // it decodes it, and uses no more threads than a video decode: each
+    // frame thread holds pictures of its own.
     let tile_pixels = (u64::from(width) * u64::from(height)).to_string();
+    let threads = crate::ffmpeg::decode_threads().to_string();
     let args: Vec<String> = [
         "-protocol_whitelist",
         "pipe",
         "-max_pixels",
         &tile_pixels,
+        "-threads",
+        &threads,
         "-f",
         "hevc",
         "-i",
@@ -306,7 +316,10 @@ fn decode_tiles(
         .saturating_mul(u64::from(height))
         .saturating_mul(ids.len() as u64);
     let timeout = Duration::from_millis(limits.image_time_ms_for(pixels));
-    let raw = ffmpeg.run(&args, &annex_b, expected, timeout)?;
+    // The run is held to the job's memory budget, as the decode in this
+    // process is.
+    let held = heic_limits(limits);
+    let raw = ffmpeg.run_held(&args, &annex_b, expected, timeout, &held)?;
     if raw.len() != expected {
         return Err(Error::corrupt(
             "heic: the HEVC data decoded to fewer pictures than tiles",
@@ -377,6 +390,33 @@ mod tests {
             }
         }
         sum / f64::from(w * h * 3)
+    }
+
+    /// Every ffmpeg run of a HEIC decode is held to the job's memory
+    /// budget: watched at the budget, with the system limit above it.
+    #[test]
+    fn test_heic_runs_are_held_to_the_job_memory() {
+        let limits = Limits {
+            job_memory: 300 << 20,
+            ..Limits::default()
+        };
+        let held = heic_limits(&limits);
+        assert_eq!(held.watch_memory, Some(300 << 20));
+        assert!(held.memory.is_some_and(|m| m > 300 << 20), "{held:?}");
+    }
+
+    /// A HEIC decode whose ffmpeg needs more than the job's memory budget
+    /// is stopped and refused as `refused.memory`, not left to grow.
+    #[test]
+    fn test_heic_over_the_job_memory_is_refused() {
+        let Some(ff) = ffmpeg() else { return };
+        // Enough for the picture here, far too little for ffmpeg itself.
+        let limits = Limits {
+            job_memory: 1 << 20,
+            ..Limits::default()
+        };
+        let e = decode_with(&single(TILES8, 8), &limits, &ff).unwrap_err();
+        assert_eq!(e.code(), "refused.memory", "{e}");
     }
 
     #[test]

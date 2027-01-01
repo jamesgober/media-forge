@@ -49,7 +49,7 @@ struct Bounds {
 
 /// Threads a decoder may use. Frame threads each hold pictures, so an 8K
 /// decode on 32 threads takes 3 GB; past 8 it gets no faster.
-fn decode_threads() -> usize {
+pub(crate) fn decode_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
 }
 
@@ -64,6 +64,19 @@ fn system_memory(budget: u64) -> Option<u64> {
 #[cfg(not(windows))]
 fn system_memory(budget: u64) -> Option<u64> {
     Some(budget.saturating_mul(2).saturating_add(1 << 30))
+}
+
+/// The limits of one ffmpeg run that decodes a picture for an image job,
+/// held to `memory` bytes (the job's `job_memory`): a run that uses more is
+/// stopped and the job refused with `refused.memory`, and the system limit
+/// sits above it.
+#[cfg_attr(not(feature = "heic"), allow(dead_code))]
+pub(crate) fn picture_limits(memory: u64) -> ChildLimits {
+    ChildLimits {
+        memory: system_memory(memory),
+        watch_memory: Some(memory),
+        ..ChildLimits::default()
+    }
 }
 
 /// What an ffmpeg build offers: its encoder and filter names.
@@ -780,11 +793,23 @@ impl Ffmpeg {
         max_out: usize,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
+        self.run_held(args, input, max_out, timeout, &ChildLimits::default())
+    }
+
+    /// [`Ffmpeg::run`] held to `limits` as well as this ffmpeg's own.
+    pub(crate) fn run_held(
+        &self,
+        args: &[String],
+        input: &[u8],
+        max_out: usize,
+        timeout: Duration,
+        limits: &ChildLimits,
+    ) -> Result<Vec<u8>> {
         let mut cmd = sys::command(&self.program);
         cmd.args(["-hide_banner", "-nostats", "-loglevel", "error"]);
         let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
         cmd.args(self.bounded_args(&args)?);
-        let limits = self.bounded_limits(&ChildLimits::default());
+        let limits = self.bounded_limits(limits);
         run_limited("ffmpeg", cmd, input, max_out, timeout, &limits)
     }
 }
