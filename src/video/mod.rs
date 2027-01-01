@@ -603,7 +603,9 @@ impl VideoOutput {
             let mut names: Vec<PathBuf> = std::fs::read_dir(&c.dir)
                 .map_err(|e| io("list cmaf folder", &e))?
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_file())
+                // The folder's list of what this library made is its
+                // record, not an output.
+                .filter(|p| p.is_file() && !p.ends_with(crate::outdir::LIST))
                 .collect();
             names.sort();
             for p in names {
