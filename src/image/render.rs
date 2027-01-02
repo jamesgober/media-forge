@@ -279,6 +279,12 @@ fn stored_score(score: f64, target: Option<f32>, met: bool) -> f32 {
 /// Encodes `narrow` may add to a search.
 const NARROW: u32 = 3;
 
+#[cfg(test)]
+thread_local! {
+    /// The most encodes' bytes a search's cache held at once, for tests.
+    static KEPT_MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The search for one rendition: from `from`, another width's result, or
 /// from `fixed` when there is none. A search from another width's result
 /// that passes nowhere is searched again from `fixed`, as if there were no
@@ -294,17 +300,42 @@ fn searched(
     fixed: u8,
     mut probe: impl FnMut(u8) -> Result<(Vec<u8>, f64)>,
 ) -> Result<quality::Found> {
+    let target = f64::from(s.target);
     let mut seen: [Option<f64>; 101] = [None; 101];
-    let mut tried: Vec<(u8, Vec<u8>, f64)> = Vec::new();
+    // Of the encodes tried, only two keep their bytes: the lowest pass and
+    // the best miss, one of which a search returns. Any other quality tried
+    // again gets its score and no bytes; should a search choose it, it is
+    // encoded again below (the same bytes: only the pixels and the plan
+    // decide).
+    let mut pass: Option<(u8, Vec<u8>)> = None;
+    let mut miss: Option<(u8, f64, Vec<u8>)> = None;
     let mut encodes = 0u32;
     let mut cached = |q: u8| -> Result<(Vec<u8>, f64)> {
-        if let Some((_, bytes, score)) = tried.iter().find(|t| t.0 == q) {
-            return Ok((bytes.clone(), *score));
+        if let Some(score) = seen[usize::from(q.min(100))] {
+            let bytes = match (&pass, &miss) {
+                (Some((p, b)), _) if *p == q => b.clone(),
+                (_, Some((m, _, b))) if *m == q => b.clone(),
+                _ => Vec::new(),
+            };
+            return Ok((bytes, score));
         }
         let (bytes, score) = probe(q)?;
         encodes += 1;
         seen[usize::from(q.min(100))] = Some(score);
-        tried.push((q, bytes.clone(), score));
+        if score >= target {
+            if pass.as_ref().is_none_or(|(p, _)| q < *p) {
+                pass = Some((q, bytes.clone()));
+            }
+        } else if miss.as_ref().is_none_or(|(_, m, _)| score > *m) {
+            miss = Some((q, score, bytes.clone()));
+        }
+        #[cfg(test)]
+        KEPT_MOST.with(|k| {
+            k.set(
+                k.get()
+                    .max(usize::from(pass.is_some()) + usize::from(miss.is_some())),
+            )
+        });
         Ok((bytes, score))
     };
     let mut f = quality::search(&s.clone().starting_at(from.unwrap_or(fixed)), &mut cached)?;
@@ -315,6 +346,11 @@ fn searched(
         }
     }
     drop(cached);
+    drop((pass, miss));
+    if f.bytes.is_empty() {
+        f.bytes = probe(f.quality)?.0;
+        encodes += 1;
+    }
     f.probes = encodes;
     if from.is_some() {
         narrow(&mut f, s, &mut seen, probe)?;
@@ -647,6 +683,35 @@ pub(crate) fn stages(original: &Original, config: &Config) -> Result<super::Stag
 mod tests {
     use super::*;
 
+    /// A search holds at most two encodes' bytes in its cache (the lowest
+    /// pass and the best miss), however many it tries: up to 15 of them at
+    /// a quality near 100 on noise would not fit the memory bound.
+    #[test]
+    fn test_a_search_keeps_few_encodes() {
+        let s = quality::Search::new(85.0, 1.5, 6);
+        type Curve = fn(u8) -> f64;
+        let curves: [(&str, Curve); 3] = [
+            ("never passes", |_| 50.0),
+            ("passes high", |q| {
+                if q >= 97 {
+                    90.0
+                } else {
+                    60.0 + f64::from(q) / 10.0
+                }
+            }),
+            ("steps", |q| 40.0 + f64::from(q / 10) * 6.0),
+        ];
+        for (name, curve) in curves {
+            for from in [20u8, 50, 95] {
+                KEPT_MOST.with(|k| k.set(0));
+                let f = searched(&s, Some(from), 80, |q| Ok((vec![q], curve(q)))).unwrap();
+                assert_eq!(f.bytes, [f.quality], "{name} from {from}");
+                let most = KEPT_MOST.with(std::cell::Cell::get);
+                assert!(most <= 2, "{name} from {from}: {most} kept");
+            }
+        }
+    }
+
     /// A miss stays a miss once stored, however close it came; a pass is
     /// stored as scored.
     #[test]
@@ -890,6 +955,7 @@ mod tests {
                     assert!(new.score >= best && new.score < 85.0, "{}", case());
                 }
                 assert_eq!(new.met, new.score >= 85.0, "{}", case());
+                assert_eq!(new.bytes, [new.quality], "{}", case());
                 assert_eq!(new.probes as usize, tried.len());
                 assert!(new.probes <= limit, "{}", case());
                 most = most.max(new.probes);

@@ -47,9 +47,11 @@
   file's quality search starts where the search of the smallest width of
   the same format and target ended (its anchor), instead of at a fixed
   quality; the anchor starts at the fixed quality as before. The recipe
-  names the anchor (`start=from 1080x810`, or `start=fixed`), and a file
-  built alone repeats its anchor's search first, so it is still the same
-  bytes as in a run. A search from an anchor's result that stops on a pass
+  names the anchor by its size and the hash of its whole recipe
+  (`start=from 1080x810 0123456789abcdef`, or `start=fixed`), and a file
+  built alone repeats its anchor's search first (at most 6 more encodes
+  at the anchor's width by default), so it is still the same bytes as in
+  a run. A search from an anchor's result that stops on a pass
   in the upper half of the window halves the gap between the highest
   quality seen to fail and the pass, at most three more encodes, and keeps
   the lowest quality that still meets the target. One that passes nowhere

@@ -351,8 +351,16 @@ fn test_each_searched_width_starts_from_the_smallest_of_its_format_and_target() 
             assert!(o.recipe_text().contains("\nstart=fixed\n"));
         } else {
             assert_eq!(o.anchor(), Some(a), "output {i}");
+            // The anchor's size, for reading, and its whole recipe.
             let (w, h) = (p.outputs[a].width, p.outputs[a].height);
-            assert!(o.recipe_text().contains(&format!("\nstart=from {w}x{h}\n")));
+            let id = OriginalKey::of(p.outputs[a].recipe_text().as_bytes());
+            let id = &id.as_str()[..16];
+            assert!(
+                o.recipe_text()
+                    .contains(&format!("\nstart=from {w}x{h} {id}\n")),
+                "{}",
+                o.recipe_text()
+            );
         }
     }
     // The same file with another anchor is another recipe: its bytes
@@ -380,4 +388,68 @@ fn test_each_searched_width_starts_from_the_smallest_of_its_format_and_target() 
     };
     let p = plan(&c, &g, &Request::default()).unwrap();
     assert!(p.outputs.iter().all(|o| o.lossless && o.anchor().is_none()));
+}
+
+/// Over many plans (ladders, crops, focal points, formats, targets and
+/// settings), a recipe always names the same anchor: one file name never
+/// stands for two searches that may end at different qualities.
+#[test]
+fn test_a_recipe_names_one_anchor() {
+    let s = photo(4032, 3024);
+    let mut configs = vec![Config::default()];
+    let mut c = Config::default();
+    c.quality.tolerance = 2.0;
+    configs.push(c);
+    let mut c = Config::default();
+    c.quality.max_probes = 8;
+    configs.push(c);
+    let mut c = Config::default();
+    c.image.master_max_edge = 3000;
+    configs.push(c);
+    let mut c = Config::default();
+    c.metadata.keep_artist = !c.metadata.keep_artist;
+    configs.push(c);
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut plans = 0;
+    for c in &configs {
+        for widths in [
+            vec![320, 1080, 1440],
+            vec![200, 1080, 1440],
+            vec![480, 1440],
+            vec![1080, 1440],
+            vec![1440],
+        ] {
+            for aspect in [None, Some((1, 1)), Some((16, 9))] {
+                for focal in [(0.1, 0.5), (0.5, 0.5), (0.9, 0.2)] {
+                    for quality in [None, Some(80.0), Some(90.0)] {
+                        let r = Request {
+                            widths: Some(widths.clone()),
+                            aspect,
+                            focal_point: Some(focal),
+                            quality,
+                            formats: Some(vec![Format::Jpeg, Format::WebP]),
+                            ..Request::default()
+                        };
+                        let p = plan(c, &s, &r).unwrap();
+                        plans += 1;
+                        for o in &p.outputs {
+                            let anchor = o
+                                .anchor()
+                                .map_or("fixed", |a| p.outputs[a].recipe_text())
+                                .to_owned();
+                            let old = seen
+                                .entry(o.recipe_text().to_owned())
+                                .or_insert_with(|| anchor.clone());
+                            assert_eq!(*old, anchor, "{}", o.recipe_text());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        plans > 600 && seen.len() > 1000,
+        "{plans} plans, {} recipes",
+        seen.len()
+    );
 }

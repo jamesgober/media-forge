@@ -356,7 +356,7 @@ pub fn plan(config: &Config, source: &Source, request: &Request) -> Result<Plan>
     // each output still depends on the pixels and its plan alone.
     for i in 0..outputs.len() {
         let o = &outputs[i];
-        let anchor = o.target.and_then(|t| {
+        outputs[i].anchor = o.target.and_then(|t| {
             let a = (0..outputs.len())
                 .filter(|&j| {
                     let p = &outputs[j];
@@ -365,22 +365,39 @@ pub fn plan(config: &Config, source: &Source, request: &Request) -> Result<Plan>
                 .min_by_key(|&j| (outputs[j].width, j))?;
             (a != i).then_some(a)
         });
-        let start = anchor.map(|a| (outputs[a].width, outputs[a].height));
-        let o = &outputs[i];
-        let text = recipe(
-            config,
-            o.width,
-            o.height,
-            o.crop,
-            o.format,
-            o.lossless,
-            o.target,
-            watermark_id,
-            o.encoder,
-            start,
-        );
-        outputs[i].anchor = anchor;
-        outputs[i].recipe_text = text;
+    }
+    // The anchors' recipes first (they start at the fixed quality), then
+    // every other one, which names its anchor's size (for reading) and the
+    // hash of its anchor's whole recipe: the same name is always the same
+    // search, whatever the anchor's crop, settings or engine.
+    for anchored in [false, true] {
+        for i in 0..outputs.len() {
+            if outputs[i].anchor.is_some() != anchored {
+                continue;
+            }
+            let start = outputs[i].anchor.map(|a| {
+                let id = OriginalKey::of(outputs[a].recipe_text.as_bytes());
+                (
+                    outputs[a].width,
+                    outputs[a].height,
+                    id.as_str()[..16].to_owned(),
+                )
+            });
+            let o = &outputs[i];
+            let text = recipe(
+                config,
+                o.width,
+                o.height,
+                o.crop,
+                o.format,
+                o.lossless,
+                o.target,
+                watermark_id,
+                o.encoder,
+                start,
+            );
+            outputs[i].recipe_text = text;
+        }
     }
     Ok(Plan { outputs })
 }
@@ -398,7 +415,7 @@ fn recipe(
     target: Option<f32>,
     watermark_id: Option<&str>,
     encoder: &str,
-    start: Option<(u32, u32)>,
+    start: Option<(u32, u32, String)>,
 ) -> String {
     let mut c = Canonical::new();
     c.field("kind", "image")
@@ -420,7 +437,7 @@ fn recipe(
                 .field(
                     "start",
                     match start {
-                        Some((w, h)) => format!("from {w}x{h}"),
+                        Some((w, h, id)) => format!("from {w}x{h} {id}"),
                         None => "fixed".to_string(),
                     },
                 );
