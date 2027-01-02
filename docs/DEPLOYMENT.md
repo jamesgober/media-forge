@@ -115,10 +115,14 @@ most 32, and SVT-AV1 parallelism level 4, so a run's memory does not grow
 with the machine. A run may use
 `limits.ffmpeg_memory` (default 6 GiB): past it the job is stopped
 and refused with `refused.memory`. The parent watches committed memory
-on Windows, the resident set on Linux and the footprint on macOS; the
+on Windows, the resident set on Linux and the footprint on macOS, each as
+its highest mark, so a peak between two readings is not missed. On Linux
+the mark goes with the process, so what a run takes after the last
+reading before it exits is not seen by the watch. The
 system holds a hard limit above that (Windows: the budget plus 256 MiB of
 committed memory; Linux: twice the budget plus 1 GiB of address space,
-which also counts reserved space such as thread stacks). The default
+which also counts reserved space such as thread stacks). macOS allows no
+such limit, so there the watch is the only bound. The default
 covers the heaviest run measured at the default 1080p ladder (an 8K
 10-bit HEVC source encoded to 1080p, about 3.9 GB) with half again to
 spare. A 2160p

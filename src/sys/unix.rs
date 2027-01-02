@@ -426,11 +426,12 @@ pub(super) fn sandbox_this_process() -> io::Result<()> {
     Err(io::Error::other(message))
 }
 
-/// `struct rusage_info_v0` from `<sys/resource.h>`.
+/// `struct rusage_info_v4` from `<sys/resource.h>`: the fields of
+/// `rusage_info_v0` first, then those later versions added.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Default)]
-struct RusageInfoV0 {
+struct RusageInfoV4 {
     uuid: [u8; 16],
     user_time: u64,
     system_time: u64,
@@ -442,30 +443,105 @@ struct RusageInfoV0 {
     phys_footprint: u64,
     proc_start_abstime: u64,
     proc_exit_abstime: u64,
+    // Version 1.
+    child_user_time: u64,
+    child_system_time: u64,
+    child_pkg_idle_wkups: u64,
+    child_interrupt_wkups: u64,
+    child_pageins: u64,
+    child_elapsed_abstime: u64,
+    // Version 2.
+    diskio_bytesread: u64,
+    diskio_byteswritten: u64,
+    // Version 3.
+    cpu_time_qos: [u64; 7],
+    billed_system_time: u64,
+    serviced_system_time: u64,
+    // Version 4.
+    logical_writes: u64,
+    lifetime_max_phys_footprint: u64,
+    instructions: u64,
+    cycles: u64,
+    billed_energy: u64,
+    serviced_energy: u64,
+    interval_max_phys_footprint: u64,
+    runnable_time: u64,
+}
+
+// The kernel writes a whole `rusage_info_v4`: 16 bytes and 35 counters.
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<RusageInfoV4>() == 296);
+
+/// What is read of a process: its CPU time in Mach time units, whether it
+/// has exited, and the most memory it has held, as its footprint.
+#[cfg(target_os = "macos")]
+struct Usage {
+    cpu_units: u128,
+    exited: bool,
+    footprint_peak: u64,
 }
 
 /// `proc_pid_rusage` of process `pid` (running, or exited and not yet
-/// reaped), or `None` when it cannot be read.
+/// reaped), or `None` when it cannot be read. The highest footprint the
+/// process has had comes from version 4 (macOS 10.14 and later); where the
+/// system has only version 0, the footprint now stands in for it.
 #[cfg(target_os = "macos")]
-fn rusage(pid: u32) -> Option<RusageInfoV0> {
+fn rusage(pid: u32) -> Option<Usage> {
     const RUSAGE_INFO_V0: i32 = 0;
+    const RUSAGE_INFO_V4: i32 = 4;
     unsafe extern "C" {
-        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV0) -> i32;
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV4) -> i32;
     }
     let pid = i32::try_from(pid).ok()?;
-    let mut info = RusageInfoV0::default();
-    // SAFETY: `info` is a `rusage_info_v0`, the flavor asked for, and
-    // outlives the call; the kernel only writes into it.
-    let r = unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V0, &raw mut info) };
-    (r == 0).then_some(info)
+    let mut info = RusageInfoV4::default();
+    // SAFETY: `info` is a `rusage_info_v4`, the largest flavor asked for,
+    // and outlives the call; the kernel only writes into it, no more than
+    // the flavor's own size (version 0 is a prefix of version 4).
+    let peak = if unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V4, &raw mut info) } == 0 {
+        info.lifetime_max_phys_footprint.max(info.phys_footprint)
+    } else if unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V0, &raw mut info) } == 0 {
+        info.phys_footprint
+    } else {
+        return None;
+    };
+    Some(Usage {
+        cpu_units: u128::from(info.user_time) + u128::from(info.system_time),
+        exited: info.proc_exit_abstime != 0,
+        footprint_peak: peak,
+    })
 }
 
-/// The physical footprint of process `pid` in bytes (what Activity Monitor
-/// shows as its memory), or `None` when it cannot be read (the process has
-/// gone).
+/// The most memory process `pid` has held, as its physical footprint (what
+/// Activity Monitor shows as its memory), in bytes; `None` when it cannot
+/// be read (the process has gone). A high mark: a peak between two
+/// readings is not missed.
 #[cfg(target_os = "macos")]
-pub(super) fn footprint(pid: u32) -> Option<u64> {
-    rusage(pid).map(|info| info.phys_footprint)
+pub(super) fn footprint_peak(pid: u32) -> Option<u64> {
+    rusage(pid).map(|u| u.footprint_peak)
+}
+
+/// Whether child `pid` has exited, without reaping it: its figures can
+/// still be read after a `Some(true)`. `None` when the system cannot say.
+#[cfg(target_os = "macos")]
+pub(super) fn child_exited(pid: u32) -> Option<bool> {
+    // From `<sys/wait.h>`: `P_PID` of `idtype_t`, and the options.
+    const P_PID: i32 = 1;
+    const WNOHANG: i32 = 0x01;
+    const WEXITED: i32 = 0x04;
+    const WNOWAIT: i32 = 0x20;
+    unsafe extern "C" {
+        fn waitid(idtype: i32, id: u32, info: *mut [u64; 16], options: i32) -> i32;
+    }
+    // A `siginfo_t` (104 bytes) fits; `si_pid` is its fourth `int`, left
+    // zero when the child has not exited.
+    let mut info = [0u64; 16];
+    // SAFETY: `info` is larger than a `siginfo_t` and outlives the call,
+    // which only writes into it; WNOWAIT leaves the child to be reaped.
+    let r = unsafe { waitid(P_PID, pid, &raw mut info, WEXITED | WNOHANG | WNOWAIT) };
+    (r == 0).then(|| {
+        let bytes = info[1].to_ne_bytes();
+        i32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) != 0
+    })
 }
 
 /// CPU time used by child `pid` (not yet reaped), with whether it has
@@ -482,19 +558,15 @@ pub(super) fn child_cpu(pid: u32) -> Option<(u64, bool)> {
     unsafe extern "C" {
         fn mach_timebase_info(info: *mut Timebase) -> i32;
     }
-    let info = rusage(pid)?;
+    let usage = rusage(pid)?;
     let mut base = Timebase::default();
     // SAFETY: `base` is a live `mach_timebase_info_data_t` the call only
     // writes.
     if unsafe { mach_timebase_info(&raw mut base) } != 0 || base.denom == 0 {
         return None;
     }
-    let units = u128::from(info.user_time) + u128::from(info.system_time);
-    let ns = units * u128::from(base.numer) / u128::from(base.denom);
-    Some((
-        u64::try_from(ns).unwrap_or(u64::MAX),
-        info.proc_exit_abstime != 0,
-    ))
+    let ns = usage.cpu_units * u128::from(base.numer) / u128::from(base.denom);
+    Some((u64::try_from(ns).unwrap_or(u64::MAX), usage.exited))
 }
 
 /// Start the child in its own process group, with these limits applied

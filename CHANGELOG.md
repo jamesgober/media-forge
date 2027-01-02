@@ -12,6 +12,19 @@
 ## [Unreleased]
 
 ### Changed
+- On macOS the memory watch reads the footprint's high mark
+  (`rusage_info_v4`) instead of the footprint at the moment of each
+  reading, and takes one more reading once a child has exited, before it
+  is reaped. A run that held more than its budget between two readings,
+  or in its last moments, is seen to have gone over; before, only the
+  footprint at the readings counted. macOS versions without version 4
+  use the footprint as before.
+- A video or audio run seen past its memory budget is refused with
+  `refused.memory` whether or not it finished, as the docs say, and an
+  isolated decode seen past its budget fails with `worker.failed`, as
+  every failure of the worker does. Before, a run that finished was
+  taken as a success; on macOS, where no system limit makes such a run
+  fail, it always was.
 - A HEIC decode's ffmpeg run is held to the job's memory budget,
   `limits.job_memory`: watched at that budget and stopped past it with
   `refused.memory`, with the system limit above it (committed memory on
