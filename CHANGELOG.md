@@ -134,8 +134,14 @@
   job clears only folders whose lock it can take, and of those only the
   recorded files, their part files and the job's scratch files, and a
   folder only once that leaves it empty, putting back an old output a
-  crash left moved aside. Anything else stays. Nothing is deleted as a
-  whole tree.
+  crash left moved aside, the newest first. An old output is deleted only
+  beside what its own job recorded putting in its place; any other whose
+  place is filled is kept under a name no job puts back or deletes. What
+  goes in each place is recorded before anything is replaced. A folder it cannot judge
+  is left and reported, unless it holds an old output out of its place or
+  cannot be listed: then the job is refused before anything is moved,
+  naming every old copy of it, the newest first, and where it belongs.
+  Anything else stays. Nothing is deleted as a whole tree.
   Outputs, single files and the output folder's list included, are moved
   in without replacing anything: an old output goes aside into the work
   folder first and is
@@ -153,8 +159,8 @@
   left is named with why (the system's error, or what else stays) in the
   new `work_folders_left` of `JobFinished` when there is an observer,
   otherwise by the new `take_work_folders_left()`, and is cleared by the
-  next job into that folder, which waits at most 3 s in all for the
-  folders it clears. A stopped ffmpeg is always waited for, up to 5 s,
+  next job into that folder, which waits at most 3 s for the folders it
+  cannot yet judge and 3 s for those it clears. A stopped ffmpeg is always waited for, up to 5 s,
   before its files are cleared. Records and lists are written to a new
   file and renamed into place, never through a link; the lock and
   liveness files are made new, or opened as they are, never through a

@@ -628,3 +628,20 @@ pub(super) fn kill_group(pid: u32) {
         kill(-pid, SIGKILL);
     }
 }
+
+/// Limit this process to `n` open files (tests that show a job stays
+/// within such a limit run in a child process of their own).
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(super) fn limit_open_files(n: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    const RLIMIT_NOFILE: i32 = 7;
+    #[cfg(target_os = "macos")]
+    const RLIMIT_NOFILE: i32 = 8;
+    let l = RLimit { cur: n, max: n };
+    // SAFETY: `l` is a live `struct rlimit`, read only.
+    if unsafe { setrlimit(RLIMIT_NOFILE, &raw const l) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}

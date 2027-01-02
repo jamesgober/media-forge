@@ -836,6 +836,16 @@ pub(crate) fn can_map_executable() -> bool {
     }
 }
 
+/// Limit this process to `n` open files.
+#[cfg(all(
+    test,
+    target_pointer_width = "64",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(crate) fn limit_open_files(n: u64) -> io::Result<()> {
+    unix::limit_open_files(n)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
