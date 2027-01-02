@@ -204,6 +204,14 @@
   non-exhaustive.
 
 ### Fixed
+- A job that clears the work folders ended jobs left in its output folder
+  asks again while a liveness file is still locked, as it is on Linux and
+  macOS for the moment a process being started by another thread holds a
+  copy of it. If it stays locked past the wait, the job is refused as
+  `busy` and moves nothing; a folder that cannot be judged and holds an
+  old output out of its place refuses the job, naming the folder. The
+  folders' entries are cleared in name order, whatever order the file
+  system lists them in.
 - A rendition that missed its quality target by less than the score's
   stored precision could be stored with a score equal to the target, so
   its manifest read as met. A miss is now stored just under the target.
