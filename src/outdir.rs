@@ -680,7 +680,7 @@ impl Drop for WorkDir {
         };
         match holds {
             Some(false) => {
-                let (stays, mut told) = clear_until(&self.path, started, until);
+                let (stays, mut told) = clear_until(&self.path, started, until, &[]);
                 // What stays and the system did not refuse: an old output
                 // a commit moved aside, or something the job did not make.
                 for n in &stays {
@@ -1320,12 +1320,14 @@ fn trace(started: std::time::Instant, what: &str) {
 /// else; the folder and the library's records in it go only when nothing
 /// stays. What the system will not yet let it remove is tried again until
 /// `until` (`started` is when the clearing began, for the trace), then
-/// stays. Returns the names of what stays, and the system's refusals of
-/// the last try (`<name>: <error>`), empty when none.
+/// stays. The outputs named in `spare` stay too, with their part files.
+/// Returns the names of what stays, and the system's refusals of the last
+/// try (`<name>: <error>`), empty when none.
 fn clear_until(
     dir: &Path,
     started: std::time::Instant,
     until: std::time::Instant,
+    spare: &[String],
 ) -> (Vec<String>, Vec<String>) {
     let mut pause = std::time::Duration::from_millis(10);
     let mut wait = || {
@@ -1337,7 +1339,7 @@ fn clear_until(
         true
     };
     let (stays, mut refused) = loop {
-        let (stays, refused) = clear_once(dir);
+        let (stays, refused) = clear_once(dir, spare);
         for r in &refused {
             trace(started, r);
         }
@@ -1379,7 +1381,7 @@ fn clear_until(
 /// One pass of [`clear_until`] over the entries of `dir`: what stays, and the
 /// system's refusals to remove what is the job's (`<name>: <error>`), for
 /// which trying again may help.
-fn clear_once(dir: &Path) -> (Vec<String>, Vec<String>) {
+fn clear_once(dir: &Path, spare: &[String]) -> (Vec<String>, Vec<String>) {
     let names = recorded(dir);
     let mut stays = Vec::new();
     let mut refused = Vec::new();
@@ -1414,7 +1416,10 @@ fn clear_once(dir: &Path) -> (Vec<String>, Vec<String>) {
             }
             continue;
         }
-        if name.starts_with(ASIDE) || !put_there(&name, &names) {
+        let spared = spare
+            .iter()
+            .any(|s| name == *s || name == format!(".{s}.part"));
+        if spared || name.starts_with(ASIDE) || !put_there(&name, &names) {
             stays.push(name);
             continue;
         }
@@ -1961,6 +1966,9 @@ fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
     for (i, Ended { dir, .. }) in ended.iter().enumerate() {
         let done = reported(dir);
         let mut not_back: Vec<(String, String)> = Vec::new();
+        // Outputs of this folder's job not to clear, since their record
+        // could not be taken away (see below).
+        let mut spare: Vec<String> = Vec::new();
         let mut unknown: Vec<String> = Vec::new();
         #[cfg(test)]
         let mut cut = false;
@@ -2013,9 +2021,20 @@ fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
                 }
                 Err(e) => unknown.push(say_unknown_place(n, &dest, aside, &e.to_string())),
             }
-            // Asked again while something holds it. Where it still cannot
-            // be renamed it stays as it is and is reported: its place is
-            // filled, and without a record that matches, no job deletes it.
+            // Passed over, it is never deleted. First its job's record goes,
+            // so nothing can match it later, whatever becomes of the job's
+            // own output in the folder; where the record cannot be taken
+            // away, that output is spared, so the next job still sees that
+            // it never moved. Then it is renamed to stay for good, asked
+            // again while something holds it; where it still cannot be, it
+            // stays as it is and is reported.
+            if passed_over
+                && let Err(e) = std::fs::remove_file(dir.join(format!("{MADE}{n}")))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                trace(started, &format!("{MADE}{n}: {e}"));
+                spare.push(n.to_owned());
+            }
             if passed_over {
                 loop {
                     match keep_for_good(dir, aside, n) {
@@ -2047,7 +2066,7 @@ fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
             said.extend(unknown);
             return Err(store_refused(said.join("; ")));
         }
-        for name in clear_until(dir, started, until).0 {
+        for name in clear_until(dir, started, until, &spare).0 {
             if !done.contains(&name) {
                 kept.push(Kept {
                     work: dir.clone(),
@@ -3406,10 +3425,18 @@ pub(crate) mod tests {
     /// A record says what a job meant to put in place, not that it went in.
     /// With v1 and v3 the same bytes, job 3 killed before its move, and v1
     /// put back from an older folder, v2 (which job 3 moved aside) is not
-    /// deleted: job 3's `poster` never left its work folder.
+    /// deleted: job 3's `poster` never left its work folder. Also when v2
+    /// cannot be kept for good at first (held), and a later job, after
+    /// job 3's `poster` has been cleared, finds it.
     #[test]
     fn test_a_record_of_a_move_that_never_happened_deletes_nothing() {
-        let d = scratch("intent");
+        for held in [false, true] {
+            intent(held);
+        }
+    }
+
+    fn intent(held: bool) {
+        let d = scratch(&format!("intent{held}"));
         let input = d.join("in.mp4");
         std::fs::write(&input, b"original").unwrap();
         let out = d.join("out");
@@ -3444,10 +3471,24 @@ pub(crate) mod tests {
         // The older folder's copy goes back first.
         set_began(&older, SystemTime::now());
         set_began(&c_dir, SystemTime::now() - Duration::from_secs(7200));
-        drop(WorkDir::new(&out, &input, OURS).unwrap());
+        tests::KEEP_FAILS.with(|c| c.set(held));
+        let w = WorkDir::new(&out, &input, OURS);
+        tests::KEEP_FAILS.with(|c| c.set(false));
+        drop(w.unwrap());
         assert_eq!(poster(&out), b"v1");
         let kept = c_dir.join(format!("{KEPT_PREFIX}poster"));
-        assert_eq!(std::fs::read(kept.join("x")).unwrap(), b"v2", "v2 went");
+        if held {
+            let left = c_dir.join(format!("{ASIDE}poster"));
+            assert_eq!(std::fs::read(left.join("x")).unwrap(), b"v2", "v2 went");
+            let w = WorkDir::new(&out, &input, OURS).unwrap();
+            assert!(w.kept.iter().any(|k| k.path == kept), "not reported");
+            drop(w);
+        }
+        assert_eq!(
+            std::fs::read(kept.join("x")).unwrap(),
+            b"v2",
+            "held {held}: v2 went"
+        );
         drop(std::mem::ManuallyDrop::into_inner(a));
         drop(std::mem::ManuallyDrop::into_inner(c));
         std::fs::remove_dir_all(&d).ok();
@@ -4626,7 +4667,7 @@ pub(crate) mod tests {
         let left = left_recorded(&d, 0);
         std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o300)).unwrap();
         let started = std::time::Instant::now();
-        let (_, refused) = clear_until(&left, started, started + CLEAR_WAIT);
+        let (_, refused) = clear_until(&left, started, started + CLEAR_WAIT, &[]);
         std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(refused.iter().any(|r| r.contains("entries")), "{refused:?}");
         for f in [ALIVE, NAMES, "a.mp4"] {
