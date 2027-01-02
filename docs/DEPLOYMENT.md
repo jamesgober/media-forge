@@ -116,7 +116,9 @@ with the machine. A run may use
 `limits.ffmpeg_memory` (default 6 GiB): past it the job is stopped
 and refused with `refused.memory`. The parent watches committed memory
 on Windows, the resident set on Linux and the footprint on macOS, each as
-its highest mark, so a peak between two readings is not missed; the
+its highest mark, so a peak between two readings is not missed. On Linux
+the mark goes with the process, so what a run takes after the last
+reading before it exits is not seen by the watch. The
 system holds a hard limit above that (Windows: the budget plus 256 MiB of
 committed memory; Linux: twice the budget plus 1 GiB of address space,
 which also counts reserved space such as thread stacks). macOS allows no

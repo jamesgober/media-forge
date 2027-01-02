@@ -1032,6 +1032,54 @@ mod tests {
         }
     }
 
+    /// A child's memory mark starts with the child's own program: a parent
+    /// holding far more than the child's watch starts a small child, and
+    /// the child is not seen to go over.
+    #[test]
+    fn test_a_small_child_of_a_large_parent_is_not_over() {
+        let mut held = vec![0u8; 500 << 20];
+        for i in (0..held.len()).step_by(4096) {
+            held[i] = 1;
+        }
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "sys::tests::test_memory_spiker",
+            "--test-threads",
+            "1",
+        ])
+        .env_remove("MF_TEST_SPIKE")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        let limits = super::ChildLimits {
+            watch_memory: Some(100 << 20),
+            ..super::ChildLimits::default()
+        };
+        super::prepare_child(&mut cmd, &limits);
+        let mut child = cmd.spawn().unwrap();
+        let contained = super::contain_child(&child, &limits).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            if let Some(s) = contained.try_wait(&mut child).unwrap() {
+                break s;
+            }
+            assert!(std::time::Instant::now() < until, "the child never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(status.success(), "{status:?}");
+        // Windows and macOS read the child's mark even when it ended
+        // before the first look: a reading was taken, and it was small.
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(contained.peak_memory().is_some(), "no reading");
+        }
+        assert!(
+            contained.memory_overrun().is_none(),
+            "peak {:?}",
+            contained.peak_memory()
+        );
+        drop(std::hint::black_box(held));
+    }
+
     /// A child is waited for until it exits, within the bound.
     #[test]
     fn test_reap_waits_for_the_child() {
