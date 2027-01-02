@@ -79,6 +79,10 @@ const LIST_PART: &str = ".list.part";
 /// In a work folder: a list of the output folder's that was not this
 /// library's, kept when a job replaced it (with `replace_other_files`).
 const KEPT_LIST: &str = ".media-forge.kept";
+/// The start of the name an old output is kept under for good, never put
+/// back and never deleted: one passed over because the place was filled
+/// by a newer copy in the same clearing.
+const KEPT_PREFIX: &str = ".media-forge.kept-";
 
 /// In a work folder: what in it a job has already reported.
 const REPORTED: &str = ".mf-reported";
@@ -1038,7 +1042,6 @@ fn out_of_place(dir: &Path, out: &Path) -> std::io::Result<Vec<Aside>> {
         };
         found.push(Aside {
             name: name.to_owned(),
-            at: entry.path(),
             place,
             why,
         });
@@ -1049,30 +1052,108 @@ fn out_of_place(dir: &Path, out: &Path) -> std::io::Result<Vec<Aside>> {
 /// An old output moved aside in a work folder and not in its place.
 struct Aside {
     name: String,
-    at: PathBuf,
     place: PathBuf,
-    /// Why it could not be put back, or its place not looked at.
+    /// Why its place could not be looked at, where it could not.
     why: Option<String>,
 }
 
-impl Aside {
-    /// What a person reads: where it is, where it belongs, what to do.
-    fn say(&self, dir: &Path, cause: &str) -> String {
-        let why = self
-            .why
-            .as_deref()
-            .map_or(String::new(), |w| format!(": {w}"));
-        format!(
-            "the work folder {} holds the old `{}` as {}, and `{}` is not in its place {} ({cause}{why}); move {} back to {} first, and only then remove the work folder",
-            dir.display(),
-            self.name,
-            self.at.display(),
-            self.name,
-            self.place.display(),
-            self.at.display(),
-            self.place.display(),
-        )
+/// An old copy of an output, where it lies, when the job that left it
+/// began, and what is known of that job's folder.
+struct Copy {
+    at: PathBuf,
+    began: Option<SystemTime>,
+    cause: String,
+}
+
+/// When the job of the work folder `dir` began: its liveness file's time.
+fn began(dir: &Path) -> Option<SystemTime> {
+    std::fs::symlink_metadata(dir.join(ALIVE))
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+/// A time as a person reads it, in UTC.
+fn utc(t: SystemTime) -> String {
+    let secs = t
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = days.cast_signed() + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
+}
+
+/// What a person reads when the output `name` is not in its `place` and
+/// old copies of it lie in work folders: every copy, newest first, and
+/// that only the newest goes back. Nothing is to be removed: once the
+/// output is back, the folders are left alone and reported.
+fn say_missing(name: &str, place: &Path, mut copies: Vec<Copy>) -> String {
+    copies.sort_by(|a, b| b.began.cmp(&a.began).then_with(|| a.at.cmp(&b.at)));
+    let then = "then run the job again; leave the rest of each work folder until you have looked through it";
+    let listed: Vec<String> = copies
+        .iter()
+        .map(|c| {
+            let when = c
+                .began
+                .map_or_else(|| "its start cannot be read".to_owned(), utc);
+            format!("{} (job began {when}; {})", c.at.display(), c.cause)
+        })
+        .collect();
+    if copies.len() == 1 {
+        return format!(
+            "`{name}` is not in its place {}; its old copy is {}. Move it back to {}, {then}",
+            place.display(),
+            listed[0],
+            place.display()
+        );
     }
+    let told = copies[0].began.is_some() && copies[0].began != copies[1].began;
+    let which = if told {
+        format!(
+            "Move only the newest, {}, back to {}",
+            copies[0].at.display(),
+            place.display()
+        )
+    } else {
+        format!(
+            "Which is newest cannot be told from their times: look at them, and move only one back to {}",
+            place.display()
+        )
+    };
+    format!(
+        "`{name}` is not in its place {}; {} old copies of it lie in work folders, newest first: {}. {which}, {then}",
+        place.display(),
+        copies.len(),
+        listed.join(", ")
+    )
+}
+
+/// Every old copy of the output `name` in the work folders `dirs`, as
+/// `.old-<name>`, with the cause to say for each folder.
+fn copies_of(name: &str, dirs: &[(&Path, &str)]) -> Vec<Copy> {
+    dirs.iter()
+        .filter_map(|(dir, cause)| {
+            let at = dir.join(format!("{ASIDE}{name}"));
+            std::fs::symlink_metadata(&at).ok().map(|_| Copy {
+                at,
+                began: began(dir),
+                cause: (*cause).to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// Call `f` with every old output moved aside in the work folder `dir`.
@@ -1745,21 +1826,25 @@ fn sync_tree(p: &Path) -> std::io::Result<()> {
 }
 
 /// Clear the work folders in `out` whose jobs ended. First every folder is
-/// judged: ended, holding the input (left alone), or not to be told. One
-/// whose liveness lock is still held is asked again within one
-/// [`CLEAR_WAIT`] (on Unix a process another thread is starting holds
-/// copies of it for a moment), and so is one that holds an old output out
-/// of its place or cannot be listed. One that still cannot be told is left
+/// judged: ended, holding the input, or not to be told. One whose liveness
+/// lock is still held is asked again within one [`CLEAR_WAIT`] (on Unix a
+/// process another thread is starting holds copies of it for a moment),
+/// and so is one that holds an old output out of its place or cannot be
+/// listed. One that still cannot be told, or holds the input, is left
 /// alone and reported, unless it holds an old output out of its place or
-/// cannot be listed: then the job is refused, naming what is where, and
-/// nothing has been moved. Then the
-/// ended folders are cleared newest first, by when their job began: an old
+/// cannot be listed: then the job is refused, naming every old copy of
+/// that output, newest first, and nothing has been moved. Then the ended
+/// folders are cleared newest first, by when their job began: an old
 /// output moved aside is put back where its place is empty (asked again
-/// within the second wait, then the job is refused), or deleted when the
-/// new output is whole in its place and the old one matches its list where
-/// it lies, never when the place was filled by a put-back in this sweep;
-/// then what the job put there is cleared (see [`clear_until`]). Returns
-/// what stays that no job has reported yet.
+/// within the second wait, then the job is refused, and no older copy is
+/// put back in its stead), or deleted when the new output is whole in its
+/// place and the old one matches its list where it lies. One whose place a
+/// put-back filled in this sweep is renamed to stay for good, never put
+/// back and never deleted, since which of the two is newer rests on the
+/// folders' times. Then what the job put there is cleared (see
+/// [`clear_until`]), and each folder is looked at once more: anything
+/// still out of its place refuses the job. Returns what stays that no job
+/// has reported yet.
 fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
     let top = match read_list(&out.join(LIST)) {
         Ok(List::Ours(entries)) => entries,
@@ -1775,7 +1860,7 @@ fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
     for entry in listing(out).map_err(|e| cannot_list(&e))? {
         let entry = entry.map_err(|e| cannot_list(&e))?;
         if entry.file_name().to_string_lossy().starts_with(PREFIX)
-            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && entry.file_type().map_err(|e| cannot_list(&e))?.is_dir()
         {
             pending.push(entry.path());
         }
@@ -1790,13 +1875,16 @@ fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
         .collect();
     let started = std::time::Instant::now();
     let until = started + CLEAR_WAIT;
-    // Places filled by a put-back in this sweep: an older folder's old
-    // output of the same name is then not the one replaced.
+    let causes: Vec<(&Path, &str)> = ended
+        .iter()
+        .map(|e| (e.dir.as_path(), "its job has ended"))
+        .collect();
+    // Places filled by a put-back in this sweep.
     let mut filled: Vec<String> = Vec::new();
-    for Ended { dir, held, .. } in ended {
-        let done = reported(&dir);
-        let mut failed = Vec::new();
-        for_asides(&dir, |aside| {
+    for (i, Ended { dir, .. }) in ended.iter().enumerate() {
+        let done = reported(dir);
+        let mut failed: Vec<(String, String)> = Vec::new();
+        for_asides(dir, |aside| {
             let name = aside
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -1805,41 +1893,54 @@ fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
                 return;
             };
             let dest = out.join(n);
-            let missing = |why: Option<String>| Aside {
-                name: n.to_owned(),
-                at: aside.to_path_buf(),
-                place: dest.clone(),
-                why,
-            };
+            let mut passed_over = false;
             match std::fs::symlink_metadata(&dest) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     match put_back_until(aside, &dest, until) {
                         Ok(()) => filled.push(n.to_owned()),
-                        Err(e) => failed.push(missing(Some(e.to_string()))),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            passed_over = true;
+                        }
+                        Err(e) => {
+                            failed.push((n.to_owned(), format!("it could not be put back: {e}")))
+                        }
                     }
                 }
+                Ok(_) if filled.iter().any(|f| f == n) => passed_over = true,
                 // The old one first: a kept file of another size is
                 // answered without reading the new one.
                 Ok(_) => {
-                    if !filled.iter().any(|f| f == n)
-                        && let Some(proof) = old_output_proof(aside, &top)
+                    if let Some(proof) = old_output_proof(aside, &top)
                         && new_output_is_whole(&dest, n, &top)
                     {
                         remove_proven(aside, &proof);
                     }
                 }
-                Err(e) => failed.push(missing(Some(e.to_string()))),
+                Err(e) => {
+                    failed.push((n.to_owned(), format!("its place cannot be looked at: {e}")))
+                }
+            }
+            if passed_over && let Err(e) = keep_for_good(dir, aside, n) {
+                failed.push((
+                    n.to_owned(),
+                    format!("it could not be set aside for good: {e}"),
+                ));
             }
         });
         if !failed.is_empty() {
+            // The newest copy could not be put back: no older one goes in
+            // its stead, and every copy is named.
             let said: Vec<String> = failed
                 .iter()
-                .map(|a| a.say(&dir, "it could not be put back"))
+                .map(|(n, why)| {
+                    let mut copies = copies_of(n, &causes[i + 1..]);
+                    copies.extend(copies_of(n, &[(dir.as_path(), why.as_str())]));
+                    say_missing(n, &out.join(n), copies)
+                })
                 .collect();
             return Err(store_refused(said.join("; ")));
         }
-        drop(held);
-        for name in clear_until(&dir, started, until).0 {
+        for name in clear_until(dir, started, until).0 {
             if !done.contains(&name) {
                 kept.push(Kept {
                     work: dir.clone(),
@@ -1848,22 +1949,75 @@ fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
             }
         }
     }
+    // What was missed while acting (an entry that could not be listed for
+    // a moment) is found here: nothing is left out of its place unsaid.
+    let mut said = Vec::new();
+    for Ended { dir, .. } in &ended {
+        match out_of_place(dir, out) {
+            Ok(asides) => said.extend(asides.iter().map(|a| {
+                let why = a.why.as_deref().map_or_else(
+                    || "its job has ended".to_owned(),
+                    |w| format!("its place cannot be looked at: {w}"),
+                );
+                say_missing(
+                    &a.name,
+                    &a.place,
+                    copies_of(&a.name, &[(dir.as_path(), why.as_str())]),
+                )
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => said.push(cannot_be_listed(dir, &e, "its job has ended")),
+        }
+    }
+    if !said.is_empty() {
+        return Err(store_refused(said.join("; ")));
+    }
     Ok(kept)
 }
 
-/// A work folder whose job ended: its liveness lock, held while it is
-/// cleared, and when its job began.
+/// Rename the old output `aside` (of the output `name`) in the work folder
+/// `dir` to a name that is never put back and never deleted by a job:
+/// `.media-forge.kept-<name>`, with a number where that is taken.
+fn keep_for_good(dir: &Path, aside: &Path, name: &str) -> std::io::Result<()> {
+    for n in 0..64 {
+        let to = if n == 0 {
+            dir.join(format!("{KEPT_PREFIX}{name}"))
+        } else {
+            dir.join(format!("{KEPT_PREFIX}{name}-{n}"))
+        };
+        match sys::rename_aside(aside, &to) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            r => return r,
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "every name to keep it under is taken",
+    ))
+}
+
+/// What a person reads about a work folder that cannot be listed.
+fn cannot_be_listed(dir: &Path, e: &std::io::Error, why: &str) -> String {
+    format!(
+        "the work folder {} cannot be listed ({e}) and {why}, so whether it holds an old output moved out of its place cannot be told; look through it, and move any `{ASIDE}<name>` in it back to `<name>` in the output folder, then run the job again",
+        dir.display()
+    )
+}
+
+/// A work folder whose job ended, and when its job began.
 struct Ended {
     dir: PathBuf,
-    held: Option<std::fs::File>,
-    began: Option<std::time::SystemTime>,
+    began: Option<SystemTime>,
 }
 
 /// Judge every work folder in `pending` before any is touched. Returns the
-/// ended ones, newest first, and those left alone that cannot be told
-/// (nothing in them out of its place); those that hold the input are left
-/// alone unsaid. Refused, with nothing moved, when one that cannot be told
-/// holds an old output out of its place or cannot be listed.
+/// ended ones, newest first, and those left alone (that cannot be told,
+/// with nothing out of its place, or that hold the input). Refused, with
+/// nothing moved, when one that cannot be told holds an old output out of
+/// its place or cannot be listed. A liveness lock is let go as soon as its
+/// folder is judged: this job holds the output folder's lock, so no other
+/// job can start on the folder, and a few hundred folders held at once
+/// would use up a process's open files.
 fn judge_all(
     out: &Path,
     input: &Input,
@@ -1880,17 +2034,22 @@ fn judge_all(
             // folder here runs: a liveness lock still held is a copy, gone
             // once the process holding it runs its program.
             let (why, passing) = match input.holds(&dir) {
-                Ok(true) => continue,
+                // Left alone, and said.
+                Ok(true) => {
+                    left_alone.push(dir);
+                    continue;
+                }
                 Err(e) => (
                     format!("whether it holds the input cannot be told: {e}"),
                     false,
                 ),
                 Ok(false) => match left(&dir) {
                     Left::Dead(held) => {
-                        let began = std::fs::symlink_metadata(dir.join(ALIVE))
-                            .and_then(|m| m.modified())
-                            .ok();
-                        ended.push(Ended { dir, held, began });
+                        if let Some(f) = held {
+                            let _ = f.unlock();
+                        }
+                        let began = began(&dir);
+                        ended.push(Ended { dir, began });
                         continue;
                     }
                     // A copy goes in a moment, and the folder can then be
@@ -1913,19 +2072,33 @@ fn judge_all(
         }
         if again.is_empty() || std::time::Instant::now() >= until {
             let mut said = Vec::new();
-            for (dir, why) in again {
-                match out_of_place(&dir, out) {
-                    Ok(asides) if asides.is_empty() => left_alone.push(dir),
-                    Ok(asides) => said.extend(asides.iter().map(|a| a.say(&dir, &why))),
-                    Err(e) => said.push(format!(
-                        "the work folder {} cannot be listed ({e}) and {why}, so whether it holds an old output moved out of its place cannot be told; look at it, and move any `{ASIDE}<name>` in it back to `<name>` in the output folder before removing it",
-                        dir.display()
-                    )),
+            let mut missing: Vec<(String, PathBuf)> = Vec::new();
+            let mut causes: Vec<(&Path, &str)> = ended
+                .iter()
+                .map(|e: &Ended| (e.dir.as_path(), "its job has ended"))
+                .collect();
+            let mut unjudged = Vec::new();
+            for (dir, why) in &again {
+                match out_of_place(dir, out) {
+                    Ok(asides) if asides.is_empty() => unjudged.push(dir.clone()),
+                    Ok(asides) => {
+                        for a in asides {
+                            if !missing.iter().any(|(n, _)| *n == a.name) {
+                                missing.push((a.name.clone(), a.place.clone()));
+                            }
+                        }
+                    }
+                    Err(e) => said.push(cannot_be_listed(dir, &e, why)),
                 }
+                causes.push((dir.as_path(), why.as_str()));
+            }
+            for (name, place) in &missing {
+                said.push(say_missing(name, place, copies_of(name, &causes)));
             }
             if !said.is_empty() {
                 return Err(store_refused(said.join("; ")));
             }
+            left_alone.extend(unjudged);
             // Newest first: of two old outputs of one name, the newer is
             // put back. One whose start cannot be read goes last.
             ended.sort_by(|a, b| b.began.cmp(&a.began).then_with(|| a.dir.cmp(&b.dir)));
@@ -2460,6 +2633,7 @@ pub(crate) mod tests {
         let input = old.join("rescued.mp4");
         std::fs::write(&input, b"original").unwrap();
         let w = WorkDir::new(&d, &input, OURS).unwrap();
+        assert!(w.kept.iter().any(|k| k.path == old), "reported");
         drop(w);
         assert_eq!(std::fs::read(&input).unwrap(), b"original");
         std::fs::remove_dir_all(&d).ok();
@@ -2872,7 +3046,8 @@ pub(crate) mod tests {
                     for p in [w.path(), aside.as_path(), out.join("poster").as_path()] {
                         assert!(said.contains(&p.display().to_string()), "{said}");
                     }
-                    assert!(said.contains("only then remove"), "{said}");
+                    assert!(said.contains("then run the job again"), "{said}");
+                    assert!(!said.contains("remove"), "{said}");
                     assert!(aside.exists());
                 }
             }
@@ -2883,70 +3058,248 @@ pub(crate) mod tests {
         }
     }
 
-    /// Two ended work folders that each hold an old `poster` (one left by
-    /// a job long ago, one by a crash a moment ago): the newer is put back,
-    /// whatever order the folders are listed in, and the older is not
-    /// deleted for being replaced, since its place was filled in the same
-    /// sweep.
+    /// Two work folders that each hold an old `poster`, as the next job
+    /// finds them: `older` holds v1 (moved aside by a job long ago, its
+    /// liveness file set an hour back), `newer` holds v3 (moved aside by a
+    /// crash a moment ago); neither is in its place.
+    struct TwoOld {
+        input: PathBuf,
+        out: PathBuf,
+        older: PathBuf,
+        newer: PathBuf,
+        jobs: Vec<std::mem::ManuallyDrop<WorkDir>>,
+    }
+
+    impl Drop for TwoOld {
+        fn drop(&mut self) {
+            for w in self.jobs.drain(..) {
+                drop(std::mem::ManuallyDrop::into_inner(w));
+            }
+        }
+    }
+
+    fn set_began(dir: &Path, t: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(ALIVE))
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    fn two_old(d: &Path, older: &str, newer: &str) -> TwoOld {
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let out = d.join("out");
+        let job = |tag: &[u8], stop: usize| {
+            let w = WorkDir::new(&out, &input, OURS).unwrap();
+            let work = w.path().to_path_buf();
+            std::fs::write(work.join("a.mp4"), tag).unwrap();
+            for f in ["poster", "cmaf"] {
+                std::fs::create_dir(work.join(f)).unwrap();
+                note_made(&work, &format!("{f}/x")).unwrap();
+                std::fs::write(work.join(f).join("x"), tag).unwrap();
+            }
+            if stop == usize::MAX {
+                w.commit(&CRASH_NAMES, true).unwrap();
+                return None;
+            }
+            assert!(!w.commit_steps(&CRASH_NAMES, stop).unwrap());
+            let mut w = std::mem::ManuallyDrop::new(w);
+            drop(w.alive.take());
+            drop(w.lock.take());
+            Some(w)
+        };
+        // The older, kept out of the way while later jobs run.
+        job(b"v1", usize::MAX);
+        let a = job(b"v2", 3).unwrap();
+        std::fs::rename(a.path(), d.join("away")).unwrap();
+        assert!(!out.join("poster").exists());
+        job(b"v3", usize::MAX);
+        assert_eq!(std::fs::read(out.join("poster").join("x")).unwrap(), b"v3");
+        let b = job(b"v4", 3).unwrap();
+        let (older, newer) = (
+            out.join(format!("{PREFIX}{older}")),
+            out.join(format!("{PREFIX}{newer}")),
+        );
+        std::fs::rename(d.join("away"), &older).unwrap();
+        std::fs::rename(b.path(), &newer).unwrap();
+        set_began(&older, SystemTime::now() - Duration::from_secs(3600));
+        TwoOld {
+            input,
+            out,
+            older,
+            newer,
+            jobs: vec![a, b],
+        }
+    }
+
+    fn poster(out: &Path) -> Vec<u8> {
+        std::fs::read(out.join("poster").join("x")).unwrap()
+    }
+
+    /// Two ended work folders that each hold an old `poster`: the newer is
+    /// put back, whatever order the folders are listed in, and the older is
+    /// kept for good under a name never put back nor deleted.
     #[test]
     fn test_the_newer_of_two_old_outputs_is_put_back() {
-        for older_first in [true, false] {
-            let d = scratch(&format!("twoold{older_first}"));
-            let input = d.join("in.mp4");
-            std::fs::write(&input, b"original").unwrap();
-            let out = d.join("out");
-            let job = |tag: &[u8], stop: usize| {
-                let w = WorkDir::new(&out, &input, OURS).unwrap();
-                let work = w.path().to_path_buf();
-                std::fs::write(work.join("a.mp4"), tag).unwrap();
-                for f in ["poster", "cmaf"] {
-                    std::fs::create_dir(work.join(f)).unwrap();
-                    note_made(&work, &format!("{f}/x")).unwrap();
-                    std::fs::write(work.join(f).join("x"), tag).unwrap();
-                }
-                if stop == usize::MAX {
-                    w.commit(&CRASH_NAMES, true).unwrap();
-                    return None;
-                }
-                assert!(!w.commit_steps(&CRASH_NAMES, stop).unwrap());
-                let mut w = std::mem::ManuallyDrop::new(w);
-                drop(w.alive.take());
-                drop(w.lock.take());
-                Some(w)
-            };
-            let name = |n: &str| out.join(format!("{PREFIX}{n}"));
-            // The older: v1 moved aside by a job that ended, kept out of
-            // the way while later jobs run.
-            job(b"v1", usize::MAX);
-            let a = job(b"v2", 3).unwrap();
-            std::fs::rename(a.path(), d.join("away")).unwrap();
-            assert!(!out.join("poster").exists());
-            job(b"v3", usize::MAX);
-            assert_eq!(std::fs::read(out.join("poster").join("x")).unwrap(), b"v3");
-            // The newer: v3 moved aside a moment ago.
-            let b = job(b"v4", 3).unwrap();
-            let (older, newer) = if older_first { ("a", "b") } else { ("b", "a") };
-            std::fs::rename(d.join("away"), name(older)).unwrap();
-            std::fs::rename(b.path(), name(newer)).unwrap();
-            let hour_ago = SystemTime::now() - Duration::from_secs(3600);
-            std::fs::File::options()
-                .write(true)
-                .open(name(older).join(ALIVE))
-                .unwrap()
-                .set_modified(hour_ago)
-                .unwrap();
-            drop(WorkDir::new(&out, &input, OURS).unwrap());
-            assert_eq!(
-                std::fs::read(out.join("poster").join("x")).unwrap(),
-                b"v3",
-                "older first {older_first}"
-            );
-            let kept = name(older).join(format!("{ASIDE}poster"));
+        for (older, newer) in [("a", "b"), ("b", "a")] {
+            let d = scratch(&format!("twoold{older}"));
+            let t = two_old(&d, older, newer);
+            drop(WorkDir::new(&t.out, &t.input, OURS).unwrap());
+            assert_eq!(poster(&t.out), b"v3", "older {older}");
+            let kept = t.older.join(format!("{KEPT_PREFIX}poster"));
             assert_eq!(std::fs::read(kept.join("x")).unwrap(), b"v1");
-            drop(std::mem::ManuallyDrop::into_inner(a));
-            drop(std::mem::ManuallyDrop::into_inner(b));
+            assert!(!t.older.join(format!("{ASIDE}poster")).exists());
+            drop(t);
             std::fs::remove_dir_all(&d).ok();
         }
+    }
+
+    /// Which of two old copies is newer rests on the folders' times. Where
+    /// they point the wrong way, the older is put back, and the newer is
+    /// still there after the job after that too: nothing is deleted.
+    #[test]
+    fn test_with_the_times_the_wrong_way_round_no_copy_is_deleted() {
+        let d = scratch("twooldwrong");
+        let t = two_old(&d, "a", "b");
+        set_began(&t.older, SystemTime::now());
+        set_began(&t.newer, SystemTime::now() - Duration::from_secs(7200));
+        drop(WorkDir::new(&t.out, &t.input, OURS).unwrap());
+        drop(WorkDir::new(&t.out, &t.input, OURS).unwrap());
+        assert_eq!(poster(&t.out), b"v1");
+        let kept = t.newer.join(format!("{KEPT_PREFIX}poster"));
+        assert_eq!(std::fs::read(kept.join("x")).unwrap(), b"v3");
+        drop(t);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A refusal names every old copy of the missing output, in folders
+    /// that cannot be told and in ended ones, newest first, says that only
+    /// the newest goes back, and never says to remove anything.
+    #[test]
+    fn test_a_refusal_names_every_old_copy_newest_first() {
+        let d = scratch("twooldsaid");
+        let t = two_old(&d, "a", "b");
+        // The older cannot be told: a copy of its liveness lock stays held.
+        let copy = sys::open_plain(&t.older.join(ALIVE), true).unwrap();
+        copy.try_lock().unwrap();
+        let e = WorkDir::new(&t.out, &t.input, OURS).unwrap_err();
+        assert_eq!(e.code(), "store.io", "{e}");
+        let said = e.to_string();
+        let older = t.older.join(format!("{ASIDE}poster")).display().to_string();
+        let newer = t.newer.join(format!("{ASIDE}poster")).display().to_string();
+        let (at_older, at_newer) = (said.find(&older), said.find(&newer));
+        assert!(
+            at_newer.is_some() && at_older.is_some() && at_newer < at_older,
+            "{said}"
+        );
+        assert!(said.contains("only the newest"), "{said}");
+        assert!(!said.contains("remove"), "{said}");
+        assert!(!t.out.join("poster").exists());
+        drop(copy);
+        drop(t);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// When the newest copy cannot be put back, the job is refused and no
+    /// older copy is put back in its stead; once the newest can be moved,
+    /// the next job puts it back.
+    #[test]
+    fn test_when_the_newest_cannot_be_put_back_no_older_one_is() {
+        if !rights_hold() {
+            return;
+        }
+        let d = scratch("twooldheld");
+        let t = two_old(&d, "a", "b");
+        let newer_aside = t.newer.join(format!("{ASIDE}poster"));
+        let held = if cfg!(windows) {
+            hold_file(&newer_aside, "x")
+        } else {
+            hold_file(&t.newer, "x")
+        };
+        let e = WorkDir::new(&t.out, &t.input, OURS).unwrap_err();
+        assert_eq!(e.code(), "store.io", "{e}");
+        assert!(e.to_string().contains("only the newest"), "{e}");
+        assert!(!t.out.join("poster").exists(), "no older copy in its stead");
+        assert!(t.older.join(format!("{ASIDE}poster")).exists());
+        drop(held);
+        drop(WorkDir::new(&t.out, &t.input, OURS).unwrap());
+        assert_eq!(poster(&t.out), b"v3");
+        drop(t);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Every file and folder under `dir`, with its size, in name order.
+    fn tree(dir: &Path) -> Vec<(String, u64)> {
+        let mut all = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let m = e.metadata().unwrap();
+            let n = e.file_name().to_string_lossy().into_owned();
+            if m.is_dir() {
+                all.extend(
+                    tree(&e.path())
+                        .into_iter()
+                        .map(|(p, s)| (format!("{n}/{p}"), s)),
+                );
+                all.push((format!("{n}/"), 0));
+            } else {
+                all.push((n, m.len()));
+            }
+        }
+        all.sort();
+        all
+    }
+
+    /// A few hundred work folders left for good (each keeping a file of
+    /// the person's) do not use up the open files of a process: each
+    /// folder's liveness file is let go once it is judged. Run in a child
+    /// process with a limit of 64 open files.
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn test_hundreds_of_left_folders_do_not_use_up_open_files() {
+        let d = scratch("manyleft");
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let out = d.join("out");
+        for n in 0..300 {
+            let left = out.join(format!("{PREFIX}1-{n}-abc"));
+            std::fs::create_dir_all(&left).unwrap();
+            std::fs::write(left.join(ALIVE), b"").unwrap();
+            std::fs::write(left.join(KEPT_LIST), b"the person's").unwrap();
+        }
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "outdir::tests::test_open_files_child",
+                "--test-threads",
+                "1",
+            ])
+            .env("MF_TEST_OPEN_FILES", &d)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && said.contains("1 passed"), "{said}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The child of the test above.
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn test_open_files_child() {
+        let Some(d) = std::env::var_os("MF_TEST_OPEN_FILES").map(PathBuf::from) else {
+            return;
+        };
+        sys::limit_open_files(64).unwrap();
+        let job = WorkDir::new(&d.join("out"), &d.join("in.mp4"), OURS).unwrap();
+        assert!(job.kept.len() >= 300, "{}", job.kept.len());
     }
 
     /// Every work folder is judged before any is touched: with one that
@@ -2962,14 +3315,12 @@ pub(crate) mod tests {
             let stray = out.join(format!("{PREFIX}{}", if stray_first { "0" } else { "b" }));
             std::fs::create_dir_all(stray.join(ALIVE)).unwrap();
             std::fs::create_dir(stray.join(format!("{ASIDE}extra"))).unwrap();
+            let (before, out_before) = (tree(&ended), tree(&out));
             let e = WorkDir::new(&out, &input, OURS).unwrap_err();
             assert_eq!(e.code(), "store.io", "{e}");
             assert!(e.to_string().contains(&stray.display().to_string()), "{e}");
-            assert!(
-                ended.join(format!("{ASIDE}poster")).exists(),
-                "stray first {stray_first}"
-            );
-            assert!(!out.join("poster").exists());
+            assert_eq!(tree(&ended), before, "stray first {stray_first}");
+            assert_eq!(tree(&out), out_before, "stray first {stray_first}");
             std::fs::remove_dir_all(&stray).unwrap();
             drop(WorkDir::new(&out, &input, OURS).unwrap());
             assert_eq!(std::fs::read(out.join("poster").join("x")).unwrap(), b"old");

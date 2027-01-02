@@ -537,7 +537,8 @@ fn files_this_library_cannot_show_it_made_are_kept() {
 }
 
 /// An old folder a job that ended left aside, held open so it cannot be
-/// moved back now, is kept.
+/// moved back now (where the system keeps a held file from moving), is
+/// kept: the job is refused, and the next job puts it back.
 #[test]
 fn an_old_folder_that_cannot_go_back_is_kept() {
     if !have_ffmpeg() {
@@ -552,11 +553,18 @@ fn an_old_folder_that_cannot_go_back_is_kept() {
     std::fs::write(w.join(".mf-alive"), b"").unwrap();
     std::fs::write(w.join(".old-poster").join("p.jpg"), b"the only copy").unwrap();
     let held = std::fs::File::open(w.join(".old-poster").join("p.jpg")).unwrap();
-    audio(&Config::default(), &i, &out).unwrap();
+    if let Err(e) = audio(&Config::default(), &i, &out) {
+        assert_eq!(e.code(), "store.io", "{e}");
+        assert_eq!(
+            std::fs::read(w.join(".old-poster").join("p.jpg")).unwrap(),
+            b"the only copy"
+        );
+    }
     drop(held);
-    assert!(
-        out.join("poster").join("p.jpg").exists() || w.join(".old-poster").join("p.jpg").exists(),
-        "the old poster folder is gone"
+    audio(&Config::default(), &i, &out).unwrap();
+    assert_eq!(
+        std::fs::read(out.join("poster").join("p.jpg")).unwrap(),
+        b"the only copy"
     );
 }
 
