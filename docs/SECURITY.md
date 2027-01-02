@@ -110,8 +110,9 @@ such runs carry `oom_score_adj` 1000.
   budget (readings are at most 20 ms apart) and can go over by what it
   allocates before then; the overshoot test prints how much. A peak
   between readings is not missed, since the reading is the footprint's
-  high mark. A run that goes over and finishes before the next reading
-  is not refused: it has ended and let the memory go.
+  high mark, and a run that goes over is refused even when it finishes
+  before the next reading: the reading taken before it is reaped sees
+  the mark.
 - **ffmpeg itself is not sandboxed.** It runs as a separate program under
   the limits above, with only the `file` protocol, but without seccomp,
   a sandbox profile or mitigation policies.
