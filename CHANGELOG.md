@@ -130,8 +130,11 @@
   job clears only folders whose lock it can take, and of those only the
   recorded files, their part files and the job's scratch files, and a
   folder only once that leaves it empty, putting back an old output a
-  crash left moved aside. Anything else stays. Nothing is deleted as a
-  whole tree.
+  crash left moved aside, the newest first. A folder it cannot judge is
+  left and reported, unless it holds an old output out of its place or
+  cannot be listed: then the job is refused before anything is moved,
+  naming the file and where it belongs. Anything else stays. Nothing is
+  deleted as a whole tree.
   Outputs, single files and the output folder's list included, are moved
   in without replacing anything: an old output goes aside into the work
   folder first and is
@@ -149,8 +152,8 @@
   left is named with why (the system's error, or what else stays) in the
   new `work_folders_left` of `JobFinished` when there is an observer,
   otherwise by the new `take_work_folders_left()`, and is cleared by the
-  next job into that folder, which waits at most 3 s in all for the
-  folders it clears. A stopped ffmpeg is always waited for, up to 5 s,
+  next job into that folder, which waits at most 3 s for the folders it
+  cannot yet judge and 3 s for those it clears. A stopped ffmpeg is always waited for, up to 5 s,
   before its files are cleared. Records and lists are written to a new
   file and renamed into place, never through a link; the lock and
   liveness files are made new, or opened as they are, never through a
@@ -217,14 +220,6 @@
   non-exhaustive.
 
 ### Fixed
-- A job that clears the work folders ended jobs left in its output folder
-  asks again while a liveness file is still locked, as it is on Linux and
-  macOS for the moment a process being started by another thread holds a
-  copy of it. If it stays locked past the wait, the job is refused as
-  `busy` and moves nothing; a folder that cannot be judged and holds an
-  old output out of its place refuses the job, naming the folder. The
-  folders' entries are cleared in name order, whatever order the file
-  system lists them in.
 - A rendition that missed its quality target by less than the score's
   stored precision could be stored with a score equal to the target, so
   its manifest read as met. A miss is now stored just under the target.
