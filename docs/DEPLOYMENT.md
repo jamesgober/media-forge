@@ -135,7 +135,15 @@ memory the jobs may have together before raising `max_media_jobs`. A
 HEIC image job also counts the memory its ffmpeg run is held to: a
 whole-canvas picture at 16 bits a sample for each decoder thread and two
 more, and 256 MiB, at most `limits.job_memory` (about 1 GB for a 12 MP
-photo on 8 threads, the full 2 GiB for 48 MP). On
+photo on 8 threads, the full 2 GiB for 48 MP). Image jobs start in the
+order they came: one that does not fit beside the jobs running waits
+until it does, and the jobs behind it wait with it, so a large HEIC can
+hold small pictures back for as long as its run takes (at most the image
+time limit). A video or audio job that does not fit is `busy` at once,
+and with the defaults it fits only when nothing else runs: steady image
+traffic can keep it `busy` for as long as the traffic lasts, and while
+it runs no image job starts. Where both must go on, give
+`limits.memory_total` room for a media run and the image jobs together. On
 Linux a run is also marked first to be ended if the system runs out of
 memory (`oom_score_adj` 1000), ahead of the host, should the watch be
 late. The watch reads memory every few milliseconds: a test child that

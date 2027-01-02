@@ -96,10 +96,20 @@ pub fn save(dir: impl AsRef<Path>, name: &str, bytes: &[u8]) -> Result<PathBuf> 
     Ok(to)
 }
 
-/// True when both names lead to the same file (not through links).
+/// True when both names lead to the same file (not through links), as
+/// far as the file system can tell.
 fn same_file(a: &Path, b: &Path) -> bool {
-    match (crate::sys::file_id(a, false), crate::sys::file_id(b, false)) {
-        (Ok(x), Ok(y)) => x == y,
+    let ids = (crate::sys::file_id(a, false), crate::sys::file_id(b, false));
+    #[cfg(test)]
+    let ids = if tests::NO_IDS.with(std::cell::Cell::get) {
+        let none = crate::sys::FileId::UNUSABLE;
+        (ids.0.map(|_| none), ids.1.map(|_| none))
+    } else {
+        ids
+    };
+    // Some file systems answer 0 for every file: no answer there.
+    match ids {
+        (Ok(x), Ok(y)) => x.usable() && x == y,
         _ => false,
     }
 }
@@ -195,6 +205,8 @@ pub(crate) mod tests {
         pub(crate) static BEFORE_RENAME: RefCell<Hook> = const { RefCell::new(None) };
         /// Writing the hidden file fails as on a full disk.
         pub(crate) static WRITE_FAILS: Cell<bool> = const { Cell::new(false) };
+        /// Every file id reads as 0, as on a file system that gives none.
+        pub(crate) static NO_IDS: Cell<bool> = const { Cell::new(false) };
     }
 
     fn hidden_left(d: &Path) -> usize {
@@ -271,6 +283,26 @@ pub(crate) mod tests {
         let r = save(&d, "late.jpg", b"result");
         BEFORE_RENAME.with(|h| *h.borrow_mut() = None);
         assert_eq!(r.unwrap_err().code(), "store.exists");
+        assert_eq!(std::fs::read(d.join("late.jpg")).unwrap(), b"the user's");
+        assert_eq!(hidden_left(&d), 0);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Where the file system gives no file ids, a name taken at the last
+    /// moment is still told apart from the result: not taken as saved.
+    #[test]
+    fn test_a_name_taken_where_files_have_no_ids_is_not_saved() {
+        let d = scratch("noids");
+        BEFORE_RENAME.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|to: &Path| {
+                std::fs::write(to, b"the user's").unwrap();
+            }));
+        });
+        NO_IDS.with(|n| n.set(true));
+        let r = save(&d, "late.jpg", b"result");
+        NO_IDS.with(|n| n.set(false));
+        BEFORE_RENAME.with(|h| *h.borrow_mut() = None);
+        assert_eq!(r.map(|_| ()).unwrap_err().code(), "store.exists");
         assert_eq!(std::fs::read(d.join("late.jpg")).unwrap(), b"the user's");
         assert_eq!(hidden_left(&d), 0);
         std::fs::remove_dir_all(&d).ok();
