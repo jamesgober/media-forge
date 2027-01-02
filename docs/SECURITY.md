@@ -131,6 +131,12 @@ such runs carry `oom_score_adj` 1000.
   for the largest (a 15 min limit). Windows, Linux (64-bit) and macOS
   count CPU time, and a test fails if any of them stops doing so; on
   other platforms the limit is wall time at the limit itself.
+- **An isolated decode's worker is not yet counted in
+  `limits.memory_total`.** The worker is held to its own limit, about
+  `limits.job_memory`, but `Forge::submit` counts only the job's own
+  estimate, so while AVIF decodes (or, with `isolation` set to `all`,
+  most decodes) run in workers, the jobs together can pass
+  `memory_total` by up to that much each. HEIC's ffmpeg run is counted.
 - **Data after an image is accepted, not refused.** Phones append data
   after the image (motion photos, gain maps), and outputs are always
   encoded from pixels, so the tail never reaches an output. A host that

@@ -263,7 +263,17 @@ pub fn convert(bytes: &[u8], format: Format) -> Result<Rendition> {
         .outputs
         .first()
         .ok_or_else(|| Error::invalid("convert", "the plan made no file"))?;
-    build(&m, p, &original.key, &config, &BTreeMap::new(), &deadline)
+    // One width: the file is its own anchor and starts at the fixed quality.
+    build(
+        &m,
+        p,
+        &original.key,
+        &config,
+        &BTreeMap::new(),
+        &deadline,
+        render::Start::default(),
+    )
+    .map(|b| b.0)
 }
 
 /// The request with the content ids of the registered marks filled in.
@@ -296,45 +306,69 @@ pub(crate) fn run(
     let plan = plan::plan(config, &m.source, &with_marks(request, marks))?;
     let key = &original.key;
     let template = &config.image.path_template;
+    let outputs = &plan.outputs;
+    // Anchors an eager output starts from are built first (a deferred
+    // anchor only for the quality it finds), then every other eager output
+    // in plan order.
+    let needed: Vec<bool> = (0..outputs.len())
+        .map(|i| outputs.iter().any(|p| !p.deferred && p.anchor() == Some(i)))
+        .collect();
+    let order: Vec<usize> = (0..outputs.len())
+        .filter(|&i| needed[i])
+        .chain((0..outputs.len()).filter(|&i| !needed[i] && !outputs[i].deferred))
+        .collect();
+    let mut starts = vec![render::Start::default(); outputs.len()];
+    let mut built: Vec<Option<Rendition>> = (0..outputs.len()).map(|_| None).collect();
+    // Outputs of one crop and size (one per format) are next to each other
+    // in that order; the resized frame is made once for them.
+    let mut last: Option<(crate::plan::Crop, u32, u32, crate::frame::Frame<u16>)> = None;
+    for i in order {
+        let p = &outputs[i];
+        let fresh =
+            !matches!(&last, Some((c, w, h, _)) if (*c, *w, *h) == (p.crop, p.width, p.height));
+        if fresh {
+            // The previous frame goes before the next is made, so only one
+            // is held at a time.
+            drop(last.take());
+            deadline.check()?;
+            last = Some((p.crop, p.width, p.height, render::sized(&m, p)?));
+        }
+        let sized = last
+            .as_ref()
+            .map(|l| &l.3)
+            .ok_or_else(|| Error::invalid("image", "rendition frame"))?;
+        let start = p.anchor().map(|a| starts[a]).unwrap_or_default();
+        let (r, next) = finish_build(sized, p, key, config, marks, &deadline, start)?;
+        starts[i] = next;
+        if !p.deferred {
+            built[i] = Some(r);
+        }
+    }
+    drop(last);
     let mut renditions = Vec::new();
     let mut deferred = Vec::new();
     let mut entries = Vec::new();
-    // Outputs of one crop and size (one per format) are next to each other
-    // in the plan; the resized frame is made once for them.
-    let mut last: Option<(crate::plan::Crop, u32, u32, crate::frame::Frame<u16>)> = None;
-    for p in &plan.outputs {
+    for (p, r) in outputs.iter().zip(built) {
         let mut entry = Entry::planned(p, key, template)?;
-        if p.deferred {
-            deferred.push(Deferred {
+        match r {
+            Some(r) => {
+                entry.built = Some(manifest::Built {
+                    content: r.content.to_hex(),
+                    bytes: r.bytes.len() as u64,
+                    score: r.score,
+                    target: r.target,
+                    met: r.target.map(|_| r.target_met),
+                });
+                renditions.push(r);
+            }
+            None => deferred.push(Deferred {
                 preset: p.preset.clone(),
                 width: p.width,
                 height: p.height,
                 format: p.format,
                 recipe: p.recipe(key),
                 name: p.name(key)?,
-            });
-        } else {
-            let fresh =
-                !matches!(&last, Some((c, w, h, _)) if (*c, *w, *h) == (p.crop, p.width, p.height));
-            if fresh {
-                // The previous frame goes before the next is made, so only
-                // one is held at a time.
-                drop(last.take());
-                deadline.check()?;
-                last = Some((p.crop, p.width, p.height, render::sized(&m, p)?));
-            }
-            let sized = last
-                .as_ref()
-                .map(|l| &l.3)
-                .ok_or_else(|| Error::invalid("image", "rendition frame"))?;
-            let r = finish_build(sized, p, key, config, marks, &deadline)?;
-            entry.built = Some(manifest::Built {
-                content: r.content.to_hex(),
-                bytes: r.bytes.len() as u64,
-                score: r.score,
-                target: r.target,
-            });
-            renditions.push(r);
+            }),
         }
         entries.push(entry);
     }
@@ -386,7 +420,24 @@ pub(crate) fn build_recipe(
             continue;
         };
         if let Some(p) = plan.outputs.iter().find(|p| p.recipe(key) == *recipe) {
-            return build(&m, p, key, config, marks, &deadline).map(Some);
+            // The anchor's search again, for the quality it finds: the
+            // same pixels and plan give the same start as the eager run.
+            let start = match p.anchor().and_then(|a| plan.outputs.get(a)) {
+                Some(a) => {
+                    build(
+                        &m,
+                        a,
+                        key,
+                        config,
+                        marks,
+                        &deadline,
+                        render::Start::default(),
+                    )?
+                    .1
+                }
+                None => render::Start::default(),
+            };
+            return build(&m, p, key, config, marks, &deadline, start).map(|b| Some(b.0));
         }
     }
     Ok(None)
@@ -399,9 +450,18 @@ fn build(
     config: &Config,
     marks: &BTreeMap<String, Watermark>,
     deadline: &Deadline,
-) -> Result<Rendition> {
+    start: render::Start,
+) -> Result<(Rendition, render::Start)> {
     deadline.check()?;
-    finish_build(&render::sized(m, p)?, p, key, config, marks, deadline)
+    finish_build(
+        &render::sized(m, p)?,
+        p,
+        key,
+        config,
+        marks,
+        deadline,
+        start,
+    )
 }
 
 /// A rendition from its resized frame (see [`render::sized`]).
@@ -412,9 +472,11 @@ fn finish_build(
     config: &Config,
     marks: &BTreeMap<String, Watermark>,
     deadline: &Deadline,
-) -> Result<Rendition> {
-    let b = render::finish(sized, p, config, marks, deadline)?;
-    Ok(Rendition {
+    start: render::Start,
+) -> Result<(Rendition, render::Start)> {
+    let b = render::finish(sized, p, config, marks, deadline, start)?;
+    let next = b.next;
+    let r = Rendition {
         name: p.name(key)?,
         content: ContentId::of(&b.bytes),
         bytes: b.bytes,
@@ -429,7 +491,8 @@ fn finish_build(
         encoder_quality: u32::from(b.quality),
         probes: b.probes,
         encoder: p.encoder,
-    })
+    };
+    Ok((r, next))
 }
 
 /// Capture time and GPS as the metadata policy allows.

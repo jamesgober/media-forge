@@ -34,6 +34,47 @@
   as a video decode does. `Forge::submit` counts that memory in
   `limits.memory_total` beside the job's own estimate, so HEIC jobs
   running together stay within the budget.
+- The manifest is version 2. Each lossy built file has `met` beside
+  `score` and `target`: whether it reached the target, as its own field.
+  From version 2 on a reader ignores fields it does not know and refuses
+  only a version it does not know, so later additions do not break it;
+  score, target and met must appear together. `Manifest::from_json` still
+  reads version 1 manifests and takes `met` from their two numbers.
+  `manifest::Built` is `#[non_exhaustive]`; build one with
+  `Built::lossless` or `Built::lossy`. The service protocol is version 3,
+  since it carries the new manifest; upgrade clients and servers together.
+- `PIPELINE_VERSION` is 3, so every derived name changes once. A lossy
+  file's quality search starts where the search of the smallest width of
+  the same format and target ended (its anchor), instead of at a fixed
+  quality; the anchor starts at the fixed quality as before. The recipe
+  names the anchor by its size and the hash of its whole recipe
+  (`start=from 1080x810 0123456789abcdef`, or `start=fixed`), and a file
+  built alone repeats its anchor's search first (at most 6 more encodes
+  at the anchor's width by default), so it is still the same bytes as in
+  a run. A search from an anchor's result that stops on a pass
+  in the upper half of the window halves the gap between the highest
+  quality seen to fail and the pass, at most three more encodes, and keeps
+  the lowest quality that still meets the target. One that passes nowhere
+  is searched again from the fixed quality, so a file is never flagged as
+  missing its target where the search without an anchor meets it. On five
+  generated 12 and 24 MP pictures, AVIF, WebP and JPEG at every default
+  width took 3.30 encodes a file instead of 3.92, every file meeting its
+  target as before, with total size 3.3% smaller; the largest single file
+  grew by 10% (`docs/PERFORMANCE.md`).
+  With files stored by an earlier version: the files already built keep
+  their names and stay valid, but a deferred file a stored manifest lists
+  is refused under its old name ("no plan for this original makes that
+  recipe"). Run `reprocess` (or the job again) for each original to write
+  the new names and manifest, then delete the derived files no manifest
+  lists any more.
+- Every encode of a rendition is scored against the source's planes made
+  once (XYB at every scale), instead of converting the source again for
+  each. The scores are the same, bit for bit. Those planes take about 16
+  bytes a pixel of the rendition during its search, so the peak-memory
+  bound is now 72 bytes a pixel of the largest rendition, up from 56
+  (plus 3.5 times the 8-bit decoded input, as before). For planning
+  memory: on five generated 12 and 24 MP pictures the highest peak of a
+  job went from 334 to 376 MiB.
 - `estimate_image_memory` takes the probe and counts bit depth and alpha:
   3.75 bytes a channel for 8-bit pictures and 4.5 for deeper ones at full
   size, above the peak measured for every decoder, so a job stays under

@@ -30,8 +30,8 @@ use crate::sniff::Format;
 use crate::processor::{AudioRequest, ImageRequest, VideoRequest};
 
 /// Protocol version; both sides must speak the same one. Version 2 has
-/// the X25519 handshake.
-pub const VERSION: u16 = 2;
+/// the X25519 handshake; version 3 sends manifest version 2.
+pub const VERSION: u16 = 3;
 /// Largest frame body.
 pub const MAX_BODY: usize = 1 << 20;
 /// Data is sent in pieces of at most this many bytes.

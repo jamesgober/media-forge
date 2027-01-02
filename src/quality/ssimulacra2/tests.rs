@@ -131,6 +131,119 @@ fn test_matches_the_reference() {
 /// differences survive the blur on top of a large signal: blur(a + b) -
 /// blur(a) must equal blur(b). With f32 filter state the error was about
 /// 1e-5; with f64 state only the f32 output rounding (about 1e-7) is left.
+/// The score as it was computed before the reference's side was kept:
+/// both images through every scale together. The oracle for
+/// [`Reference`], which must give the same bits.
+fn scored_together<T: Resizable>(reference: &Frame<T>, distorted: &Frame<T>) -> f64 {
+    let (w, h) = (reference.width() as usize, reference.height() as usize);
+    let backgrounds: &[f32] = if has_alpha(reference) || has_alpha(distorted) {
+        &BACKGROUNDS
+    } else {
+        &BACKGROUNDS[..1]
+    };
+    let mut worst = f64::INFINITY;
+    for &bg in backgrounds {
+        let (mut a, mut b) = (linear_planes(reference, bg), linear_planes(distorted, bg));
+        let (mut w, mut h) = (w, h);
+        let gauss = Gaussian::new();
+        let mut sums = Vec::new();
+        let (mut above_w, mut above_h) = (w, h);
+        for _ in 0..SCALES {
+            if above_w < 8 || above_h < 8 {
+                break;
+            }
+            let (na, nw, nh) = downscale(&a, w, h);
+            let (nb, _, _) = downscale(&b, w, h);
+            let (mut xa, mut xb) = (a, b);
+            to_positive_xyb(&mut xa);
+            to_positive_xyb(&mut xb);
+            let mut s = ScaleSums {
+                ssim: [0.0; 6],
+                edge: [0.0; 12],
+            };
+            for c in 0..3 {
+                let (ssim, edge) = channel_sums(&gauss, &xa[c], &xb[c], w, h);
+                let per_pixel = 1.0 / (w * h) as f64;
+                s.ssim[c * 2] = per_pixel * ssim[0];
+                s.ssim[c * 2 + 1] = (per_pixel * ssim[1]).sqrt().sqrt();
+                s.edge[c * 4] = per_pixel * edge[0];
+                s.edge[c * 4 + 1] = (per_pixel * edge[1]).sqrt().sqrt();
+                s.edge[c * 4 + 2] = per_pixel * edge[2];
+                s.edge[c * 4 + 3] = (per_pixel * edge[3]).sqrt().sqrt();
+            }
+            sums.push(s);
+            (above_w, above_h) = (w, h);
+            (a, b, w, h) = (na, nb, nw, nh);
+        }
+        worst = worst.min(combine(&sums));
+    }
+    worst
+}
+
+/// With alpha: every fourth pixel half transparent when `translucent`.
+fn with_alpha(f: &Frame<u8>, translucent: bool) -> Frame<u8> {
+    let d = f
+        .as_slice()
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| {
+            [
+                p[0],
+                p[1],
+                p[2],
+                if translucent && i % 4 == 1 { 100 } else { 255 },
+            ]
+        })
+        .collect();
+    Frame::from_vec(f.width(), f.height(), Layout::Rgba, d).unwrap()
+}
+
+#[test]
+fn test_the_reference_kept_across_scores_gives_the_same_bits() {
+    for (k, (w, h)) in [(64, 48), (33, 17), (257, 129), (8, 8), (15, 300), (9, 64)]
+        .into_iter()
+        .enumerate()
+    {
+        let src = photo(w, h, k as u32 + 11);
+        let n = noise(src.as_slice().len(), 7 + k as u32);
+        let distortions = [
+            box_blur(&src),
+            map(&src, |i, v| v.saturating_add(n[i] / 16).saturating_sub(8)),
+            map(&src, |_, v| v & 0xF0),
+            src.clone(),
+        ];
+        // One reference, scored against every distortion in turn: nothing
+        // of one score may reach the next.
+        let kept = Reference::new(&src).unwrap();
+        for (j, d) in distortions.iter().enumerate() {
+            let want = scored_together(&src, d);
+            assert_eq!(
+                kept.score(d).unwrap().to_bits(),
+                want.to_bits(),
+                "{w}x{h} {j}"
+            );
+            assert_eq!(ssimulacra2(&src, d).unwrap().to_bits(), want.to_bits());
+        }
+        // Alpha on both sides, and only on the distorted side (the
+        // reference's other background is made when it is needed).
+        for (ref_translucent, dist_translucent) in [(true, true), (false, true), (true, false)] {
+            let a = with_alpha(&src, ref_translucent);
+            let kept = Reference::new(&a).unwrap();
+            for d in &distortions {
+                let b = with_alpha(d, dist_translucent);
+                let want = scored_together(&a, &b);
+                assert_eq!(
+                    kept.score(&b).unwrap().to_bits(),
+                    want.to_bits(),
+                    "{w}x{h} alpha"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn test_blur_keeps_small_differences() {
     let g = Gaussian::new();
