@@ -270,7 +270,7 @@ impl WorkDir {
             }
         }
         let lock = lock(out, &input)?;
-        let kept = sweep(out, &input);
+        let kept = sweep(out, &input)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1011,6 +1011,24 @@ fn listing(dir: &Path) -> std::io::Result<Vec<std::io::Result<std::fs::DirEntry>
     Ok(entries)
 }
 
+/// Whether the work folder `dir` holds an old output moved aside whose
+/// place in `out` is empty.
+fn out_of_place(dir: &Path, out: &Path) -> bool {
+    let mut found = false;
+    for_asides(dir, |aside| {
+        let name = aside.file_name().map(|n| n.to_string_lossy().into_owned());
+        if let Some(n) = name.as_deref().and_then(|n| n.strip_prefix(ASIDE))
+            && matches!(
+                std::fs::symlink_metadata(out.join(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            found = true;
+        }
+    });
+    found
+}
+
 /// Call `f` with every old output moved aside in the work folder `dir`.
 fn for_asides(dir: &Path, mut f: impl FnMut(&Path)) {
     for entry in listing(dir).into_iter().flatten().flatten() {
@@ -1658,20 +1676,25 @@ fn sync_tree(p: &Path) -> std::io::Result<()> {
 /// the new output is whole in its place and the old one matches its list
 /// where it lies; then what the job put there is cleared (see
 /// [`clear_until`]), all within one [`CLEAR_WAIT`].
-/// A work folder that holds the input, or may, is left alone. Best effort.
-/// Returns what stays that no job has reported yet.
-fn sweep(out: &Path, input: &Input) -> Vec<Kept> {
+/// A work folder that holds the input, or may, is left alone. Best effort,
+/// but never past a folder that holds an old output moved out of its place
+/// and cannot be judged: the job is refused instead (`busy` while a copy
+/// of a liveness lock is still held once the wait has run out). Returns
+/// what stays that no job has reported yet.
+fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
     let top = match read_list(&out.join(LIST)) {
         Ok(List::Ours(entries)) => entries,
         _ => Vec::new(),
     };
     let mut kept = Vec::new();
     let Ok(entries) = listing(out) else {
-        return kept;
+        return Ok(kept);
     };
-    // One wait for the whole sweep, however many folders were left.
+    // One wait for the whole sweep, however many folders were left, and
+    // one for copies of liveness locks, from the first one seen.
     let started = std::time::Instant::now();
     let until = started + CLEAR_WAIT;
+    let mut copies_until = None;
     for entry in entries.into_iter().flatten() {
         let dir = entry.path();
         if !entry.file_name().to_string_lossy().starts_with(PREFIX)
@@ -1684,19 +1707,35 @@ fn sweep(out: &Path, input: &Input) -> Vec<Kept> {
         // for as long as its liveness file is locked, so no job of a folder
         // here runs. A liveness lock still held is a copy: on Unix a
         // process started by another thread holds copies of the open files
-        // until it runs its program. Asked again until the sweep's wait
-        // runs out; a folder passed over here keeps an old output that
-        // was moved aside out of its place.
+        // until it runs its program, and the copy goes then. Asked again
+        // until that wait runs out; a copy held longer (a child that hangs
+        // before it runs its program) refuses the job, which must not go
+        // on past a folder it cannot judge.
         let held = loop {
             match left(&dir) {
                 Left::Dead(held) => break Some(held),
-                Left::Locked if std::time::Instant::now() < until => {
+                Left::Locked => {
+                    let now = std::time::Instant::now();
+                    if now >= *copies_until.get_or_insert(now + CLEAR_WAIT) {
+                        return Err(Error::Busy {
+                            retry_after_ms: BUSY_RETRY_MS,
+                        });
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                Left::Locked | Left::Keep => break None,
+                Left::Keep => break None,
             }
         };
         let Some(held) = held else {
+            // Its liveness file cannot be read or locked: left alone, unless
+            // it holds an old output whose place is empty, which only
+            // clearing the folder puts back.
+            if out_of_place(&dir, out) {
+                return Err(refused(format!(
+                    "the work folder {} holds an old output moved out of its place, and whether its job has ended cannot be told; look at it, then move it back or remove the folder",
+                    dir.display()
+                )));
+            }
             continue;
         };
         let done = reported(&dir);
@@ -1735,7 +1774,7 @@ fn sweep(out: &Path, input: &Input) -> Vec<Kept> {
             }
         }
     }
-    kept
+    Ok(kept)
 }
 
 #[cfg(test)]
@@ -2564,8 +2603,83 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// The crash tests' outputs, old and new, in `out`, and a job that ends
+    /// (its locks go, its work folder stays) at step `stop` of its commit.
+    fn crashed_at(d: &Path, stop: usize) -> (PathBuf, PathBuf, std::mem::ManuallyDrop<WorkDir>) {
+        let input = d.join("in.mp4");
+        std::fs::write(&input, b"original").unwrap();
+        let out = d.join("out");
+        let make = |tag: &[u8]| {
+            let w = WorkDir::new(&out, &input, OURS).unwrap();
+            let work = w.path().to_path_buf();
+            std::fs::write(work.join("a.mp4"), tag).unwrap();
+            for f in ["poster", "cmaf"] {
+                std::fs::create_dir(work.join(f)).unwrap();
+                note_made(&work, &format!("{f}/x")).unwrap();
+                std::fs::write(work.join(f).join("x"), tag).unwrap();
+            }
+            w
+        };
+        make(b"old").commit(&CRASH_NAMES, true).unwrap();
+        let w = make(b"new");
+        assert!(!w.commit_steps(&CRASH_NAMES, stop).unwrap());
+        let mut w = std::mem::ManuallyDrop::new(w);
+        drop(w.alive.take());
+        drop(w.lock.take());
+        (input, out, w)
+    }
+
+    /// A copy of a crashed job's liveness lock held past the wait (a child
+    /// that hangs before it runs its program) refuses the next job as
+    /// `busy`, and nothing is moved; once the copy goes, the next job puts
+    /// the old output back.
+    #[test]
+    fn test_a_copy_held_past_the_wait_refuses_the_job() {
+        let d = scratch("copyheld");
+        // a.mp4 swapped, the old poster moved aside, the new one not in yet.
+        let (input, out, w) = crashed_at(&d, 3);
+        let copy = sys::open_plain(&w.path().join(ALIVE), true).unwrap();
+        copy.try_lock().unwrap();
+        let e = WorkDir::new(&out, &input, OURS).unwrap_err();
+        assert!(matches!(e, Error::Busy { .. }), "{e}");
+        assert!(!out.join("poster").exists());
+        assert!(w.path().join(format!("{ASIDE}poster")).exists());
+        drop(copy);
+        drop(WorkDir::new(&out, &input, OURS).unwrap());
+        assert_eq!(std::fs::read(out.join("poster").join("x")).unwrap(), b"old");
+        assert!(!w.path().exists());
+        drop(std::mem::ManuallyDrop::into_inner(w));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A work folder whose liveness file cannot be read (here a folder at
+    /// its name) is left alone when nothing in it is out of its place, and
+    /// refuses the job when it holds an old output whose place is empty.
+    #[test]
+    fn test_a_folder_that_cannot_be_judged_refuses_only_with_an_output_out_of_place() {
+        for (stop, refuses) in [(0, false), (3, true)] {
+            let d = scratch(&format!("unjudged{stop}"));
+            let (input, out, w) = crashed_at(&d, stop);
+            let alive = w.path().join(ALIVE);
+            std::fs::remove_file(&alive).unwrap();
+            std::fs::create_dir(&alive).unwrap();
+            let r = WorkDir::new(&out, &input, OURS);
+            assert_eq!(r.is_err(), refuses, "stop {stop}: {:?}", r.as_ref().err());
+            if let Err(e) = r {
+                assert!(e.to_string().contains("out of its place"), "{e}");
+                assert!(w.path().join(format!("{ASIDE}poster")).exists());
+            }
+            assert!(w.path().exists(), "stop {stop}: left alone");
+            std::fs::remove_dir(&alive).unwrap();
+            drop(std::mem::ManuallyDrop::into_inner(w));
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
     /// A work folder is cleared only once its job has ended, however old:
-    /// one whose liveness file is locked is left.
+    /// one whose liveness file stays locked is left, and the job is refused
+    /// as `busy` (a job holds the output folder's lock for as long as its
+    /// liveness lock, so a lock still held here is a copy that did not go).
     #[test]
     fn test_a_live_job_folder_is_left_alone() {
         let d = scratch("alive");
@@ -2581,13 +2695,14 @@ pub(crate) mod tests {
         std::fs::write(unknown.join("part.mp4"), b"?").unwrap();
         let empty = d.join(format!("{PREFIX}empty"));
         std::fs::create_dir(&empty).unwrap();
-        drop(WorkDir::new(&d, &input, OURS).unwrap());
+        let e = WorkDir::new(&d, &input, OURS).unwrap_err();
+        assert_eq!(e.code(), "busy", "{e}");
         assert!(other.join("part.mp4").exists(), "a live job's folder");
-        assert!(unknown.exists(), "a folder without a liveness file is left");
-        assert!(!empty.exists(), "an empty folder is cleared");
         drop(held);
         drop(WorkDir::new(&d, &input, OURS).unwrap());
         assert!(!other.exists(), "cleared once its job ended");
+        assert!(unknown.exists(), "a folder without a liveness file is left");
+        assert!(!empty.exists(), "an empty folder is cleared");
         std::fs::remove_dir_all(&d).ok();
     }
 
