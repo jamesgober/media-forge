@@ -413,14 +413,13 @@ fn files_in_a_left_work_folder_are_kept() {
     let first = audio(&Config::default(), &i, &d).unwrap();
     let mut said = first.kept_in_work_folders.clone();
     said.sort();
-    assert_eq!(said, [w.join(".old-poster"), kept.clone()]);
+    // Its place holds something its job did not put there: kept for good.
+    let old = w.join(".media-forge.kept-poster");
+    assert_eq!(said, [old.clone(), kept.clone()]);
     let second = audio(&Config::default(), &i, &d).unwrap();
     assert!(second.kept_in_work_folders.is_empty());
     assert_eq!(key(&kept), before, "the file is gone or changed");
-    assert_eq!(
-        std::fs::read(w.join(".old-poster").join("p.jpg")).unwrap(),
-        b"only copy"
-    );
+    assert_eq!(std::fs::read(old.join("p.jpg")).unwrap(), b"only copy");
 }
 
 /// Every other way to name the input is still the input.
