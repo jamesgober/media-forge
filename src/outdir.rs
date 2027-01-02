@@ -80,9 +80,15 @@ const LIST_PART: &str = ".list.part";
 /// library's, kept when a job replaced it (with `replace_other_files`).
 const KEPT_LIST: &str = ".media-forge.kept";
 /// The start of the name an old output is kept under for good, never put
-/// back and never deleted: one passed over because the place was filled
-/// by a newer copy in the same clearing.
+/// back and never deleted: one whose place holds something other than
+/// what its job made.
 const KEPT_PREFIX: &str = ".media-forge.kept-";
+
+/// In a work folder: the start of the record, per output, of what the job
+/// put in its place (`<sha256> <bytes>` of a file, or of a folder's list),
+/// written and synced before the old output there goes aside. An old
+/// output left aside is deleted only when its place holds just that.
+const MADE: &str = ".mf-made-";
 
 /// In a work folder: what in it a job has already reported.
 const REPORTED: &str = ".mf-reported";
@@ -450,6 +456,7 @@ impl WorkDir {
         let aside = self.path.join(format!("{ASIDE}{LIST}"));
         let moved = match std::fs::symlink_metadata(&dest) {
             Ok(_) => {
+                note_made_here(&self.path, LIST, &part).map_err(|e| failed(&e))?;
                 sys::rename_aside(&dest, &aside).map_err(|e| failed(&e))?;
                 true
             }
@@ -560,6 +567,9 @@ impl WorkDir {
                         return Ok(false);
                     }
                     let a = self.path.join(format!("{ASIDE}{n}"));
+                    // What goes in its place is recorded first: the old
+                    // one is deleted later only beside just that.
+                    note_made_here(&self.path, n, &from).map_err(|e| failed(&e, ""))?;
                     #[cfg(test)]
                     tests::on_move("aside", n);
                     sys::rename_aside(&to, &a).map_err(|e| failed(&e, ""))?;
@@ -757,18 +767,46 @@ fn old_output_proof(aside: &Path, top: &[Entry]) -> Option<Proof> {
     }
 }
 
-/// Whether the new output at `dest`, the output `name`, is in its place
-/// whole and matches its list: a folder every file its list names and
-/// nothing else, a file a line for it in `top`.
-fn new_output_is_whole(dest: &Path, name: &str, top: &[Entry]) -> bool {
-    if name == LIST {
-        return matches!(read_list(dest), Ok(List::Ours(_)));
-    }
-    match std::fs::symlink_metadata(dest) {
-        Ok(m) if m.is_dir() => new_is_whole(dest),
-        Ok(m) if m.is_file() => listed_as(top, name, dest, m.len()).unwrap_or(false),
-        _ => false,
-    }
+/// What identifies the output at `p`: `<sha256> <bytes>` of a plain file,
+/// or of a folder's list.
+fn identity(p: &Path) -> std::io::Result<String> {
+    let m = std::fs::symlink_metadata(p)?;
+    let file = if m.is_dir() {
+        p.join(LIST)
+    } else if m.is_file() {
+        p.to_path_buf()
+    } else {
+        return Err(std::io::Error::other("neither a file nor a folder"));
+    };
+    let e = entry_of(&file, "")?;
+    Ok(format!("{} {}", e.sha256, e.bytes))
+}
+
+/// Record in the work folder `work` what its job puts in the place of the
+/// output `name`: the identity of `new` (see [`MADE`]), synced.
+fn note_made_here(work: &Path, name: &str, new: &Path) -> std::io::Result<()> {
+    let id = identity(new)?;
+    write_record(
+        work,
+        &format!("{MADE}{name}"),
+        format!("{id}\n").as_bytes(),
+        true,
+    )
+}
+
+/// Whether the place `dest` of the output `name` holds what the job of
+/// the work folder `dir` put there: whole, and as its record says. Without
+/// a record (written by no job, or one from before), never.
+fn made_here(dir: &Path, name: &str, dest: &Path) -> bool {
+    let Ok(want) = std::fs::read_to_string(dir.join(format!("{MADE}{name}"))) else {
+        return false;
+    };
+    let whole = match std::fs::symlink_metadata(dest) {
+        Ok(m) if m.is_dir() => name != LIST && new_is_whole(dest),
+        Ok(m) => m.is_file() && (name != LIST || matches!(read_list(dest), Ok(List::Ours(_)))),
+        Err(_) => false,
+    };
+    whole && identity(dest).is_ok_and(|id| id == want.trim_end())
 }
 
 /// Add `rel`, a file a job is about to write inside one of its output
@@ -1276,8 +1314,9 @@ fn clear_until(
     if stays.is_empty() && refused.is_empty() {
         loop {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                let new = entry.file_name().to_string_lossy().starts_with(NEW);
-                if new && !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let record = name.starts_with(NEW) || name.starts_with(MADE);
+                if record && !entry.file_type().is_ok_and(|t| t.is_dir()) {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -1331,9 +1370,9 @@ fn clear_once(dir: &Path) -> (Vec<String>, Vec<String>) {
         if name == ALIVE || name == REPORTED || name == NAMES {
             continue;
         }
-        // A record being written is a file; a folder of such a name is not
-        // the library's, and stays.
-        if name.starts_with(NEW) {
+        // A record, or one being written, is a file; a folder of such a
+        // name is not the library's, and stays.
+        if name.starts_with(NEW) || name.starts_with(MADE) {
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 stays.push(name);
             }
@@ -1837,11 +1876,12 @@ fn sync_tree(p: &Path) -> std::io::Result<()> {
 /// folders are cleared newest first, by when their job began: an old
 /// output moved aside is put back where its place is empty (asked again
 /// within the second wait, then the job is refused, and no older copy is
-/// put back in its stead), or deleted when the new output is whole in its
-/// place and the old one matches its list where it lies. One whose place a
-/// put-back filled in this sweep is renamed to stay for good, never put
-/// back and never deleted, since which of the two is newer rests on the
-/// folders' times. Then what the job put there is cleared (see
+/// put back in its stead), or deleted when its place holds, whole, just
+/// what its own job recorded putting there (see [`MADE`]) and the old one
+/// matches its list where it lies. Any other whose place is filled (by a
+/// copy put back, by a job or by hand, or by a job that recorded nothing)
+/// is renamed to stay for good, never put back and never deleted: no clock
+/// decides that one copy may go. Then what the job put there is cleared (see
 /// [`clear_until`]), and each folder is looked at once more: anything
 /// still out of its place refuses the job. Returns what stays that no job
 /// has reported yet.
@@ -1879,11 +1919,11 @@ fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
         .iter()
         .map(|e| (e.dir.as_path(), "its job has ended"))
         .collect();
-    // Places filled by a put-back in this sweep.
-    let mut filled: Vec<String> = Vec::new();
     for (i, Ended { dir, .. }) in ended.iter().enumerate() {
         let done = reported(dir);
         let mut failed: Vec<(String, String)> = Vec::new();
+        #[cfg(test)]
+        let mut cut = false;
         for_asides(dir, |aside| {
             let name = aside
                 .file_name()
@@ -1897,7 +1937,13 @@ fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
             match std::fs::symlink_metadata(&dest) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     match put_back_until(aside, &dest, until) {
-                        Ok(()) => filled.push(n.to_owned()),
+                        Ok(()) =>
+                        {
+                            #[cfg(test)]
+                            if tests::CUT_AFTER_PUT_BACK.with(std::cell::Cell::get) {
+                                cut = true;
+                            }
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                             passed_over = true;
                         }
@@ -1906,13 +1952,14 @@ fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
                         }
                     }
                 }
-                Ok(_) if filled.iter().any(|f| f == n) => passed_over = true,
-                // The old one first: a kept file of another size is
-                // answered without reading the new one.
+                // Deleted only beside what its own job put in the place,
+                // whole: then the replacement took place. Beside anything
+                // else (another copy put back, by a job or by hand) the old
+                // one is kept for good; beside its own job's output, one
+                // that does not match its list stays where it is.
+                Ok(_) if !made_here(dir, n, &dest) => passed_over = true,
                 Ok(_) => {
-                    if let Some(proof) = old_output_proof(aside, &top)
-                        && new_output_is_whole(&dest, n, &top)
-                    {
+                    if let Some(proof) = old_output_proof(aside, &top) {
                         remove_proven(aside, &proof);
                     }
                 }
@@ -1927,6 +1974,10 @@ fn sweep(out: &Path, input: &Input) -> Result<Vec<Kept>> {
                 ));
             }
         });
+        #[cfg(test)]
+        if cut {
+            return Err(store_refused("cut off by the test".to_owned()));
+        }
         if !failed.is_empty() {
             // The newest copy could not be put back: no older one goes in
             // its stead, and every copy is named.
@@ -2185,6 +2236,9 @@ pub(crate) mod tests {
     std::thread_local! {
         /// Makes the move of a new output into place fail.
         pub(super) static FAIL_MOVE_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Cuts a clearing off right after its first put-back, as a job
+        /// killed there.
+        pub(super) static CUT_AFTER_PUT_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The order [`listing`] gives names in, for tests: each list of
         /// names is put in its order, ahead of all other entries.
         pub(super) static ORDER: std::cell::RefCell<Vec<Vec<String>>> =
@@ -2380,7 +2434,16 @@ pub(crate) mod tests {
             if case == "whole" {
                 assert!(!aside.exists(), "{case}");
                 assert!(said.is_empty(), "{case}: {said:?}");
+                assert!(!w.path().exists(), "{case}: the work folder stays");
             } else {
+                // Beside its own job's new folder, an old one that does not
+                // match its list stays where it is; beside a new folder
+                // that is not whole, it is kept for good.
+                let aside = if case == "incomplete" {
+                    w.path().join(format!("{KEPT_PREFIX}poster"))
+                } else {
+                    aside.clone()
+                };
                 assert!(aside.join("p.jpg").exists(), "{case}: the old folder went");
                 assert_eq!(said, std::slice::from_ref(&aside), "{case}");
                 // Said once.
@@ -2675,8 +2738,10 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// An old folder moved aside that cannot go back (its place is taken)
-    /// stays in its work folder, which is never removed while it holds one.
+    /// An old folder moved aside whose place holds something its job did
+    /// not put there is kept for good in its work folder, which is never
+    /// removed while it holds one, and it is not put back once the place
+    /// is free: which copy belongs there is for the person to say.
     #[test]
     fn test_an_old_folder_is_never_removed() {
         let d = scratch("kept");
@@ -2693,20 +2758,16 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::create_dir(d.join("poster")).unwrap();
-        drop(WorkDir::new(&d, &input, OURS).unwrap());
-        assert_eq!(
-            std::fs::read(old.join(format!("{ASIDE}poster")).join("p.jpg")).unwrap(),
-            b"only copy"
-        );
+        let kept = old.join(format!("{KEPT_PREFIX}poster"));
+        let w = WorkDir::new(&d, &input, OURS).unwrap();
+        assert!(w.kept.iter().any(|k| k.path == kept), "reported");
+        drop(w);
+        assert_eq!(std::fs::read(kept.join("p.jpg")).unwrap(), b"only copy");
         assert!(!old.join(".a.mp4.part").exists(), "the rest is cleared");
-        // Once its place is free, the next job puts it back.
         std::fs::remove_dir(d.join("poster")).unwrap();
         drop(WorkDir::new(&d, &input, OURS).unwrap());
-        assert_eq!(
-            std::fs::read(d.join("poster").join("p.jpg")).unwrap(),
-            b"only copy"
-        );
-        assert!(!old.exists());
+        assert_eq!(std::fs::read(kept.join("p.jpg")).unwrap(), b"only copy");
+        assert!(!d.join("poster").exists(), "put back");
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -3174,6 +3235,73 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// A clearing cut off right after it put one old copy back, with the
+    /// folders' times the wrong way round or equal: the next job finds the
+    /// place filled and deletes no other copy, since what lies there is
+    /// not what that copy's job made.
+    #[test]
+    fn test_a_clearing_cut_off_after_a_put_back_deletes_no_other_copy() {
+        for equal in [false, true] {
+            let d = scratch(&format!("cutoff{equal}"));
+            let t = two_old(&d, "a", "b");
+            if equal {
+                let now = SystemTime::now();
+                set_began(&t.older, now);
+                set_began(&t.newer, now);
+            } else {
+                set_began(&t.older, SystemTime::now());
+                set_began(&t.newer, SystemTime::now() - Duration::from_secs(7200));
+            }
+            tests::CUT_AFTER_PUT_BACK.with(|c| c.set(true));
+            let e = WorkDir::new(&t.out, &t.input, OURS).map(drop);
+            tests::CUT_AFTER_PUT_BACK.with(|c| c.set(false));
+            assert!(e.is_err(), "equal {equal}: not cut off");
+            assert_eq!(poster(&t.out), b"v1", "equal {equal}");
+            drop(WorkDir::new(&t.out, &t.input, OURS).unwrap());
+            assert_eq!(poster(&t.out), b"v1", "equal {equal}");
+            let kept = t.newer.join(format!("{KEPT_PREFIX}poster"));
+            assert_eq!(
+                std::fs::read(kept.join("x")).unwrap(),
+                b"v3",
+                "equal {equal}: the other copy went"
+            );
+            drop(t);
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    /// Following the refusal's advice: one old copy moved back by hand.
+    /// The next job deletes none of the others; each is kept and
+    /// reported.
+    #[test]
+    fn test_a_copy_moved_back_by_hand_leaves_the_others() {
+        for moved in ["older", "newer"] {
+            let d = scratch(&format!("byhand{moved}"));
+            let t = two_old(&d, "a", "b");
+            let (back, other, want, left) = if moved == "older" {
+                (&t.older, &t.newer, b"v1", b"v3")
+            } else {
+                (&t.newer, &t.older, b"v3", b"v1")
+            };
+            std::fs::rename(back.join(format!("{ASIDE}poster")), t.out.join("poster")).unwrap();
+            let w = WorkDir::new(&t.out, &t.input, OURS).unwrap();
+            let kept = other.join(format!("{KEPT_PREFIX}poster"));
+            assert!(
+                w.kept.iter().any(|k| k.path == kept),
+                "{moved}: not reported"
+            );
+            drop(w);
+            assert_eq!(poster(&t.out), want, "{moved}");
+            assert_eq!(
+                std::fs::read(kept.join("x")).unwrap(),
+                left,
+                "{moved}: the other copy went"
+            );
+            drop(t);
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
     /// A refusal names every old copy of the missing output, in folders
     /// that cannot be told and in ended ones, newest first, says that only
     /// the newest goes back, and never says to remove anything.
@@ -3524,7 +3652,11 @@ pub(crate) mod tests {
                 std::fs::read(left.join("notes.txt")).unwrap(),
                 b"the user's"
             );
-            assert!(left.join(format!("{ASIDE}poster")).join("p.jpg").exists());
+            assert!(
+                left.join(format!("{KEPT_PREFIX}poster"))
+                    .join("p.jpg")
+                    .exists()
+            );
             std::fs::remove_dir_all(&left).unwrap();
             std::fs::create_dir(&left).unwrap();
         }

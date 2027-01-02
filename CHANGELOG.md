@@ -130,8 +130,9 @@
   job clears only folders whose lock it can take, and of those only the
   recorded files, their part files and the job's scratch files, and a
   folder only once that leaves it empty, putting back an old output a
-  crash left moved aside, the newest first; an older copy passed over is
-  kept under a name no job puts back or deletes. A folder it cannot judge
+  crash left moved aside, the newest first. An old output is deleted only
+  beside what its own job recorded putting in its place; any other whose
+  place is filled is kept under a name no job puts back or deletes. A folder it cannot judge
   is left and reported, unless it holds an old output out of its place or
   cannot be listed: then the job is refused before anything is moved,
   naming every old copy of it, the newest first, and where it belongs.
