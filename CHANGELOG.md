@@ -136,7 +136,8 @@
   folder only once that leaves it empty, putting back an old output a
   crash left moved aside, the newest first. An old output is deleted only
   beside what its own job recorded putting in its place; any other whose
-  place is filled is kept under a name no job puts back or deletes. A folder it cannot judge
+  place is filled is kept under a name no job puts back or deletes. What
+  goes in each place is recorded before anything is replaced. A folder it cannot judge
   is left and reported, unless it holds an old output out of its place or
   cannot be listed: then the job is refused before anything is moved,
   naming every old copy of it, the newest first, and where it belongs.
