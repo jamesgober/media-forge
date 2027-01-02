@@ -3243,7 +3243,9 @@ pub(crate) mod tests {
     }
 
     /// However many left work folders hold something that cannot be
-    /// removed yet, a job waits for them once in all, not once each.
+    /// removed yet, a job waits for them once in all, not once each. The
+    /// sweep alone is timed: one wait, against the four that one wait per
+    /// folder would take, with room for a busy machine.
     #[test]
     fn test_the_sweep_waits_once_for_all_folders() {
         if !rights_hold() {
@@ -3255,11 +3257,12 @@ pub(crate) mod tests {
         let out = d.join("out");
         let lefts: Vec<PathBuf> = (0..4).map(|n| left_recorded(&out, n)).collect();
         let holds: Vec<Held> = lefts.iter().map(|l| hold_file(l, "a.mp4")).collect();
+        let opened = Input::open(&input).unwrap();
         let t = std::time::Instant::now();
-        job(&out, &input, b"made", "p.jpg").unwrap();
+        let _kept = sweep(&out, &opened);
         let took = t.elapsed();
-        // One at a time, four folders would take four waits.
-        assert!(took < CLEAR_WAIT * 3, "{took:?}");
+        assert!(took >= CLEAR_WAIT, "it waited: {took:?}");
+        assert!(took < CLEAR_WAIT * 5 / 2, "{took:?}");
         for l in &lefts {
             assert!(l.join("a.mp4").exists() && l.join(ALIVE).exists());
         }

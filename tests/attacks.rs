@@ -36,12 +36,20 @@ fn forge() -> Forge {
     Forge::new(c).expect("forge")
 }
 
-/// Refused at ingest, from the headers, fast.
+/// Refused at ingest, from the headers, fast. Only the ingest is timed,
+/// and the bound is loose enough for a busy machine: decoding a picture of
+/// the declared size would take far longer, where it did not run out of
+/// memory first.
 fn refused_fast(bytes: &[u8], codes: &[&str]) {
+    let forge = forge();
     let t = Instant::now();
-    let e = forge().ingest(bytes).unwrap_err();
+    let e = forge.ingest(bytes).unwrap_err();
     assert!(codes.contains(&e.code()), "{e}");
-    assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
 }
 
 /// Overwrite the AVIF `ispe` box's width and height.
