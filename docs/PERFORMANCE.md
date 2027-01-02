@@ -397,6 +397,56 @@ all at 1080 px and up. Such a rendition is kept at quality 100 with
 `target_met` false, so a caller can see it; the AVIF and JPEG renditions
 of the same width meet their targets.
 
+### The anchored search (D-057)
+
+From `PIPELINE_VERSION` 3 each width's search starts where the smallest
+width of the same format and target ended. Measured on five generated
+pictures, the same bytes in every run: a 12 MP Mandelbrot set with
+grain (m12); a 24 MP blend of five set colours with grain and a slight
+blur (p24; ffmpeg's `gradients` picks any colour not given at random,
+whatever its seed, so all five are given); and three 12 MP pictures
+closer to photos (sky over sea, a portrait, foliage), each a smooth
+picture and a textured copy of it merged by a region mask with a little
+grain on top. ffmpeg makes them with one thread and no SIMD, so neither
+the runner nor its processor changes a byte, and the results list their
+checksums. Every default width of AVIF, WebP and JPEG, one rendition at
+a time, before the change and after it (GitHub's 4-core Linux runner):
+
+| picture | encodes per file | bytes, all files | largest single file | below target | seconds |
+|---|---|---|---|---|---|
+| m12 | 4.67 > 3.86 | -4.5% | +0.0% | 0 > 0 | 98 > 63 |
+| p24 | 3.62 > 3.95 | -63.0% | +10.0% (WebP 2560) | 0 > 0 | 53 > 70 |
+| sky | 3.81 > 3.00 | -3.0% | +0.0% | 0 > 0 | 81 > 59 |
+| portrait | 3.86 > 2.67 | -2.8% | +0.0% | 0 > 0 | 77 > 42 |
+| foliage | 3.67 > 3.00 | -0.1% | +0.0% | 0 > 0 | 89 > 62 |
+| all | 3.92 > 3.30 | -3.3% | | 0 > 0 | 398 > 296 |
+
+By format: AVIF 4.03 > 3.14 encodes per file, WebP 3.57 > 3.03, JPEG
+4.17 > 3.71. Most of p24's drop in bytes is one file: its AVIF at
+1440 px, which the search from the fixed start took to quality 100
+(358 KB) and the anchored search meets at 86 (6.5 KB). p24 is also where
+the anchored search costs encodes: its WebP at 1440 px misses from the
+anchor and is searched again from the fixed start, as D-057 says, and
+meets its target at quality 76 (5.2 KB against 6.7 KB before).
+
+The goal was 2.5 encodes per file; 3.30 is where it stands.
+
+The search itself, without encoding, is checked against the search from
+the fixed start on 100,000 made-up score curves (smooth, stepped, flat
+then a jump, noisy, with dips, a narrow range, a straight line), twice:
+with the anchor anywhere from 20 to 100, and with the anchor where the
+fixed search ends on a neighbouring curve (quality up to 8 away, scores
+up to 1.5 apart), as another width gives. Wherever the search from the
+fixed start meets the target, the anchored one does; a result under the
+target is kept only when no quality tried scored higher; no search takes
+more than 15 encodes. Taking a file to double in size every 12 quality
+points, with the anchor from a neighbouring curve the anchored result is
+smaller on average for every kind of curve (0.87 to 0.98 of the size)
+and larger in 3% to 14% of searches. The worst case is about 10 times
+the size: an anchor below the fixed start, on a curve that passes far
+lower (the fixed search ends at quality 20, the anchored one at 59 or
+60).
+
 ## Service mode
 
 The same image job through a server on loopback and in process, taken in

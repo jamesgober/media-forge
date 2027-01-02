@@ -46,21 +46,19 @@
 - `PIPELINE_VERSION` is 3, so every derived name changes once. A lossy
   file's quality search starts where the search of the smallest width of
   the same format and target ended (its anchor), instead of at a fixed
-  quality; the anchor starts at the fixed quality as before. The quality
-  that meets a target changes little from one width to the next, so most
-  searches take one or two encodes. The recipe names the anchor
-  (`start=from 1080x810`, or `start=fixed`), and a file built alone
-  repeats its anchor's search first, so it is still the same bytes as in a
-  run. A search from an anchor's result that stops on a pass in the upper
-  half of the window halves the gap between the highest quality seen to
-  fail and the pass, at most three more encodes, and keeps the lowest
-  quality that still meets the target. One that passes nowhere is
-  searched again from the fixed quality, so a file is never flagged as
-  missing its target where the search without an anchor meets it. On five generated 12 and 24 MP
-  pictures, from fine detail to smooth skin and sky, JPEG and WebP at
-  every default width took 27% fewer encodes (206 instead of 281), every
-  file meeting its target as before, with total size from 5.7% smaller to
-  0.2% larger.
+  quality; the anchor starts at the fixed quality as before. The recipe
+  names the anchor (`start=from 1080x810`, or `start=fixed`), and a file
+  built alone repeats its anchor's search first, so it is still the same
+  bytes as in a run. A search from an anchor's result that stops on a pass
+  in the upper half of the window halves the gap between the highest
+  quality seen to fail and the pass, at most three more encodes, and keeps
+  the lowest quality that still meets the target. One that passes nowhere
+  is searched again from the fixed quality, so a file is never flagged as
+  missing its target where the search without an anchor meets it. On five
+  generated 12 and 24 MP pictures, AVIF, WebP and JPEG at every default
+  width took 3.30 encodes a file instead of 3.92, every file meeting its
+  target as before, with total size 3.3% smaller; the largest single file
+  grew by 10% (`docs/PERFORMANCE.md`).
   With files stored by an earlier version: the files already built keep
   their names and stay valid, but a deferred file a stored manifest lists
   is refused under its old name ("no plan for this original makes that
