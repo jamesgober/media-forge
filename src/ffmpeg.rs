@@ -987,13 +987,26 @@ pub(crate) fn run_streaming(
         on_line(&line);
     }
     let err = err_rx.recv_timeout(GRACE).unwrap_or_default();
+    outcome(engine, status, overrun, &err)?;
+    Ok(())
+}
+
+/// What a run that exited comes to. Past its budget at any reading, it is
+/// refused whether or not it finished: an allocation the system limit
+/// refused made it fail, or, where there is no such limit (macOS), it
+/// finished holding more than it was given. Otherwise a failure is the
+/// engine's, with the last lines it wrote to stderr.
+fn outcome(
+    engine: &'static str,
+    status: std::process::ExitStatus,
+    overrun: Option<Error>,
+    err: &[u8],
+) -> Result<()> {
+    if let Some(e) = overrun {
+        return Err(e);
+    }
     if !status.success() {
-        // An allocation refused by the system limit after the run went
-        // past its budget.
-        if let Some(e) = overrun {
-            return Err(e);
-        }
-        let last = last_lines(&String::from_utf8_lossy(&err));
+        let last = last_lines(&String::from_utf8_lossy(err));
         return Err(Error::engine(
             engine,
             format!("exited with {status}: {last}"),
@@ -1124,18 +1137,7 @@ pub(crate) fn run_reading(
         .then(|| memory_refused(&contained));
     drop(contained);
     let err = err_rx.recv_timeout(GRACE).unwrap_or_default();
-    if !status.success() {
-        // An allocation refused by the system limit after the run went
-        // past its budget.
-        if let Some(e) = overrun {
-            return Err(e);
-        }
-        let last = last_lines(&String::from_utf8_lossy(&err));
-        return Err(Error::engine(
-            engine,
-            format!("exited with {status}: {last}"),
-        ));
-    }
+    outcome(engine, status, overrun, &err)?;
     Ok(true)
 }
 
@@ -1270,18 +1272,7 @@ pub(crate) fn run_limited(
     if over {
         return Err(Error::engine(engine, "produced more output than expected"));
     }
-    if !status.success() {
-        // An allocation refused by the system limit after the run went
-        // past its budget.
-        if let Some(e) = overrun {
-            return Err(e);
-        }
-        let last = last_lines(&String::from_utf8_lossy(&err));
-        return Err(Error::engine(
-            engine,
-            format!("exited with {status}: {last}"),
-        ));
-    }
+    outcome(engine, status, overrun, &err)?;
     Ok(out)
 }
 
@@ -1832,6 +1823,41 @@ mod tests {
         );
         assert!(held_mib < 96 * 16, "the child was never stopped");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A run seen past its budget is refused as `refused.memory` whether it
+    /// finished or failed; one within its budget fails as the engine's
+    /// failure, or succeeds.
+    #[test]
+    fn test_a_run_past_its_budget_is_refused_even_when_it_finished() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        #[cfg(unix)]
+        let (ok, failed) = (
+            std::process::ExitStatus::from_raw(0),
+            std::process::ExitStatus::from_raw(1 << 8),
+        );
+        #[cfg(windows)]
+        let (ok, failed) = (
+            std::process::ExitStatus::from_raw(0),
+            std::process::ExitStatus::from_raw(1),
+        );
+        let over = || {
+            Some(Error::Refused(crate::error::Refusal::TooMuchMemory {
+                needed: 200 << 20,
+                budget: 96 << 20,
+            }))
+        };
+        for status in [ok, failed] {
+            let e = outcome("ffmpeg", status, over(), b"").unwrap_err();
+            assert_eq!(e.code(), "refused.memory", "{status}: {e}");
+        }
+        let e = outcome("ffmpeg", failed, None, b"first\nthe reason\n").unwrap_err();
+        assert_ne!(e.code(), "refused.memory", "{e}");
+        assert!(e.to_string().contains("the reason"), "{e}");
+        assert!(outcome("ffmpeg", ok, None, b"").is_ok());
     }
 
     /// With `MF_TEST_SPAWN` naming a file: start a child that runs 30 s
