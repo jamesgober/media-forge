@@ -508,8 +508,9 @@ impl Forge {
     /// Queue a job for the worker threads (`workers`, default one per
     /// logical core). A job starts when a worker is free and its memory
     /// estimate fits beside the running jobs under `limits.memory_total`
-    /// (a running video or audio job counts `limits.ffmpeg_memory` and
-    /// 256 MiB, and one that does not fit beside the others is `busy`);
+    /// (a HEIC job also counts what its ffmpeg run is held to; a running
+    /// video or audio job counts `limits.ffmpeg_memory` and 256 MiB, and
+    /// one that does not fit beside the others is `busy`);
     /// jobs start in the order they came. A job over `limits.job_memory` is
     /// refused at once, and a full queue (`limits.queue_jobs` waiting)
     /// answers [`Error::Busy`] with a retry hint.
@@ -518,6 +519,7 @@ impl Forge {
         let p = job.original.probe();
         let estimate = estimate_image_memory(p, inner.config.image.master_max_edge);
         inner.config.limits.check_memory(estimate)?;
+        let estimate = estimate.saturating_add(heic_share(p, &inner.config.limits));
         let (reply, rx) = mpsc::channel();
         let mut q = lock(&inner.queue);
         if q.waiting.len() >= inner.config.limits.queue_jobs as usize {
@@ -754,6 +756,21 @@ std::thread_local! {
 
 fn lock(q: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
     q.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a HEIC job's ffmpeg run may take beside the job's own estimate: the
+/// memory the run is held to. Other images decode in this process.
+fn heic_share(p: &Probe, limits: &crate::limits::Limits) -> u64 {
+    if cfg!(feature = "heic") && p.format == Format::Heic {
+        crate::limits::heic_run_memory(
+            p.width,
+            p.height,
+            crate::ffmpeg::decode_threads(),
+            limits.job_memory,
+        )
+    } else {
+        0
+    }
 }
 
 /// A video or audio job's share of `limits.memory_total`: what one of its

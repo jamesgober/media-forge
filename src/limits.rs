@@ -454,6 +454,21 @@ pub fn estimate_image_memory(probe: &crate::probe::Probe, master_edge: u32) -> u
     full.saturating_add(master).saturating_add(master)
 }
 
+/// Memory one ffmpeg run of a HEIC decode of a `width` x `height` picture
+/// on `threads` threads is held to: a picture the size of the whole canvas,
+/// 16 bits a sample with no subsampling (more than any tile or subsampled
+/// picture takes), for each frame thread and two more, and 256 MiB for
+/// ffmpeg itself; never more than `job_memory`. A queue counts it beside the
+/// job's own estimate, as the run takes it beside this process.
+#[cfg_attr(not(any(feature = "hash", feature = "heic")), allow(dead_code))]
+pub(crate) fn heic_run_memory(width: u32, height: u32, threads: usize, job_memory: u64) -> u64 {
+    let picture = decode_memory(width, height, 6);
+    picture
+        .saturating_mul(threads as u64 + 2)
+        .saturating_add(256 << 20)
+        .min(job_memory)
+}
+
 /// Bytes for a decoded picture of `width` x `height` at `bytes_per_pixel`:
 /// the check a decoder makes before it allocates.
 #[cfg_attr(not(feature = "images"), allow(dead_code))]

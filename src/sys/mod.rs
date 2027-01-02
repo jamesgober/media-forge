@@ -334,6 +334,10 @@ impl FileId {
     pub(crate) fn usable(&self) -> bool {
         self.file != 0
     }
+
+    /// The id a file system that gives none answers for every file.
+    #[cfg(test)]
+    pub(crate) const UNUSABLE: Self = Self { volume: 0, file: 0 };
 }
 
 /// The id of `path`. `follow` false names a symbolic link itself rather
